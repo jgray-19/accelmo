@@ -54,6 +54,8 @@ def _setup(
     drop_turns: int = 0,
     gains: dict[str, float] | None = None,
     gain_sigma: float | None = None,
+    rolls: dict[str, float] | None = None,
+    roll_sigma: float | None = None,
 ):
     """xtrack truth with offset measured start; returns factory, truth strengths, truth start.
 
@@ -68,6 +70,11 @@ def _setup(
     truth_start = frame.loc[start_row, list(START_OFFSET)].to_numpy()[0]
     for column, offset in START_OFFSET.items():
         frame.loc[start_row, column] += offset
+    for bpm, theta in (rolls or {}).items():  # (x, y)_read = R(theta) (x, y), R = [[c, s], [-s, c]]
+        rows = frame["name"] == bpm
+        x, y = frame.loc[rows, "x"].copy(), frame.loc[rows, "y"].copy()
+        frame.loc[rows, "x"] = np.cos(theta) * x + np.sin(theta) * y
+        frame.loc[rows, "y"] = -np.sin(theta) * x + np.cos(theta) * y
     for bpm, gain in (gains or {}).items():  # the BPMs report (1 + g) x position
         frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
     frame.to_parquet(data, index=False)
@@ -98,7 +105,9 @@ def _setup(
             min(step.n_turns or FLATTOP_TURNS, FLATTOP_TURNS - 1),
             options=FitterOptions(
                 parameters=TrackingParameters(
-                    fit_start_coords=step.fit_start_coords, bpm_gain_sigma=gain_sigma
+                    fit_start_coords=step.fit_start_coords,
+                    bpm_gain_sigma=gain_sigma,
+                    bpm_roll_sigma=roll_sigma,
                 ),
                 initial_knob_strengths=step.knobs,
                 initial_starts=step.starts,

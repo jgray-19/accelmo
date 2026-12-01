@@ -223,6 +223,10 @@ class TrackingEngine:
         )
         return TrackResult(obs, d_dk, d_dc0, n_lost, len(coords))
 
+    def track_plain(self, batch: int) -> TrackResult:
+        """The parametric track, no cheaper here; callers read the observables only."""
+        return self.track(batch, start_derivatives=False)
+
     def begin_second_order(self) -> None:
         """Second derivatives need MAD-NG's order-2 TPSA."""
         raise NotImplementedError(

@@ -1,4 +1,4 @@
-"""Closed-orbit worker with BPM gain and corrector calibration parameters (see :mod:`accelmo.poco.calibration`)."""
+"""Closed-orbit worker with BPM readout and corrector calibration parameters (see :mod:`accelmo.poco.calibration`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from accelmo.fitting.bpm_gains import PLANES, bpm_gains, bpm_reading
+from accelmo.fitting.bpm_readout import PLANES, readout_matrices
 from accelmo.fitting.protocol import GradReply
 from accelmo.poco.calibration import (
     CalibrationBlocks,
@@ -34,7 +34,7 @@ def _spec(series: SeriesState) -> CalibrationSpec:
 
 
 class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
-    """Worker that fits ``(1 + b_bpm) * model(q, kicks * (1 + g_corrector))`` to the measured orbit changes.
+    """Worker that fits ``M_bpm model(q, kicks * (1 + g_corrector))`` to the measured orbit changes (``M`` the BPM readout).
 
     Every calibrated corrector that is on (a non-zero ``<kick_prefix><corrector>`` global) in either the series' state or its
     reference state has its whole kick scaled by its gain, in both states.
@@ -104,10 +104,9 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         knob_updates = message.knobs
         self.engine.set_knobs(knob_updates)
         spec = _spec(self.series[0])
-        n_g, n_b = len(spec.correctors), len(PLANES) * len(spec.bpms)
-        blocks = CalibrationBlocks(
-            self.n_q, n_g, n_b, self._shared_buffer(CalibrationBlocks.nbytes(self.n_q, n_g, n_b))
-        )
+        n_g, n_b, k = len(spec.correctors), spec.readout.size, spec.readout.per_bpm
+        buffer = self._shared_buffer(CalibrationBlocks.nbytes(self.n_q, n_g, n_b, k))
+        blocks = CalibrationBlocks(self.n_q, n_g, n_b, k, buffer)
         for series in self.series:
             if not self._evaluate_calibrated(series, knob_updates, spec, blocks):
                 return GradReply(self.worker_id, float("nan"), np.zeros(1), extra={})
@@ -151,20 +150,39 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
             total += part
         return GradReply(self.worker_id, total, np.zeros(1))
 
+    @staticmethod
+    def _readout(spec: CalibrationSpec, knob_updates: dict[str, float], names: list[str]):
+        """``(M, ∂M/∂b)`` at each of ``names`` and their places in the readout layout."""
+        bpm_index = spec.readout.point_index(names)
+        m, dm, _ = readout_matrices(spec.readout.params(knob_updates))
+        return (m[bpm_index], dm[bpm_index]), bpm_index
+
+    @staticmethod
+    def _planes(observables, spec: CalibrationSpec) -> list[int]:
+        planes = [PLANES.index(observable.name) for observable in observables]
+        if spec.readout.rolls and sorted(planes) != [0, 1]:
+            raise ValueError("BPM rolls need both x and y observables in every series")
+        return planes
+
     def _evaluate_calibrated_loss(
         self, series: SeriesState, knob_updates: dict[str, float]
     ) -> float | None:
-        """One series' ``sum w ((1 + b) * model - target)^2`` as in :func:`add_series`, from orbit values only."""
+        """One series' ``sum w (M model - target)^2`` as in :func:`add_series`, from orbit values only."""
+        spec = _spec(series)
         loss = 0.0
         names, alignment = series.aligned()
+        (m_read, _), _ = self._readout(spec, knob_updates, names)
         with self._in_series(series):
             for index, model in self._models(series, knob_updates, self._orbit_plain):
                 if model is None:
                     return None
                 observables, targets, weights = alignment[index]
-                for o, observable in enumerate(observables):
-                    gains = bpm_gains(knob_updates, observable.name, names)
-                    residual = bpm_reading(model[o], gains) - np.asarray(targets[o], dtype=float)
+                planes = self._planes(observables, spec)
+                full = np.zeros((2, model.shape[1]))
+                full[planes] = model
+                reading = np.einsum("nab,bn->an", m_read, full)
+                for o, plane in enumerate(planes):
+                    residual = reading[plane] - np.asarray(targets[o], dtype=float)
                     w = np.asarray(weights[o], dtype=float)
                     loss += float(np.sum(w * np.where(w > 0.0, residual, 0.0) ** 2))
         return loss
@@ -177,7 +195,6 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         blocks: CalibrationBlocks,
     ) -> bool:
         """Add one series' blocks to ``blocks``; ``False`` if its closed orbit is lost."""
-        bpm_index = {name: i for i, name in enumerate(spec.bpms)}
         corrector_indices = [spec.correctors.index(corrector) for corrector in self._correctors]
         with self._in_series(series):
             for index, model in self._models(series, knob_updates, self._model_and_jacobian):
@@ -187,14 +204,18 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
                 # The first solve aligns the series to the model BPM order.
                 names, alignment = series.aligned()
                 observables, targets, weights = alignment[index]
-                cols = np.empty((len(observables), len(names)), dtype=int)
-                gains = np.empty((len(observables), len(names)))
-                for o, observable in enumerate(observables):
-                    plane = PLANES.index(observable.name)
-                    cols[o] = [plane * len(spec.bpms) + bpm_index[name] for name in names]
-                    gains[o] = bpm_gains(knob_updates, observable.name, names)
+                readout, bpm_index = self._readout(spec, knob_updates, names)
                 q_jac, d_gain = jacobian[..., : self.n_q], jacobian[..., self.n_q :]
                 add_series(
-                    blocks, values, q_jac, d_gain, targets, weights, gains, cols, corrector_indices
+                    blocks,
+                    values,
+                    q_jac,
+                    d_gain,
+                    targets,
+                    weights,
+                    self._planes(observables, spec),
+                    readout,
+                    bpm_index,
+                    corrector_indices,
                 )
         return True

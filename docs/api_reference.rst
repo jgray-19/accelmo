@@ -145,7 +145,7 @@ Shared Fitting Base
    accelmo.fitting.lifecycle
    accelmo.fitting.reduction
    accelmo.fitting.weights
-   accelmo.fitting.bpm_gains
+   accelmo.fitting.bpm_readout
    accelmo.fitting.uncertainty
    accelmo.fitting.results
 

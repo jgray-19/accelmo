@@ -53,8 +53,8 @@ def track_methods(accelerator: Accelerator) -> dict[str, int]:
 def prepare_knob_creation(
     iface: MadInterface, accelerator: Accelerator, specs: list[KnobSpec]
 ) -> None:
-    """Install PSB AC kickers, run each attribute's ``_KNOB_PREPARATION``, read LHC bend lengths."""
-    if isinstance(accelerator, PSB) and accelerator.acd_drive_tunes is not None:
+    """Install the AC kickers, run each attribute's ``_KNOB_PREPARATION``, read LHC bend lengths."""
+    if accelerator.acd_drive_tunes is not None:
         iface.install_ac_kickers((0.0, 0.0, 0.0, 0.0), accelerator.acd_drive_tunes[0])
     grouped: dict[tuple[str, str], list[str]] = {}
     for spec in specs:
@@ -114,9 +114,9 @@ def _normalise_lhc_bends(iface: MadInterface, accelerator: LHC) -> None:
 def knob_expansion_block(accelerator: Accelerator) -> str:
     """Lua run after knob creation that may edit ``knob_names`` / ``spos_list``.
 
-    PSB with several ACD files: each kicker's volt (a or b) becomes one knob per file.
+    With several ACD files: each kicker's volt (a or b) becomes one knob per file.
     """
-    if not isinstance(accelerator, PSB) or accelerator.acd_files == 1:
+    if accelerator.acd_files == 1:
         return ""
     names = ", ".join(f"'{name}.volt'" for name in AC_KICKERS)
     return f"""

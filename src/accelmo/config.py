@@ -129,6 +129,10 @@ class TrackingParameters:
     # Gaussian prior of this width. None fits no gains.
     bpm_gain_sigma: float | None = field(default=None)
 
+    # Also fit one roll per BPM (MAD tilt convention), reading = (1 + g) R(θ) (x, y), with a
+    # Gaussian prior of this width in rad. None fits no rolls; rolls need bpm_gain_sigma.
+    bpm_roll_sigma: float | None = field(default=None)
+
     # LM only: zero-centred Gaussian prior widths, as POCO's knob_sigmas: keyed by knob
     # name or terminal attribute (e.g. dk1l); a BPM gain named here overrides bpm_gain_sigma.
     knob_sigmas: dict[str, float] | None = field(default=None)
@@ -136,7 +140,7 @@ class TrackingParameters:
     # LM only: also fit every particle's start x, px, y, py.
     fit_start_coords: bool = field(default=False)
 
-    # LM only: the starts are functions of the BPM gains, s(g) = s_ref + S (g - g_ref),
+    # LM only: the starts are functions of the BPM readout (gains, and rolls if fitted), s(g) = s_ref + S (g - g_ref),
     # given by the initial-conditions callback as a StartGainMap; the gains' gradient and
     # Gauss-Newton blocks include the path through the starts (docs/start_gain_chain_rule.md).
     starts_follow_gains: bool = field(default=False)
@@ -161,6 +165,8 @@ class TrackingParameters:
             )
         if unknown := set(self.bpm_gain_zero_mean_planes) - {"x", "y"}:
             raise ValueError(f"bpm_gain_zero_mean_planes takes 'x' and 'y', got {sorted(unknown)}")
+        if self.bpm_roll_sigma is not None and self.bpm_gain_sigma is None:
+            raise ValueError("bpm_roll_sigma needs fitted gains (bpm_gain_sigma)")
         if self.bpm_gain_zero_mean_planes and self.bpm_gain_sigma is None:
             raise ValueError("bpm_gain_zero_mean_planes needs fitted gains (bpm_gain_sigma)")
 

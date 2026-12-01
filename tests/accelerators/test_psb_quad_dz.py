@@ -34,12 +34,12 @@ def _twiss(iface: MadInterface) -> pd.DataFrame:
     return iface.mad.dztws.to_df(columns=list(TWISS_COLUMNS)).set_index("name")
 
 
-def _ds_knobs(iface: MadInterface) -> list[str]:
+def _dz_knobs(iface: MadInterface) -> list[str]:
     return [k for k in iface.knob_names if k.endswith(".dz")]
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["per-magnet", "grouped-by-cell"])
-def test_ds_knobs_are_created(seq_psb: Path, grouped: bool) -> None:
+def test_dz_knobs_are_created(seq_psb: Path, grouped: bool) -> None:
     """``misalignments={"quad": {"dz"}}`` creates one ``.dz`` knob per (grouped) quad."""
     accelerator = PSB(
         ring=3,
@@ -49,7 +49,7 @@ def test_ds_knobs_are_created(seq_psb: Path, grouped: bool) -> None:
     )
     iface = MadInterface(accelerator=accelerator, discard_mad_output=True, create_knobs=True)
     try:
-        knobs = _ds_knobs(iface)
+        knobs = _dz_knobs(iface)
         assert knobs == list(iface.knob_names), "only dz knobs should be created"
         assert len(knobs) > 2
         if grouped:
@@ -62,7 +62,7 @@ def test_ds_knobs_are_created(seq_psb: Path, grouped: bool) -> None:
             del iface
 
 
-def test_nonzero_ds_changes_optics_like_a_static_misalignment(seq_psb: Path) -> None:
+def test_nonzero_dz_changes_optics_like_a_static_misalignment(seq_psb: Path) -> None:
     """A nonzero ``dz`` knob moves the optics exactly as ``misalign = {dz = ...}`` does."""
     accelerator = PSB(ring=3, sequence_file=seq_psb, misalignments={"quad": {"dz"}})
     iface = MadInterface(accelerator=accelerator, discard_mad_output=True, create_knobs=True)

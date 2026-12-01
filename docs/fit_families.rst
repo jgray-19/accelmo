@@ -205,12 +205,12 @@ name pattern. Elements whose ``nonzero`` attribute is zero get no knob.
      - ``quad``
      - ``^BR%.Q[FD][OE]%d+$``
      - ``k0s``, ``k1``, ``k1s``
-     - ``ds``, ``dx``, ``dy``, ``tilt``
+     - ``dx``, ``dy``, ``dz``, ``tilt``
    * -
      - ``bend``
      - ``^BR%.BHZ%d+$``, ``^BR%.BSW%d+L%d+%.%d+$``
      - ``k0``
-     - ``ds``, ``dx``, ``dy``, ``tilt``
+     - ``dx``, ``dy``, ``dz``, ``tilt``
    * -
      - ``sextupole``
      - ``^BR%d+%.XNO%d+L1$``

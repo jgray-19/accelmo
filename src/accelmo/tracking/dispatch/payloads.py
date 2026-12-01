@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
 
-from accelmo.fitting.bpm_gains import point_gain_index
+from accelmo.fitting.bpm_readout import NO_READOUT, ReadoutLayout
 from accelmo.fitting.weights import variance_to_weight
 from accelmo.tracking.worker import (
     PrecomputedTrackingWeights,
@@ -97,9 +97,9 @@ class _PayloadArrays:
 class WorkerPayloadBuilder:
     """Build tracking payload arrays and shared weights for workers."""
 
-    def __init__(self, accelerator: Accelerator, gain_bpms: tuple[str, ...] = ()) -> None:
+    def __init__(self, accelerator: Accelerator, readout: ReadoutLayout = NO_READOUT) -> None:
         self.accelerator = accelerator
-        self.gain_bpms = gain_bpms
+        self.readout = readout
 
     def compute_pt(self, file_idx: int, machine_deltaps: list[float]) -> float:
         """Return the reference ``pt`` for a measurement file's energy offset."""
@@ -189,8 +189,8 @@ class WorkerPayloadBuilder:
             init_variances=arrays.init_variances,
             start_turn_offsets=start_turn_offsets,
             precomputed_weights=None,
-            gain_bpms=self.gain_bpms,
-            point_gain_index=point_gain_index(bpm_names * track_turns, self.gain_bpms),
+            readout=self.readout,
+            point_readout_index=self.readout.point_index(bpm_names * track_turns),
         )
 
     @staticmethod

@@ -1,4 +1,4 @@
-"""Closed-orbit fitter that also fits BPM gains and corrector kick calibrations (see :mod:`accelmo.poco.calibration`)."""
+"""Closed-orbit fitter that also fits the BPM readout and corrector kick calibrations (see :mod:`accelmo.poco.calibration`)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from accelmo.fitting.bpm_gains import bpm_gain_names
+from accelmo.fitting.bpm_readout import ROLL_PREFIX, ReadoutLayout
 from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+from accelmo.fitting.priors import inverse_variances
 from accelmo.fitting.protocol import Evaluate, distribute
 from accelmo.fitting.reduction import reduce_replies
 from accelmo.fitting.shared_reference import attach_shared_block
@@ -43,9 +44,9 @@ LOGGER = logging.getLogger(__name__)
 
 
 class _CalibratedProblem(LMProblem):
-    """Knobs and corrector gains as LM parameters; the BPM gains are eliminated from each solve.
+    """Knobs and corrector gains as LM parameters; the BPM readout is eliminated from each solve.
 
-    The BPM gains are back-substituted from the best point's blocks after every step.
+    The BPM readout is back-substituted from the best point's blocks after every step.
     """
 
     def __init__(
@@ -67,6 +68,11 @@ class _CalibratedProblem(LMProblem):
         self.zero_mean = zero_mean
         self.loss_only_trials = fitter.loss_only_trials
         self.b = np.zeros(len(b_names))
+        sigma_b = [
+            fitter.sigma_bpm_roll if name.startswith(f"{ROLL_PREFIX}.") else fitter.sigma_bpm
+            for name in b_names
+        ]
+        self.ridge_b = inverse_variances(np.array(sigma_b))
         self.best_b = np.zeros(len(b_names))
         self.best_blocks: CalibrationBlocks | None = None
 
@@ -80,7 +86,7 @@ class _CalibratedProblem(LMProblem):
             params,
             self.b,
             self.fitter.sigma_corrector,
-            self.fitter.sigma_bpm,
+            self.ridge_b,
             self.sigma_q,
             zero_mean=self.zero_mean,
             **kwargs,
@@ -112,10 +118,10 @@ class _CalibratedProblem(LMProblem):
         if self.best_blocks is not None:
             self.b = self.best_b + back_substitute(self.best_blocks, params - optimiser.best.value)
 
-    def final_bpm_gains(self) -> np.ndarray:
-        """The best point's BPM gains.
+    def final_bpm_readout(self) -> np.ndarray:
+        """The best point's BPM readout parameters.
 
-        Its own gain step has not been taken yet (it is the one at zero step in the corrector
+        Its own readout step has not been taken yet (it is the one at zero step in the corrector
         parameters): without it the gains of a fit that converges at once would be the
         starting zeros.
         """
@@ -125,13 +131,14 @@ class _CalibratedProblem(LMProblem):
 
 
 class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
-    """:class:`ClosedOrbitFitter` with ``(1 + b_bpm)(1 + g_corrector)`` calibration parameters.
+    """:class:`ClosedOrbitFitter` with BPM readout ``M = diag(1 + b_x, 1 + b_y) R(θ)`` and ``(1 + g_corrector)`` calibration parameters.
 
     Every ``<kick_prefix><corrector>`` kick a series' own ``machine_state`` sets (its change from the fitter's
     ``machine_state`` is worked out internally) gets a gain, named after the corrector; a series may set any number, none included. The BPM gains are
     eliminated by a Schur complement each iteration and recovered by back-substitution, so the Levenberg-Marquardt solve
     is over the magnet knobs and the corrector gains only. ``sigma_bpm`` / ``sigma_corrector`` are Gaussian priors that
-    also fix the ``b``/``g`` scale degeneracy. ``knob_sigmas`` is the magnet-knob prior of :class:`LMFitter`. After the fit, :attr:`calibration_result` holds every gain.
+    also fix the ``b``/``g`` scale degeneracy. ``sigma_bpm_roll`` (rad) also fits one roll per BPM (MAD tilt
+    convention, :mod:`accelmo.fitting.bpm_readout`); rolls need ``x`` and ``y`` observables in every series. ``knob_sigmas`` is the magnet-knob prior of :class:`LMFitter`. After the fit, :attr:`calibration_result` holds every gain.
 
     With ``fit_corrector_gains=False`` only the BPM gains are fitted: no kick is scaled and ``sigma_corrector`` is unused. This is the
     mode for absolute orbits, where every corrector's standing kick is part of the orbit and only the correctors some series sets could
@@ -158,6 +165,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         runtime: WorkerRuntime | None = None,
         *,
         sigma_bpm: float = 1e-2,
+        sigma_bpm_roll: float | None = None,
         sigma_corrector: float = 1e-2,
         loss_only_trials: bool = True,
         kick_prefix: str = "k_",
@@ -174,6 +182,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         #: gradient/Hessian evaluation only at points that improve on the best loss. Same accepted path, rejected trials ~6x cheaper.
         self.loss_only_trials = bool(loss_only_trials)
         self.sigma_bpm = float(sigma_bpm)
+        self.sigma_bpm_roll = None if sigma_bpm_roll is None else float(sigma_bpm_roll)
         self.sigma_corrector = float(sigma_corrector)
         self._attached: dict[
             str, shared_memory.SharedMemory
@@ -220,13 +229,15 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
                 if self.corrector_gain_pattern is None
                 or re.fullmatch(self.corrector_gain_pattern, corrector)
             )
-        self.calibration_spec = CalibrationSpec(bpms, correctors, self.kick_prefix)
+        readout = ReadoutLayout(bpms, rolls=self.sigma_bpm_roll is not None)
+        self.calibration_spec = CalibrationSpec(readout, correctors, self.kick_prefix)
         for _, data in payloads:
             data.calibration = self.calibration_spec
         groups = distribute([len(item.measurements) for item in self.series], self.n_workers)
         LOGGER.info(
-            "Calibration fit: %d BPMs x 2 planes, %d correctors, %d worker(s)",
+            "Calibration fit: %d BPMs x %d readout parameters, %d correctors, %d worker(s)",
             len(bpms),
+            readout.per_bpm,
             len(correctors),
             len(groups),
         )
@@ -246,7 +257,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             return None
         payloads = [reply.extra for reply in replies]
         first = payloads[0]
-        shape = (first["n_q"], first["n_g"], first["n_b"])
+        shape = (first["n_q"], first["n_g"], first["n_b"], first["per_bpm"])
         parts = [
             CalibrationBlocks(*shape, self._attach(p["shared_memory"]).buf, zero=False)
             for p in payloads
@@ -290,7 +301,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         knob_names = list(self.machine.knob_names)
         n_q, n_g = len(knob_names), len(spec.correctors)
         g_names = [corrector_gain_name(c) for c in spec.correctors]
-        b_names = bpm_gain_names(spec.bpms)
+        b_names = spec.readout.names
 
         u = np.zeros(n_q + n_g)
         u[:n_q] = [float(self.machine.initial_knobs[name]) for name in knob_names]
@@ -323,7 +334,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         )
         best_u = optimiser.best.value
         self.calibration_result = dict(zip(g_names, best_u[n_q:].tolist(), strict=True))
-        best_b = problem.final_bpm_gains()
+        best_b = problem.final_bpm_readout()
         self.calibration_result.update(zip(b_names, best_b.tolist(), strict=True))
         normal = None
         if problem.best_blocks is not None:

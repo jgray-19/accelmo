@@ -346,7 +346,7 @@ def test_bpm_gain_uncertainties_match_the_scatter_over_noise_seeds(seq_psb: Path
         finally:
             fitter.close()
         for plane in ("x", "y"):
-            for index, bpm in enumerate(fitter.calibration_spec.bpms):
+            for index, bpm in enumerate(fitter.calibration_spec.readout.bpms):
                 name = f"bpmgain.{plane}.{bpm}"
                 assert result.extra_uncertainties[name] > 0.0
                 z.append(

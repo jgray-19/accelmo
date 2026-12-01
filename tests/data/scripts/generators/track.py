@@ -112,7 +112,7 @@ def run_acd_twiss(line: xt.Line, beam: int, dpp: float, driven_tunes: list[float
     )
 
     # Insert the ACDipole elements at the correct position
-    placement = line_acd.get_s_position(acd_marker)
+    placement = line_acd.get_table()["s", acd_marker]
     line_acd.insert(f"mkach.6l4.b{beam}", at=placement)
     line_acd.insert(f"mkacv.6l4.b{beam}", at=placement)
     return line_acd.twiss(method="4d", delta0=dpp)

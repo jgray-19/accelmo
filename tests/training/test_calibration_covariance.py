@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
+from scipy.linalg import block_diag
 
 from accelmo.poco.calibration import CalibrationBlocks, gain_covariance
 
 
-def test_marginal_sigmas_match_the_dense_inverse() -> None:
-    n_q, n_g, n_b = 4, 2, 6
-    n_u = n_q + n_g
+@pytest.mark.parametrize("per_bpm", [2, 3])
+def test_marginal_sigmas_match_the_dense_inverse(per_bpm) -> None:
+    n_q, n_g, n_bpm = 4, 2, 3
+    n_u, n_b = n_q + n_g, per_bpm * n_bpm
     rng = np.random.default_rng(0)
-    d = rng.uniform(1.0, 3.0, n_b)
+    roots = rng.normal(size=(n_bpm, per_bpm + 2, per_bpm))
+    d = np.einsum("nij,nik->njk", roots, roots)  # one positive-definite block per BPM
     h_ub = rng.normal(size=(n_u, n_b))
     root = rng.normal(size=(n_u + 3, n_u))
-    h_uu = h_ub @ np.diag(1.0 / d) @ h_ub.T + root.T @ root  # positive definite, diagonal b block
-    physical = np.block([[h_uu, h_ub], [h_ub.T, np.diag(d)]])
+    h_uu = h_ub @ np.linalg.inv(block_diag(*d)) @ h_ub.T + root.T @ root
+    physical = np.block([[h_uu, h_ub], [h_ub.T, block_diag(*d)]])
 
-    blocks = CalibrationBlocks(n_q, n_g, n_b)  # chi² Hessian: twice the normal matrix
+    blocks = CalibrationBlocks(n_q, n_g, n_b, per_bpm)  # chi² Hessian: twice the normal matrix
     blocks.hess_uu[:], blocks.hess_ub[:], blocks.hess_bb[:] = 2 * h_uu, 2 * h_ub, 2 * d
 
     normal_u, sigma_u, sigma_b = gain_covariance(blocks)

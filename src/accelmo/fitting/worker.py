@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import logging
 import traceback
 from abc import ABC, abstractmethod
@@ -15,10 +17,11 @@ from dataclasses import dataclass
 from multiprocessing import Process
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
+import numpy as np
 from threadpoolctl import threadpool_limits
 
 from accelmo.backend import get_backend
-from accelmo.fitting.protocol import Command, ErrorReply, Evaluate, Stop
+from accelmo.fitting.protocol import Command, ErrorReply, Evaluate, GradReply, Stop
 from accelmo.fitting.worker_logging import attach_in_worker
 
 if TYPE_CHECKING:
@@ -26,11 +29,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.config import WorkerRuntime
-    from accelmo.fitting.protocol import Ack, GradReply, LossReply
+    from accelmo.fitting.protocol import Ack, LossReply
     from accelmo.machine.accelerators import Accelerator
     from accelmo.machine.machine_state import MachineState
 
 LOGGER = logging.getLogger(__name__)
+
+#: pymadng raises ``RuntimeError`` with this prefix when MAD-NG reported a Lua or C error.
+MAD_ERROR_PREFIX = "MAD Errored"
 
 # Type variable for worker data type
 WorkerDataType = TypeVar("WorkerDataType")
@@ -68,6 +74,7 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
     """
 
     engine: Any
+    start_knobs: dict[str, float]
 
     def __init__(
         self,
@@ -115,6 +122,40 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
     def evaluate(self, message: Evaluate) -> GradReply:
         """Answer one :class:`~accelmo.fitting.protocol.Evaluate` message."""
 
+    def replay_state(self) -> None:
+        """Re-apply what the parent changed since :class:`Start` to a rebuilt ``self.engine``."""
+
+    def evaluate_or_reject(self, message: Evaluate) -> GradReply:
+        """:meth:`evaluate`; a loss-only trial that fails MAD-NG is answered with a NaN loss.
+
+        The caller rejects a NaN loss as a failed step. A MAD-NG that died is restarted first;
+        one that reported an error is still usable. Other evaluations have no step to reject,
+        so they fail.
+        """
+        try:
+            return self.evaluate(message)
+        except (BrokenPipeError, RuntimeError) as exc:
+            died = isinstance(exc, BrokenPipeError)
+            if not (message.loss_only and (died or str(exc).startswith(MAD_ERROR_PREFIX))):
+                raise
+            LOGGER.warning(
+                "Worker %s: MAD-NG %s; rejecting the trial",
+                self.worker_id,
+                "died and is restarted" if died else "reported an error",
+            )
+            if died:
+                self.restart_engine()
+            return GradReply(self.worker_id, float("nan"), np.zeros(0))
+
+    def restart_engine(self) -> None:
+        """Replace the dead engine by a fresh one built from the :class:`Start` knobs."""
+        with contextlib.suppress(BrokenPipeError):
+            self.engine.close()
+        self.engine = None
+        gc.collect()  # frees the dead process's pipes: pymadng's select() caps the descriptors
+        self.on_start(self.start_knobs)
+        self.replay_state()
+
     def handle_command(self, command: Command) -> Ack | LossReply:
         """Answer one :class:`~accelmo.fitting.protocol.Command` message."""
         raise ValueError(f"Worker {self.worker_id}: unsupported command {command!r}")
@@ -148,7 +189,8 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
             message = self.conn.recv()
             if isinstance(message, Stop):
                 return
-            self.on_start(message.knobs)
+            self.start_knobs = message.knobs
+            self.on_start(self.start_knobs)
             failed = False
             while True:
                 message = self.conn.recv()
@@ -161,7 +203,7 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
                 if not isinstance(message, Evaluate):
                     raise ValueError(f"Worker {self.worker_id}: unexpected message {message!r}")
                 try:
-                    self.send_reply(self.evaluate(message))
+                    self.send_reply(self.evaluate_or_reject(message))
                 except Exception as exc:  # noqa: BLE001
                     self.send_error_payload(exc, phase="computation")
                     failed = True

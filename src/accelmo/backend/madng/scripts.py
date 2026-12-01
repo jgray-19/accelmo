@@ -24,10 +24,36 @@ SET_KNOBS_TPSA = (
     "for i, name in ipairs(set_names) do loaded_sequence[name]:set0(v[i]) end"
 )
 
+#: Knobs as plain numbers (the TPSA constant part), and back to TPSA parameters.
+KNOBS_TO_PLAIN = (
+    "for _, name in ipairs(knob_names) do loaded_sequence[name] = loaded_sequence[name]:get0() end"
+)
+KNOBS_TO_TPSA = (
+    "for _, name in ipairs(knob_names) do "
+    "loaded_sequence[name] = loaded_sequence[name] + da_x0_base[name] end"
+)
+#: A map without knob parameters: what validation and loss-only tracking propagate.
+PLAIN_DAMAP = "damap{nv=6, np=0, mo=1, po=1}"
+#: Parameter-free maps of batch ``batch`` at the current starts of its TPSA maps.
+PLAIN_PARTICLES = """
+da_plain_c = table.new(batch_size, 0)
+for i=1,batch_size do
+    local m = da_x0_c[batch][i]
+    da_plain_c[i] = da_plain_base:copy()
+    da_plain_c[i]:set0({m.x:get0(), m.px:get0(), m.y:get0(), m.py:get0(), m.t:get0(), m.pt:get0()})
+end
+"""
+
 TRACKING_OBSERVABLES = ("x", "y", "px", "py")
 LOGGER = logging.getLogger(__name__)
 TAB = "\t"
 PYTHON_IN_MAD = "python"
+#: Send ``{n_lost, n_total}`` of the flow ``mflw`` just tracked.
+_LOST_COUNT = f"""local n_lost = 0
+for i=1,batch_size do
+    if mflw[i] and mflw[i].status == 'lost' then n_lost = n_lost + 1 end
+end
+{PYTHON_IN_MAD}:send({{n_lost=n_lost, n_total=batch_size}}, true)"""
 
 
 def dump_debug_script(
@@ -285,11 +311,7 @@ def build_tracking_script(
 reset_before_tracking()
 local mflw = track_batch(save_data, da_x0_c[batch])
 
-local n_lost = 0
-for i=1,batch_size do
-    if mflw[i] and mflw[i].status == 'lost' then n_lost = n_lost + 1 end
-end
-{PYTHON_IN_MAD}:send({{n_lost=n_lost, n_total=batch_size}}, true)
+{_LOST_COUNT}
 {_send_block(observables, include_start_derivatives=include_start_derivatives)}
 """
 
@@ -347,6 +369,24 @@ function reset_before_validation()
 {_reset_block(observables)}
     end
 end
+"""
+
+
+def build_plain_init_script(observables: tuple[str, ...]) -> str:
+    """Build the loss-only initialisation: the validation tables and the parameter-free base map."""
+    return f"{build_validation_init_script(observables)}\nda_plain_base = {PLAIN_DAMAP}\n"
+
+
+def build_plain_track_script(observables: tuple[str, ...]) -> str:
+    """Build the loss-only tracking script: plain maps (``PLAIN_PARTICLES``), the lost count, no derivatives."""
+    observables = _validate_observables(observables)
+    return f"""-- Generated plain tracking script
+{PLAIN_PARTICLES}
+reset_before_validation()
+local mflw = track_batch(save_val_data, da_plain_c)
+
+{_LOST_COUNT}
+{_send_block(observables, include_derivatives=False)}
 """
 
 

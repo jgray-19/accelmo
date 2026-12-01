@@ -37,12 +37,17 @@ def inverse_variances(sigmas: np.ndarray) -> np.ndarray:
     return np.divide(1.0, sigmas**2, out=np.zeros_like(sigmas), where=sigmas > 0)
 
 
+def quadratic_prior_loss(params: np.ndarray, prior: np.ndarray) -> float:
+    """``params^T prior params``."""
+    return float(params @ prior @ params)
+
+
 def add_quadratic_prior(
     loss: float, grad: np.ndarray, hessian: np.ndarray, params: np.ndarray, prior: np.ndarray
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """``loss``, ``grad`` and ``hessian`` plus those of ``params^T prior params``."""
     return (
-        loss + float(params @ prior @ params),
+        loss + quadratic_prior_loss(params, prior),
         grad + 2.0 * prior @ params,
         hessian + 2.0 * prior,
     )

@@ -17,7 +17,7 @@ dependencies = [
     "threadpoolctl",
     "pandas",
     "tfs-pandas",
-    "pymadng>=0.10.0",
+    "pymadng>=1.0.0",
     "pymadng-utils>=0.0.2",
     "matplotlib",
     "uncertainties",

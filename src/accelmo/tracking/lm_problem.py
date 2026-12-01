@@ -1,4 +1,4 @@
-"""The tracking Levenberg-Marquardt objective: knobs, BPM gains and optionally the particle starts."""
+"""The tracking Levenberg-Marquardt objective: knobs, BPM readout and optionally the particle starts."""
 
 from __future__ import annotations
 
@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.sparse import block_diag
 
-from accelmo.fitting.bpm_gains import without_bpm_gains
+from accelmo.fitting.bpm_readout import without_bpm_readout
 from accelmo.fitting.lm_loop import LMPoint, LMProblem
 from accelmo.fitting.priors import (
     ZERO_MEAN_SIGMA,
     add_quadratic_prior,
     inverse_variances,
     quadratic_prior,
+    quadratic_prior_loss,
 )
 from accelmo.fitting.protocol import Evaluate
 from accelmo.fitting.reduction import reduce_replies
@@ -75,22 +76,24 @@ def chain_starts_through_gains(
 class TrackingLMProblem(LMProblem):
     """Loss, gradient and Gauss-Newton Hessian of the tracking fit over every batch.
 
-    The parameters are the ``names`` (magnet knobs, then the BPM gains, the last
-    ``n_gains``). With ``fit_start_coords`` every training particle's start (x, px, y, py)
+    The parameters are the ``names`` (magnet knobs, then the BPM readout parameters, the
+    last ``n_readout``). With ``fit_start_coords`` every training particle's start (x, px, y, py)
     follows them in session particle order and is pushed to the workers before each
     evaluation. With ``starts_follow_gains`` the starts are the callback's
     :class:`StartGainMap` at the trial gains.
     """
 
+    loss_only_trials = True
+
     def __init__(
         self,
         session: TrackingSession,
         names: list[str],
-        n_gains: int,
+        n_readout: int,
         num_batches: int,
         parameters: TrackingParameters,
         knob_sigma: np.ndarray,
-        gain_ridge: float,
+        readout_ridge: np.ndarray,
         callback: Callable[[dict[str, float], dict[str, float]], np.ndarray | StartGainMap | None]
         | None,
         model_values: dict[str, float],
@@ -98,7 +101,7 @@ class TrackingLMProblem(LMProblem):
         self.session = session
         self.names = names
         self.n_knobs = len(names)
-        self.gains = slice(self.n_knobs - n_gains, self.n_knobs)
+        self.gains = slice(self.n_knobs - n_readout, self.n_knobs)
         self.n_batches = num_batches
         self.fit_starts = parameters.fit_start_coords
         self.follow = parameters.starts_follow_gains
@@ -108,12 +111,12 @@ class TrackingLMProblem(LMProblem):
         self.n_train = sum(counts)
         if self.fit_starts and session.validation:
             raise ValueError("fit_start_coords needs a fit without validation workers")
-        if self.follow and (self.fit_starts or not n_gains):
+        if self.follow and (self.fit_starts or not n_readout):
             raise ValueError("starts_follow_gains needs fitted gains and no fit_start_coords")
 
         ridge = np.zeros(self.n_knobs)
-        ridge[self.gains] = gain_ridge
-        # A gain named in knob_sigmas overrides bpm_gain_sigma.
+        ridge[self.gains] = readout_ridge
+        # A readout parameter named in knob_sigmas overrides bpm_gain_sigma / bpm_roll_sigma.
         ridge = np.where(knob_sigma > 0, inverse_variances(knob_sigma), ridge)
         zero_mean = [
             np.array([i for i, name in enumerate(names) if name.startswith(f"bpmgain.{plane}.")])
@@ -148,13 +151,27 @@ class TrackingLMProblem(LMProblem):
         """The ``names`` entries of ``params`` as a knob dict."""
         return dict(zip(self.names, (float(v) for v in params[: self.n_knobs]), strict=True))
 
-    def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
-        """Push the starts for ``params``, evaluate every batch and chain/prior the result."""
-        knobs = self.knobs(params)
+    def _push_starts(self, params: np.ndarray) -> None:
+        """Send the workers the starts that go with ``params`` (fitted, or following the gains)."""
         if self.fit_starts:
             self.session.send_init_condition_updates(params[self.n_knobs :].reshape(-1, 4))
         if self.start_map is not None:
             self.session.send_init_condition_updates(self.start_map.at(params[self.gains]))
+
+    def trial_loss(self, params: np.ndarray) -> float | None:
+        """The loss alone at ``params`` (plain tracking), ``None`` when a particle is lost."""
+        self._push_starts(params)
+        loss = 0.0
+        for _, reduced in self._evaluate_batches(self.knobs(params), loss_only=True):
+            if reduced.particle_lost:
+                return None
+            loss += reduced.loss
+        return loss + quadratic_prior_loss(params[: self.n_knobs], self.prior_matrix)
+
+    def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
+        """Push the starts for ``params``, evaluate every batch and chain/prior the result."""
+        knobs = self.knobs(params)
+        self._push_starts(params)
         loss, grad, hessian, lost, per_batch = self._gather(knobs)
         hessian = np.array(hessian)
         if self.start_map is not None and not lost:
@@ -189,7 +206,7 @@ class TrackingLMProblem(LMProblem):
             return False
         fitted = self.knobs(params)
         coords = self.callback(
-            {**self.model_values, **without_bpm_gains(fitted)}, {**self.model_values, **fitted}
+            {**self.model_values, **without_bpm_readout(fitted)}, {**self.model_values, **fitted}
         )
         if coords is None or self.fit_starts:  # fitted starts: the callback only observes
             return False
@@ -205,15 +222,19 @@ class TrackingLMProblem(LMProblem):
         self._pushed = coords
         return moved
 
+    def _evaluate_batches(self, knobs: dict[str, float], **flags: bool):
+        """Each batch's worker replies and their reduction, evaluated with ``flags`` (see :class:`Evaluate`)."""
+        channels = self.session.training.channels
+        for batch in range(self.n_batches):
+            channels.send_all(Evaluate(knobs, batch, **flags))
+            replies = channels.recv_all()
+            yield replies, reduce_replies(replies, self.n_knobs)
+
     def _gather(self, knobs: dict[str, float]) -> tuple[float, np.ndarray, np.ndarray, bool, list]:
         """Summed knob loss/grad/Hessian and, per batch, the replies in worker order."""
-        channels = self.session.training.channels
         n = self.n_knobs
         loss, grad, hessian, lost, per_batch = 0.0, np.zeros(n), np.zeros((n, n)), False, []
-        for batch in range(self.n_batches):
-            channels.send_all(Evaluate(knobs, batch, curvature=True))
-            replies = channels.recv_all()
-            reduced = reduce_replies(replies, self.n_knobs)
+        for replies, reduced in self._evaluate_batches(knobs, curvature=True):
             loss += reduced.loss
             grad = grad + reduced.grad
             if reduced.normal is None:

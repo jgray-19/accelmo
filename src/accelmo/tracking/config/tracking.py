@@ -408,7 +408,7 @@ class ACDSinusoidTrackingPlan(_AcdPlan):
     Each file is cut into back-to-back tracks of ``turns_per_track`` turns: one starts at the
     file's first turn and a new one every ``turns_per_track`` turns, each seeded from the
     measured before-marker at its start turn. The kick comes from the model AC kickers
-    ``AC_KICKERS`` (PSB ``acd_drive_tunes``).
+    ``AC_KICKERS`` (``acd_drive_tunes``).
     """
 
     #: Turns tracked from each start, and the spacing of the starts.
