@@ -21,7 +21,10 @@ from accelmo.backend.madng.interface import MadInterface
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_TWISS_INIT,
+    KNOBS_TO_PLAIN,
+    KNOBS_TO_TPSA,
     PARTICLE_MAPS,
+    PLAIN_DAMAP,
     PYTHON_IN_MAD,
     SCALE_GLOBALS,
     SECOND_ORDER,
@@ -29,6 +32,8 @@ from accelmo.backend.madng.scripts import (
     SET_KNOBS_PLAIN,
     SET_KNOBS_TPSA,
     TRACK_BATCH,
+    build_plain_init_script,
+    build_plain_track_script,
     build_track_speedup_script,
     build_tracking_init_script,
     build_tracking_preflight_script,
@@ -165,12 +170,15 @@ class TrackingEngine:
         self._install_knob_parameters(accelerator)
         self._build_scripts(config)
         self._save_start = False
+        #: Knobs are plain numbers (after :meth:`track_plain`) until the next TPSA call.
+        self._plain = False
+        self._plain_ready = False
 
     def _install_knob_parameters(self, accelerator: Accelerator) -> None:
         """Knobs as TPSA parameters; a validation engine tracks numbers only."""
         mad = self.session.mad
         if self.plan.validation:
-            mad.send("da_x0_base = damap{nv=6, np=0, mo=1, po=1}")
+            mad.send(f"da_x0_base = {PLAIN_DAMAP}")
             return
         self.session.fitted_knobs_without_pt()
         self.session.create_base_damap(knob_order=1)
@@ -198,6 +206,8 @@ end
         self._start_track_script = build_tracking_script(
             observables, include_start_derivatives=True
         )
+        self._plain_init_script = build_plain_init_script(observables)
+        self._plain_track_script = build_plain_track_script(observables)
         for name, text in (
             ("run_track_init", self._init_script),
             ("run_track", self._track_script),
@@ -213,7 +223,13 @@ end
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_knobs`."""
+        self._ensure_tpsa()
         self.session.set_knobs(knobs, plain=self.plan.validation)
+
+    def _ensure_tpsa(self) -> None:
+        if self._plain:
+            self.session.mad.send(KNOBS_TO_TPSA)
+            self._plain = False
 
     def load_particles(
         self, init_coords: list[list[list[float]]], init_pts: list[list[float]]
@@ -268,6 +284,7 @@ end
 
     def preflight(self) -> dict[str, int | bool]:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.preflight`."""
+        self._ensure_tpsa()
         mad = self.session.mad
         mad.send(build_tracking_preflight_script())
         return mad.recv()
@@ -279,16 +296,17 @@ end
 
     def track(self, batch: int, *, start_derivatives: bool) -> TrackResult:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.track`."""
+        self._ensure_tpsa()
         mad = self.session.mad
         observables = self.plan.observables
         mad.send(f"batch = {batch + 1}")
         if self.plan.validation:
             mad.send(self._track_script)
-            return TrackResult({o: np.asarray(mad.recv()).squeeze(-1) for o in observables})
+            return TrackResult(self._recv_observables())
         self._set_save_start(start_derivatives)
         mad.send(self._start_track_script if start_derivatives else self._track_script)
         loss_info: dict = mad.recv()
-        obs = {o: np.asarray(mad.recv()).squeeze(-1) for o in observables}
+        obs = self._recv_observables()
         # MAD stores (points, knobs) rows; the result is (particles, knobs, points).
         d_dk = {o: np.stack(mad.recv(), axis=0).transpose(0, 2, 1) for o in observables}
         d_dc0 = (
@@ -296,14 +314,34 @@ end
         )
         return TrackResult(obs, d_dk, d_dc0, int(loss_info["n_lost"]), int(loss_info["n_total"]))
 
+    def _recv_observables(self) -> dict[str, np.ndarray]:
+        return {o: np.asarray(self.session.mad.recv()).squeeze(-1) for o in self.plan.observables}
+
+    def track_plain(self, batch: int) -> TrackResult:
+        """See :meth:`accelmo.backend.protocol.TrackingEngine.track_plain`."""
+        mad = self.session.mad
+        if not self._plain:
+            if not self._plain_ready:
+                mad.send(self._plain_init_script)
+                self._plain_ready = True
+            mad.send(KNOBS_TO_PLAIN)
+            self._plain = True
+        mad.send(f"batch = {batch + 1}")
+        mad.send(self._plain_track_script)
+        loss_info: dict = mad.recv()
+        obs = self._recv_observables()
+        return TrackResult(obs, n_lost=int(loss_info["n_lost"]), n_total=int(loss_info["n_total"]))
+
     def begin_second_order(self) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.begin_second_order`."""
+        self._ensure_tpsa()
         self.session.mad.send(SECOND_ORDER_REBUILD.read_text())
 
     def second_order(
         self, batch: int, weighted_residuals: dict[str, np.ndarray]
     ) -> SecondOrderBlocks:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.second_order`."""
+        self._ensure_tpsa()
         mad = self.session.mad
         observables = self.plan.observables
         mad["observables"] = list(observables)

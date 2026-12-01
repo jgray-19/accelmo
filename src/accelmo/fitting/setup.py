@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from pymadng_utils.io.utils import read_knobs
 
 from accelmo.backend import get_backend
-from accelmo.fitting.bpm_gains import is_bpm_gain
+from accelmo.fitting.bpm_readout import is_bpm_readout
 from accelmo.fitting.config import OutputConfig
 from accelmo.machine.knob_names import is_magnet_strength_name
 from accelmo.runlog import RunLog
@@ -200,7 +200,7 @@ class MachineSetup:
         if provided is not None:
             invalid: list[str] = []
             for name, value in provided.items():
-                if name in knob_name_set or is_bpm_gain(name):
+                if name in knob_name_set or is_bpm_readout(name):
                     continue
                 if name == "pt" or is_magnet_strength_name(name):
                     self.initial_model_values[name] = value

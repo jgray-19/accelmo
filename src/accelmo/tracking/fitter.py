@@ -24,15 +24,17 @@ import numpy as np
 
 from accelmo.config import TrackingParameters
 from accelmo.dashboard import FitDashboard
-from accelmo.fitting.bpm_gains import (
-    bpm_gain_names,
-    only_bpm_gains,
-    without_bpm_gains,
+from accelmo.fitting.bpm_readout import (
+    ROLL_PREFIX,
+    ReadoutLayout,
+    only_bpm_readout,
+    roll_names,
+    without_bpm_readout,
 )
 from accelmo.fitting.config import OutputConfig
 from accelmo.fitting.lifecycle import run_with_workers
 from accelmo.fitting.lm_loop import run_levenberg_marquardt
-from accelmo.fitting.priors import knob_sigma_array
+from accelmo.fitting.priors import inverse_variances, knob_sigma_array
 from accelmo.fitting.results import FitDiagnostics, FitResult, UncertaintyInfo
 from accelmo.fitting.setup import MachineSetup
 from accelmo.fitting.uncertainty import sandwich_uncertainties
@@ -210,15 +212,16 @@ class TrackingFitter:
         self.worker_plans: dict[int, list[TrackingWorkerConfig]]
         with self.dashboard.phase("data"):
             self.data_manager: DataManager | None = self._load_data()
-        # Every BPM the fit reads gets an x and a y gain; markers are not BPMs.
-        self.gain_bpms: tuple[str, ...] = (
+        # Every BPM the fit reads gets an x and a y gain (and a roll); markers are not BPMs.
+        self.readout = ReadoutLayout(
             tuple(b for b in self.machine.all_bpms if b not in self.tracking_plan.extra_markers)
             if self.parameters.bpm_gain_sigma is not None
-            else ()
+            else (),
+            rolls=self.parameters.bpm_roll_sigma is not None,
         )
-        self.gain_names = bpm_gain_names(self.gain_bpms)
-        #: Every fitted parameter, in uncertainty order: magnet knobs, then gains.
-        self.knob_names = list(self.machine.knob_names) + self.gain_names
+        self.readout_names = self.readout.names
+        #: Every fitted parameter, in uncertainty order: magnet knobs, then the readout.
+        self.knob_names = list(self.machine.knob_names) + self.readout_names
         self.lm_config: LevenbergMarquardtConfig | None = None
         self.loop: SGDLoop | None = None
         #: Prior width per fitted parameter (0 = none), from ``knob_sigmas`` as POCO resolves it.
@@ -252,7 +255,7 @@ class TrackingFitter:
             resume=checkpoint_config is not None and checkpoint_config.restore_from_checkpoint,
         )
         include_uncertainty = self.machine.output_config.include_uncertainty
-        start_knobs = self._with_gains(self.machine.worker_start_knobs)
+        start_knobs = self._with_readout(self.machine.worker_start_knobs)
         if run_log is not None:
             self.dashboard.run_log_path = run_log.directory
             self._log_workers_in(run_log.directory / WORKER_LOG_PATH)
@@ -273,14 +276,15 @@ class TrackingFitter:
                 final_knobs = self._solve_lm(session, run_log, self.lm_config)
             else:
                 assert self.loop is not None
-                initial_knobs = self._with_gains(self.machine.initial_knobs)
+                initial_knobs = self._with_readout(self.machine.initial_knobs)
                 self.dashboard.begin_fit(
                     max_epochs=self.loop.config.max_epochs,
                     n_points=session.n_training_points,
                     n_params=len(self.knob_names),
                     start_knobs=initial_knobs,
                     knob_sigmas=dict(zip(self.knob_names, self.knob_sigma, strict=True)),
-                    gain_names=self.gain_names,
+                    gain_names=self.readout_names,
+                    roll_names=roll_names(self.readout_names),
                     stage_epochs=self.loop.config.stage_epochs,
                 )
                 final_knobs = self.loop.run(
@@ -293,8 +297,8 @@ class TrackingFitter:
                     validation_loss_fn=session.validation_loss,
                     loss_callback=self.options.loss_callback,
                     epoch_end_hook=self._epoch_end_hook(session),
-                    gain_names=self.gain_names,
-                    gain_ridge=self._gain_ridge(),
+                    gain_names=self.readout_names,
+                    readout_ridge=self._readout_ridge(),
                 )
 
             # Workers still hold the last batch's knobs; the uncertainty must be
@@ -320,11 +324,11 @@ class TrackingFitter:
             self.dashboard.close()
         uncertainties = self._uncertainties(final_knobs, collection)
         return FitResult(
-            knobs=without_bpm_gains(final_knobs),
-            uncertainties=without_bpm_gains(uncertainties),
+            knobs=without_bpm_readout(final_knobs),
+            uncertainties=without_bpm_readout(uncertainties),
             diagnostics=self.diagnostics if self.loop is None else self.loop.diagnostics,
-            extra=only_bpm_gains(final_knobs),
-            extra_uncertainties=only_bpm_gains(uncertainties),
+            extra=only_bpm_readout(final_knobs),
+            extra_uncertainties=only_bpm_readout(uncertainties),
             uncertainty=self._uncertainty_info(collection),
         )
 
@@ -345,7 +349,7 @@ class TrackingFitter:
         )
         self.dashboard.fact("points", f"{session.n_training_points:,}{validation}")
         self.dashboard.fact(
-            "knobs", f"{len(self.machine.knob_names)}  gains {len(self.gain_names)}"
+            "knobs", f"{len(self.machine.knob_names)}  readout {len(self.readout_names)}"
         )
         self.dashboard.fact("batches", self.tracking_data.num_batches)
         self.dashboard.fact(
@@ -433,7 +437,7 @@ class TrackingFitter:
         Hessian that ran (a requested true Hessian that cannot run is replaced, see
         :meth:`TrackingSession.stop_and_collect_uncertainty`) and logs their ratio.
         """
-        start_knobs = self._with_gains(knobs)
+        start_knobs = self._with_readout(knobs)
         session = self.start_session(start_knobs)
         try:
             starts = self.fitted_starts if self.fitted_starts.size else self.options.initial_starts
@@ -475,17 +479,17 @@ class TrackingFitter:
         problem = TrackingLMProblem(
             session,
             list(self.knob_names),
-            len(self.gain_names),
+            len(self.readout_names),
             self.tracking_data.num_batches,
             self.parameters,
             self.knob_sigma,
-            self._gain_ridge(),
+            self._readout_ridge(),
             self.options.initial_conditions_callback,
             self.machine.initial_model_values,
         )
         self._prior = problem.prior_matrix
 
-        initial = problem.initial_params(self._with_gains(self.machine.initial_knobs))
+        initial = problem.initial_params(self._with_readout(self.machine.initial_knobs))
         self._lm_best = problem.knobs(initial)
         names = problem.param_names()
         self.dashboard.begin_fit(
@@ -494,7 +498,8 @@ class TrackingFitter:
             n_params=len(names),
             start_knobs=dict(zip(names, initial.tolist(), strict=True)),
             knob_sigmas=dict(zip(self.knob_names, self.knob_sigma, strict=True)),
-            gain_names=self.gain_names,
+            gain_names=self.readout_names,
+            roll_names=roll_names(self.readout_names),
             loss_is_total=True,
             unit="iter",
             rate_name="λ",
@@ -516,17 +521,18 @@ class TrackingFitter:
             session.send_init_condition_updates(self.fitted_starts)
         return self._lm_best
 
-    def _with_gains(self, knobs: dict[str, float]) -> dict[str, float]:
-        """``knobs`` plus every fitted gain at its starting value: ``initial_knob_strengths``, else zero."""
+    def _with_readout(self, knobs: dict[str, float]) -> dict[str, float]:
+        """``knobs`` plus every readout parameter at its start: ``initial_knob_strengths``, else zero."""
         initial = self.options.initial_knob_strengths or {}
-        return {**knobs, **{name: float(initial.get(name, 0.0)) for name in self.gain_names}}
+        return {**knobs, **{name: float(initial.get(name, 0.0)) for name in self.readout_names}}
 
-    def _gain_ridge(self) -> float:
-        """The gain prior ``1/σ²``, in the chi-square units of the workers' gain sums."""
-        sigma = self.parameters.bpm_gain_sigma
-        if not self.gain_names or sigma is None:
-            return 0.0
-        return 1.0 / sigma**2
+    def _readout_ridge(self) -> np.ndarray:
+        """The readout prior ``1/σ²`` per readout parameter, in chi-square units."""
+        gain, roll = self.parameters.bpm_gain_sigma, self.parameters.bpm_roll_sigma
+        sigmas = [
+            roll if name.startswith(f"{ROLL_PREFIX}.") else gain for name in self.readout_names
+        ]
+        return inverse_variances(np.array(sigmas, dtype=float))
 
     def start_session(
         self,
@@ -547,7 +553,7 @@ class TrackingFitter:
             enable_validation = self.tracking_plan.enable_validation
         data = self.data_manager
         if start_knobs is None:
-            start_knobs = self._with_gains(self.machine.worker_start_knobs)
+            start_knobs = self._with_readout(self.machine.worker_start_knobs)
         self.session = TrackingSession(
             self.machine.accelerator,
             self.runtime,
@@ -558,7 +564,7 @@ class TrackingFitter:
             file_turn_map=data.file_map,
             worker_plans=self.worker_plans,
             machine_deltaps=self.machine_deltaps,
-            gain_bpms=self.gain_bpms,
+            readout=self.readout,
         )
         self.session.start(data.tracks, start_knobs)
         return self.session
@@ -713,7 +719,7 @@ def initial_conditions_hook(
     pushed: dict[str, np.ndarray] = {}
 
     def hook(current_knobs: dict[str, float], best_knobs: dict[str, float]) -> str | None:
-        current_knobs = without_bpm_gains(current_knobs)
+        current_knobs = without_bpm_readout(current_knobs)
         new_coords = callback(
             {**fixed, **current_knobs}, {**fixed, **best_knobs} if best_knobs else best_knobs
         )
@@ -847,7 +853,7 @@ class ACDMarkerFitter(TrackingFitter):
 class ACDSinusoidFitter(TrackingFitter):
     """Fit AC-dipole data tracked forward over many turns through the model AC kickers.
 
-    The accelerator must install the kickers (PSB ``acd_drive_tunes``); fitting the ``acd``
+    The accelerator must install the kickers (``acd_drive_tunes``); fitting the ``acd``
     family adds their (a, b) volts as knobs. Each file is cut into back-to-back tracks of
     ``turns_per_track`` turns (see :class:`ACDSinusoidTrackingPlan`).
     """

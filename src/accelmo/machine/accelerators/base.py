@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from pymadng_utils.accelerators.base import Accelerator as BaseAccelerator
+from pymadng_utils.mad.ac_kickers import AC_KICKERS
 
 LOGGER = logging.getLogger(__name__)
 _INDEXED_RESULT_MULTIPOLE_RE = re.compile(r"\.(knl|ksl)\[(\d+)\]$")
@@ -101,6 +102,7 @@ class Accelerator(BaseAccelerator, ABC):
         optimise_energy: bool = False,
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
+        acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
         **kwargs,
     ):
         """Initialise base accelerator.
@@ -116,6 +118,10 @@ class Accelerator(BaseAccelerator, ABC):
             optimise_energy: Fit the beam energy (``pt``)
             custom_knobs_to_optimise: Extra global knob names to fit
             backend: Model backend of the fits (``accelmo.backend.BACKENDS``)
+            acd_drive_tunes: Installs flattop AC kickers at the AC dipole: one (qx, qy) drive
+                tune pair per measurement file. Each plane is kicked by a sin(phi) + b cos(phi)
+                (``AC_KICKERS``, knobs ``hackicker_a.volt`` etc., start at 0). With more than
+                one file each file gets its own (a, b) knobs (``hackicker_a.volt_f<i>``).
         """
         super().__init__(
             sequence_file=sequence_file,
@@ -129,6 +135,12 @@ class Accelerator(BaseAccelerator, ABC):
         self.optimise_energy = optimise_energy
         self.custom_knobs_to_optimise = custom_knobs_to_optimise
         self.backend = backend
+        self.acd_drive_tunes = acd_drive_tunes
+        if "acd" in self.errors and acd_drive_tunes is None:
+            raise ValueError("Fitting the acd family needs acd_drive_tunes")
+        self.acd_files = len(acd_drive_tunes or ((),))
+        if self.acd_files > 1 and "volt" not in self.errors.get("acd", ()):
+            raise ValueError("More than one ACD file needs the kick fitted (one (a, b) per file)")
 
     def selection_kwargs(self) -> dict:
         """Return the constructor kwargs describing what is optimised (for ``copy_with``)."""
@@ -253,18 +265,24 @@ class Accelerator(BaseAccelerator, ABC):
         names = self.format_result_knob_names(list(knobs))
         return dict(zip(names, knobs.values(), strict=True))
 
+    def format_result_uncertainties(self, sigmas: dict[str, float]) -> dict[str, float]:
+        """:meth:`format_result_knobs` for standard deviations (a sign-flipped knob keeps sigma)."""
+        return {name: abs(value) for name, value in self.format_result_knobs(sigmas).items()}
+
     @property
     def has_ac_kickers(self) -> bool:
-        """True when the model has turn-dependent AC kickers (their phase depends on the start turn)."""
-        return False
+        """True when ``acd_drive_tunes`` is set (the kicks' phase depends on the start turn)."""
+        return self.acd_drive_tunes is not None
 
     def ac_kicker_freqs(self, file_index: int) -> tuple[float, float] | None:
-        """AC-kicker (h, v) drive tunes of measurement file ``file_index``."""
-        return None
+        """Drive tunes of the AC kickers for file ``file_index``."""
+        return None if self.acd_drive_tunes is None else self.acd_drive_tunes[file_index]
 
     def ac_kicker_volt_knobs(self, file_index: int) -> tuple[str, ...] | None:
-        """Per-file volt (a, b) knob names of the AC kickers (``None``: shared knobs)."""
-        return None
+        """Per-file AC-kicker voltage knobs, or None with one ACD file."""
+        if self.acd_files == 1:
+            return None
+        return tuple(f"{name}.volt_f{file_index}" for name in AC_KICKERS)
 
     def get_perturbation_families(self) -> dict[str, dict[str, str | float | dict]]:
         """Return per-family override metadata keyed by family code d/q/s."""

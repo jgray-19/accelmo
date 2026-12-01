@@ -9,10 +9,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.dashboard import FitDashboard
+from accelmo.fitting.bpm_readout import roll_names
 from accelmo.fitting.lifecycle import run_with_workers
 from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
 from accelmo.fitting.pool import WorkerPool
-from accelmo.fitting.priors import add_quadratic_prior, inverse_variances, knob_sigma_array
+from accelmo.fitting.priors import (
+    add_quadratic_prior,
+    inverse_variances,
+    knob_sigma_array,
+    quadratic_prior_loss,
+)
 from accelmo.fitting.protocol import Evaluate, GradReply, Start
 from accelmo.fitting.reduction import reduce_replies
 from accelmo.fitting.results import FitDiagnostics, FitResult
@@ -129,7 +135,7 @@ class _KnobProblem(LMProblem):
         )
         if reduced.particle_lost:
             return None
-        return reduced.loss + float(params @ self.prior @ params)
+        return reduced.loss + quadratic_prior_loss(params, self.prior)
 
     def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
         reduced = reduce_replies(self.evaluate_workers(self.knobs(params)), len(self.knob_names))
@@ -270,7 +276,7 @@ class LMFitter:
             sigmas = hessian_uncertainties(normal_matrix)
         return FitResult(
             knobs=self.machine.accelerator.format_result_knobs(knobs),
-            uncertainties=self.machine.accelerator.format_result_knobs(
+            uncertainties=self.machine.accelerator.format_result_uncertainties(
                 dict(zip(knob_names, sigmas.tolist(), strict=False))
             ),
             diagnostics=self.diagnostics,
@@ -344,6 +350,7 @@ class LMFitter:
             start_knobs=dict(zip(param_names, initial.tolist(), strict=True)),
             knob_sigmas=dict(zip(self.machine.knob_names, self.knob_sigma, strict=True)),
             gain_names=gain_names or [],
+            roll_names=roll_names(gain_names or []),
             loss_is_total=True,
             unit="iter",
             rate_name="λ",

@@ -77,6 +77,11 @@ class LHC(BaseLHC, Accelerator):
             {"hkicker": PATTERN_CORRECTOR, "vkicker": PATTERN_CORRECTOR},
             errors=frozenset({"kick"}),
         ),
+        # Flattop AC kickers installed at the AC dipole (``acd_drive_tunes``).
+        "acd": MagnetFamily(
+            {"hackicker": "^hackicker_[ab]$", "vackicker": "^vackicker_[ab]$"},
+            errors=frozenset({"volt"}),
+        ),
     }
 
     def __init__(
@@ -93,6 +98,7 @@ class LHC(BaseLHC, Accelerator):
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
         seq_dir: int | None = None,
+        acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
     ):
         """Initialise LHC accelerator for a specific beam.
 
@@ -106,6 +112,7 @@ class LHC(BaseLHC, Accelerator):
             misalignments: Alignment errors to fit (``quad``: dy, ``other_quad``: dx/dy)
             optimise_energy: Whether to optimise beam energy
             normalise_bends: Whether to normalise bend strengths (default: when fitting bend k0)
+            acd_drive_tunes: One (qx, qy) AC-dipole drive tune pair per file (see ``Accelerator``)
             seq_dir: Sequence direction, required for beam 2: -1 for the MAD-X beam-2 sequence,
                 1 for the beam-4 sequence (also named ``lhcb2``)
 
@@ -127,6 +134,7 @@ class LHC(BaseLHC, Accelerator):
             custom_knobs_to_optimise=custom_knobs_to_optimise,
             backend=backend,
             seq_dir=seq_dir,
+            acd_drive_tunes=acd_drive_tunes,
         )
         if normalise_bends is None:
             normalise_bends = self.optimises("bend", "k0")
@@ -143,6 +151,7 @@ class LHC(BaseLHC, Accelerator):
             "bpm_pattern": self.bpm_pattern,
             "normalise_bends": self.normalise_bends,
             "seq_dir": self.seq_dir,
+            "acd_drive_tunes": self.acd_drive_tunes,
             **self.selection_kwargs(),
         }
         return LHC(**{**kwargs, **overrides})

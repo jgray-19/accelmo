@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.config import UNCERTAINTY_HESSIANS
-from accelmo.fitting.bpm_gains import without_bpm_gains
+from accelmo.fitting.bpm_readout import NO_READOUT, ReadoutLayout, without_bpm_readout
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import (
     LossReply,
@@ -70,7 +70,7 @@ class TrackingSession:
         file_turn_map: dict[int, int],
         worker_plans: dict[int, list[TrackingWorkerConfig]],
         machine_deltaps: list[float],
-        gain_bpms: tuple[str, ...] = (),
+        readout: ReadoutLayout = NO_READOUT,
     ) -> None:
         self.runtime = runtime
         self.tracking_data = tracking_data
@@ -80,15 +80,17 @@ class TrackingSession:
         self.file_turn_map = file_turn_map
         self.worker_plans = worker_plans
         self.machine_deltaps = machine_deltaps
-        self.payload_builder = WorkerPayloadBuilder(accelerator, gain_bpms)
+        self.payload_builder = WorkerPayloadBuilder(accelerator, readout)
         self.training: WorkerPool[TrackingWorkerConfig] = WorkerPool()
         self.validation: WorkerPool[TrackingWorkerConfig] = WorkerPool()
-        #: Parameters of the MAD-NG maps (magnet knobs): no gains, and not ``pt``.
+        #: Parameters of the MAD-NG maps (magnet knobs): no readout, and not ``pt``.
         self.n_mad_knobs = 0
 
     def start(self, tracks: dict[int, FileTracks], initial_knobs: dict[str, float]) -> None:
         """Spawn the training and validation workers, each starting from ``initial_knobs``."""
-        self.n_mad_knobs = len([name for name in without_bpm_gains(initial_knobs) if name != "pt"])
+        self.n_mad_knobs = len(
+            [name for name in without_bpm_readout(initial_knobs) if name != "pt"]
+        )
         training_payloads, validation_payloads = self.build_payloads(tracks)
         LOGGER.debug(
             "Starting %d trn worker(s) + %d held-out val worker(s)",

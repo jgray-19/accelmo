@@ -178,6 +178,9 @@ class TrackingEngine(Protocol):
     def track(self, batch: int, *, start_derivatives: bool) -> TrackResult:
         """Track batch ``batch`` (0-based); ``start_derivatives`` also fills ``d_dc0``."""
 
+    def track_plain(self, batch: int) -> TrackResult:
+        """Track batch ``batch`` (0-based) at the current knobs and starts, observables and lost count only; the next ``set_knobs`` or ``track`` restores the derivatives."""
+
     def begin_second_order(self) -> None:
         """Switch to second-order derivatives, keeping the knobs, starts and ``pt``; ``track`` still works."""
 
