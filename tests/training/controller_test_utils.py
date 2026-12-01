@@ -329,7 +329,7 @@ def _generate_kicker_track(
     mad_twiss = _load_mad_twiss_for_tracking(interface_with_beam, dpp_value)
     tws = line.twiss(method="4d")
     frev = float(1.0 / tws.t_rev0)
-    s_kicker = float(line.get_s_position(kicker_name))
+    s_kicker = float(line.get_table()["s", kicker_name])
     knl, ksl = _knl_ksl(kick_strength, kick_plane)
 
     kicked_line = line.copy()
