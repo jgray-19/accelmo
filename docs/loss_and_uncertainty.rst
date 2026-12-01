@@ -84,7 +84,7 @@ A fitter reports its knobs in *optimisation space*:
 
 * A field error is the change of the integrated strength, for example ``MQ.12R3.B1.dk1l`` is
   the change of :math:`k_1 L` in m⁻¹.
-* A misalignment is the offset or angle itself: ``.dx``, ``.dy``, ``.ds`` in m, ``.tilt`` in rad.
+* A misalignment is the offset or angle itself: ``.dx``, ``.dy``, ``.dz`` in m, ``.tilt`` in rad.
 * The beam energy is fitted as ``pt``; a ``deltap`` given as a starting value is converted
   to ``pt``.
 

@@ -213,9 +213,9 @@ class TestPSBAccelerator:
             ring=3,
             sequence_file=test_sequence_file,
             errors={"quad": {"k0s", "k1s"}},
-            misalignments={"quad": {"ds"}},
+            misalignments={"quad": {"dz"}},
         )
         copy = psb.copy_with(optimise_energy=True)
         assert copy.errors == {"quad": frozenset({"k0s", "k1s"})}
-        assert copy.misalignments == {"quad": frozenset({"ds"})}
+        assert copy.misalignments == {"quad": frozenset({"dz"})}
         assert copy.optimise_energy is True

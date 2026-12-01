@@ -494,7 +494,7 @@ class MadInterface(KnobMadInterface):
             attr_block = f"""
 local function store_knobs(k_str_name, mad_value, attr, spos)
     if not used[k_str_name] then
-        used[k_str_name] = #knob_names + 1  ! deduplicate (e.g. shared PSB QFO knobs)
+        used[k_str_name] = #knob_names + 1  -- deduplicate (e.g. shared PSB QFO knobs)
         counts[k_str_name] = 1
         table.insert(knob_names, k_str_name)
         table.insert(spos_list, spos)

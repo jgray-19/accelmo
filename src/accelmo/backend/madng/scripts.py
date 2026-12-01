@@ -181,7 +181,7 @@ def build_zero_field_removal_script() -> str:
     return """local KINDS = {quadrupole=true, sextupole=true, octupole=true, decapole=true, dodecapole=true}
 local ATTR = {"k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s",
               "kick", "hkick", "vkick", "ks", "ksi", "volt", "angle", "knl", "ksl", "dknl", "dksl",
-              "dx", "dy", "ds", "dtheta", "dphi", "dpsi", "tilt"}
+              "dx", "dy", "dz", "dtheta", "dphi", "dpsi", "tilt"}
 local function zero(v)
     local t = type(v)
     if t == "nil" or t == "boolean" then return not v end
@@ -212,9 +212,9 @@ loaded_sequence:cycle(cycle_ref)
 def build_track_speedup_script(track_methods: dict[str, int]) -> str:
     """Remove zero-field magnets and set per-kind track methods."""
     methods = ", ".join(f"{kind}={method}" for kind, method in track_methods.items())
-    return f"""! Generated track speed-up script
+    return f"""-- Generated track speed-up script
 {build_zero_field_removal_script()}local methods = {{{methods}}}
-loaded_sequence:foreach(\\e => e.method = methods[e.kind] end, {{select=\\e -> methods[e.kind] ~= nil}})
+loaded_sequence:foreach(\\e -> do e.method = methods[e.kind] end, {{select=\\e -> methods[e.kind] ~= nil}})
 """
 
 
@@ -225,7 +225,7 @@ def build_tracking_init_script(
     observables = _validate_observables(observables)
     initial_observe_count = "1" if start_on_first_turn else "nbpms + 1"
 
-    return f"""! Generated tracking init script
+    return f"""-- Generated tracking init script
 num_knobs = #knob_names
 local matrix_size = optimise_energy and (num_knobs + 1) or num_knobs
 local _C in MAD
@@ -281,7 +281,7 @@ def build_tracking_script(
     ``save_start_derivatives = true`` in MAD first.
     """
     observables = _validate_observables(observables)
-    return f"""! Generated tracking script
+    return f"""-- Generated tracking script
 reset_before_tracking()
 local mflw = track_batch(save_data, da_x0_c[batch])
 
@@ -304,7 +304,7 @@ def build_tracking_preflight_script() -> str:
     clear message here instead of as an opaque ``seti`` index-out-of-bounds deep in
     a tracking run. Observable-independent: only the observation geometry matters.
     """
-    return f"""! Generated tracking preflight script
+    return f"""-- Generated tracking preflight script
 local observed = 0
 local function preflight_counter(elm, mflw, _, slc)
     if is_observation_point(elm, slc) then observed = observed + 1 end
@@ -322,7 +322,7 @@ def build_validation_init_script(observables: tuple[str, ...]) -> str:
     """Build the validation initialisation script without derivative storage."""
     observables = _validate_observables(observables)
 
-    return f"""! Generated validation init script
+    return f"""-- Generated validation init script
 {_table_definitions(observables, include_derivatives=False)}
 
 for i=1,batch_size do
@@ -353,7 +353,7 @@ end
 def build_validation_script(observables: tuple[str, ...]) -> str:
     """Build the validation tracking script without derivative returns."""
     observables = _validate_observables(observables)
-    return f"""! Generated validation script
+    return f"""-- Generated validation script
 reset_before_validation()
 track_batch(save_val_data, da_x0_c[batch])
 

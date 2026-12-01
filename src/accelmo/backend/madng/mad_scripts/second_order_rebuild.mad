@@ -7,7 +7,8 @@ for b=1,num_batches do
     for j=1,batch_size do consts[b][j] = da_x0_c[b][j]:get0() end
 end
 
-da_x0_base = damap{nv=6, np=#knob_names, mo=2, po=2, pn=knob_names}
+-- every order-2 monomial (knob x knob, knob x start, start x start), no higher
+da_x0_base = damap{nv=6, np=#knob_names, mo=2, po=2, ko=2, to=2, pn=knob_names}
 local zero = da_x0_base.x:same()
 for _, param in ipairs(knob_names) do
     loaded_sequence[param] = loaded_sequence[param]:get0() + zero + da_x0_base[param]

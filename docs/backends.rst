@@ -256,7 +256,7 @@ xtrack 0.118.6 (``_float_or_tpsa_fields`` of each element class):
      - No ``kick``, ``knl[n]`` or ``ksl[n]`` knobs; corrector kicks are machine state only
    * - Any element: ``shift_x``, ``shift_y``, ``rot_s_rad``
      - none
-     - No misalignment knobs (``dx``, ``dy``, ``ds``, ``tilt``)
+     - No misalignment knobs (``dx``, ``dy``, ``dz``, ``tilt``)
    * - ``Cavity``, AC kickers
      - none
      - No ``volt`` knobs, no AC-kicker tracking

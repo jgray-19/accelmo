@@ -123,7 +123,7 @@ class _MadngSession:
     def create_base_damap(self, knob_order: int = 1) -> None:
         self.mad.send(
             f"da_x0_base = damap{{nv=6, np=#knob_names, "
-            f"mo={knob_order}, po={knob_order}, pn=knob_names}}"
+            f"mo={knob_order}, po={knob_order}, to={knob_order}, pn=knob_names}}"
         )
 
     def close(self) -> None:
