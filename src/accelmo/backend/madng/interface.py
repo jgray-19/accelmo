@@ -271,7 +271,7 @@ class MadInterface(KnobMadInterface):
         get_bpms_mad = f"""
         local all_bpms = {{}}
         local bpm_in_range = {{}}
-        for _, elm in loaded_sequence:iter() do
+        for _, elm in loaded_sequence:siter() do -- siter follows the cycle start (MAD-NG >= 1.2)
             if elm:is_observed() then
                 table.insert(all_bpms, elm.name)
             end
