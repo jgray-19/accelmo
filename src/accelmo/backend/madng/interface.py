@@ -271,7 +271,7 @@ class MadInterface(KnobMadInterface):
         get_bpms_mad = f"""
         local all_bpms = {{}}
         local bpm_in_range = {{}}
-        for _, elm in loaded_sequence:iter() do
+        for _, elm in loaded_sequence:siter() do -- siter follows the cycle start (MAD-NG >= 1.2)
             if elm:is_observed() then
                 table.insert(all_bpms, elm.name)
             end
@@ -494,7 +494,7 @@ class MadInterface(KnobMadInterface):
             attr_block = f"""
 local function store_knobs(k_str_name, mad_value, attr, spos)
     if not used[k_str_name] then
-        used[k_str_name] = #knob_names + 1  ! deduplicate (e.g. shared PSB QFO knobs)
+        used[k_str_name] = #knob_names + 1  -- deduplicate (e.g. shared PSB QFO knobs)
         counts[k_str_name] = 1
         table.insert(knob_names, k_str_name)
         table.insert(spos_list, spos)

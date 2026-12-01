@@ -28,7 +28,7 @@ class KnobSpec(NamedTuple):
     label: str
 
 
-MISALIGNMENT_ATTRS = frozenset({"dx", "dy", "ds", "tilt"})
+MISALIGNMENT_ATTRS = frozenset({"dx", "dy", "dz", "tilt"})
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,7 @@ class Accelerator(BaseAccelerator, ABC):
             errors: Field errors to fit, keyed by ``FAMILIES`` name,
                 e.g. ``{"quad": {"k1"}, "bend": {"k0"}}``
             misalignments: Alignment errors to fit, keyed by ``FAMILIES`` name,
-                e.g. ``{"quad": {"dx", "dy", "ds", "tilt"}}``
+                e.g. ``{"quad": {"dx", "dy", "dz", "tilt"}}``
             optimise_energy: Fit the beam energy (``pt``)
             custom_knobs_to_optimise: Extra global knob names to fit
             backend: Model backend of the fits (``accelmo.backend.BACKENDS``)

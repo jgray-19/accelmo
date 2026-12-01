@@ -664,13 +664,13 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
     def _compute_uncertainty_parts(self, n_knobs: int) -> dict[str, UncertaintyPart]:
         """This worker's uncertainty part for each requested Hessian; one second-order pass serves all."""
         hessians = self.uncertainty_hessians
-        second_order = self._second_order_blocks() if "true" in hessians else None
-        return {
-            hessian: self._compute_uncertainty_part(
-                n_knobs, second_order if hessian == "true" else None
-            )
-            for hessian in hessians
-        }
+        # Gauss-Newton first: the second-order pass switches the engine to order-2 maps for good.
+        parts = {}
+        if "gauss_newton" in hessians:
+            parts["gauss_newton"] = self._compute_uncertainty_part(n_knobs, None)
+        if "true" in hessians:
+            parts["true"] = self._compute_uncertainty_part(n_knobs, self._second_order_blocks())
+        return {hessian: parts[hessian] for hessian in hessians}
 
     def _compute_uncertainty_part(
         self, n_knobs: int, second_order: list[SecondOrderBlocks] | None

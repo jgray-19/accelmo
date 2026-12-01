@@ -17,13 +17,13 @@ if TYPE_CHECKING:
 TILT_SEED = 1e-9  # Should discuss this with Laurent.
 # Every offset is zeroed (not just the selected one) so the deferred table never reads nil.
 _MISALIGN_PREPARATION = (
-    "e.dx = e.dx or 0\ne.dy = e.dy or 0\ne.ds = e.ds or 0\n"
-    "e.misalign = MAD.typeid.deferred{dx =\\->e.dx, dy =\\->e.dy, ds =\\->e.ds}"
+    "e.dx = e.dx or 0\ne.dy = e.dy or 0\ne.dz = e.dz or 0\n"
+    "e.misalign = MAD.typeid.deferred{dx =\\->e.dx, dy =\\->e.dy, dz =\\->e.dz}"
 )
 _KNOB_PREPARATION = {
     "dx": _MISALIGN_PREPARATION,
     "dy": _MISALIGN_PREPARATION,
-    "ds": _MISALIGN_PREPARATION,
+    "dz": _MISALIGN_PREPARATION,
     # MAD-NG drops a rotation whose scalar angle is zero (mad_dynmap.cpp:345),
     # silently zeroing the knob's Jacobian column. Seeding above ``minang``
     # (1e-10 rad) keeps the derivative; the knob inherits the seed as its value.
@@ -37,7 +37,7 @@ _PSB_GROUP_SUFFIXES = {
     "k1s": "dk1sl",
     "dx": "dx",
     "dy": "dy",
-    "ds": "ds",
+    "dz": "dz",
     "tilt": "tilt",
 }
 
