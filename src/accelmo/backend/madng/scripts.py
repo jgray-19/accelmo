@@ -15,6 +15,11 @@ SECOND_ORDER = MAD_SCRIPTS_DIR / "second_order.mad"
 TRACK_BATCH = MAD_SCRIPTS_DIR / "track_batch.mad"
 SCALE_GLOBALS = MAD_SCRIPTS_DIR / "scale_globals.mad"
 
+#: MAD-NG track ``method`` of the loss and the first derivatives.
+FIT_TRACK_METHOD = 6
+#: MAD-NG track ``method`` of the second derivatives (uncertainty Hessian).
+HESSIAN_TRACK_METHOD = 4
+
 #: Set knobs from ``set_names`` and one received vector; ``plain`` assigns numbers, not TPSA constants.
 SET_KNOBS_PLAIN = (
     "local v = python:recv()\nfor i, name in ipairs(set_names) do loaded_sequence[name] = v[i] end"
@@ -186,6 +191,49 @@ def _send_block(
     return _join_lines(lines)
 
 
+#: Copy every particle's map at the first pass of ``closure_marker`` (falsy: never).
+_CLOSURE_CAPTURE = """
+        if closure_marker and slc == -4 and not closure_early and elm.name == closure_marker then
+            closure_early = table.new(batch_size, 0)
+            for i=1,batch_size do closure_early[i] = mflw[i]:copy() end
+        end"""
+
+#: ``send_closure(mflw, derivatives)``: x, px, y, py at the captured pass and at the end of the
+#: track, ``(particles, 8)``; with ``derivatives`` also their knob (and pt) and start derivatives,
+#: ``(8 particles, knobs)`` and ``(8 particles, 4)``.
+CLOSURE_SEND = f"""
+local _C in MAD
+function send_closure(mflw, derivatives)
+    local width = num_knobs + (optimise_energy and 1 or 0)
+    local vals = matrix(batch_size, 8)
+    local dk = derivatives and matrix(8 * batch_size, width) or nil
+    local dc0 = derivatives and matrix(8 * batch_size, 4) or nil
+    for i=1,batch_size do
+        for s, m in ipairs {{closure_early[i], mflw[i]}} do
+            for c, o in ipairs {{'x', 'px', 'y', 'py'}} do
+                local col = 4 * (s - 1) + c
+                vals:set(i, col, m[o]:get0())
+                if derivatives then
+                    local row = 8 * (i - 1) + col
+                    if num_knobs > 0 then
+                        _C.mad_tpsa_getv(m[o], 7, num_knobs, dk._dat + (row - 1) * width)
+                    end
+                    if optimise_energy then dk._dat[(row - 1) * width + num_knobs] = m[o]:get(7) end
+                    for d=1,4 do dc0:set(row, d, m[o]:get(d + 1)) end
+                end
+            end
+        end
+    end
+    closure_early = nil
+    {PYTHON_IN_MAD}:send(vals, true)
+    if derivatives then
+        {PYTHON_IN_MAD}:send(dk, true)
+        {PYTHON_IN_MAD}:send(dc0, true)
+    end
+end
+"""
+
+
 def _observation_gate_definition() -> str:
     """Return the MAD predicate shared by every observation callback.
 
@@ -267,7 +315,7 @@ end
 observe_count = {initial_observe_count}
 -- Only the uncertainty propagation needs the start-coordinate derivatives.
 save_start_derivatives = false
-function save_data(elm, mflw, _, slc)
+function save_data(elm, mflw, _, slc){_CLOSURE_CAPTURE}
     if is_observation_point(elm, slc) then
         local row = (observe_count - 1) * matrix_size
         for i=1,batch_size do
@@ -291,6 +339,7 @@ end
 
 function reset_before_tracking()
     observe_count = 1
+    closure_early = nil
     for i=1,batch_size do
 {_reset_block(observables)}
     end
@@ -309,10 +358,11 @@ def build_tracking_script(
     observables = _validate_observables(observables)
     return f"""-- Generated tracking script
 reset_before_tracking()
-local mflw = track_batch(save_data, da_x0_c[batch])
+local mflw = track_batch(save_data, da_x0_c[batch], {FIT_TRACK_METHOD})
 
 {_LOST_COUNT}
 {_send_block(observables, include_start_derivatives=include_start_derivatives)}
+if closure_marker then send_closure(mflw, true) end
 """
 
 
@@ -331,7 +381,7 @@ local observed = 0
 local function preflight_counter(elm, mflw, _, slc)
     if is_observation_point(elm, slc) then observed = observed + 1 end
 end
-local mflw = track_batch(preflight_counter, da_x0_c[1][1])
+local mflw = track_batch(preflight_counter, da_x0_c[1][1], {FIT_TRACK_METHOD})
 {PYTHON_IN_MAD}:send({{
     observed=observed,
     expected=nbpms * n_run_turns,
@@ -354,7 +404,7 @@ end
 {_observation_gate_definition()}
 
 observe_count = nbpms + 1
-function save_val_data(elm, mflw, _, slc)
+function save_val_data(elm, mflw, _, slc){_CLOSURE_CAPTURE}
     if is_observation_point(elm, slc) then
         for i=1,batch_size do
 {_save_scalar_block(observables)}
@@ -365,6 +415,7 @@ end
 
 function reset_before_validation()
     observe_count = 1
+    closure_early = nil
     for i=1,batch_size do
 {_reset_block(observables)}
     end
@@ -383,10 +434,11 @@ def build_plain_track_script(observables: tuple[str, ...]) -> str:
     return f"""-- Generated plain tracking script
 {PLAIN_PARTICLES}
 reset_before_validation()
-local mflw = track_batch(save_val_data, da_plain_c)
+local mflw = track_batch(save_val_data, da_plain_c, {FIT_TRACK_METHOD})
 
 {_LOST_COUNT}
 {_send_block(observables, include_derivatives=False)}
+if closure_marker then send_closure(mflw, false) end
 """
 
 
@@ -395,7 +447,7 @@ def build_validation_script(observables: tuple[str, ...]) -> str:
     observables = _validate_observables(observables)
     return f"""-- Generated validation script
 reset_before_validation()
-track_batch(save_val_data, da_x0_c[batch])
+track_batch(save_val_data, da_x0_c[batch], {FIT_TRACK_METHOD})
 
 {_send_block(observables, include_derivatives=False)}
 """

@@ -23,13 +23,14 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# Second-order TPSA memory of one MAD-NG process: the strengths and flow TPSAs the tracker keeps
-# (upper estimate), and the factor for the temporaries of a TPSA operation.
-SECOND_ORDER_SHARED_TPSAS = 100
-SECOND_ORDER_TEMPORARIES = 2.0
-# Per particle of a batch: six map coordinates and the contraction accumulator.
+# Second-order TPSA memory of one MAD-NG process, fitted to the peak RSS of single workers at 556 knobs
+# (batch sizes 7, 28, 112; lhc_measurements/scratch_tmp/run_memfit.sh, 2026-12-02): TPSAs held by
+# the tracker, per particle of a batch (six map coordinates and the contraction accumulator),
+# and growth per batch of the pass (measured over 1100 s of unfinished runs).
+SECOND_ORDER_SHARED_TPSAS = 3750
 SECOND_ORDER_TPSAS_PER_PARTICLE = 7
-# Fraction of the free memory the uncertainty stage may fill.
+SECOND_ORDER_TPSAS_PER_BATCH = 74
+# Fraction of the total memory that the host's used memory may reach during the uncertainty stage.
 MEMORY_FRACTION = 0.5
 # Seconds between progress lines of the second-order pass.
 PROGRESS_SECONDS = 15.0
@@ -106,20 +107,30 @@ def noise_matrix(part: UncertaintyPart) -> np.ndarray:
     return (part.sensitivities * variances[:, None]).T @ part.sensitivities
 
 
-def second_order_bytes(n_params: int, batch_size: int) -> float:
-    """Upper estimate of one MAD-NG process holding ``batch_size`` order-2 maps in ``n_params`` knobs.
+def memory_budget() -> float:
+    """Bytes the uncertainty stage may still add before the host's used memory reaches half its total."""
+    memory = psutil.virtual_memory()
+    return max(0.0, memory.available - (1.0 - MEMORY_FRACTION) * memory.total)
+
+
+def second_order_bytes(n_params: int, batch_size: int, n_batches: int) -> float:
+    """Estimate of one MAD-NG process holding ``batch_size`` order-2 maps in ``n_params`` knobs over ``n_batches``.
 
     One TPSA has a coefficient per monomial of order <= 2 in 6 variables and ``n_params`` parameters.
     """
     monomials = (n_params + 7) * (n_params + 8) // 2
-    tpsas = SECOND_ORDER_TPSAS_PER_PARTICLE * batch_size + SECOND_ORDER_SHARED_TPSAS
-    return 8.0 * SECOND_ORDER_TEMPORARIES * monomials * tpsas
+    tpsas = (
+        SECOND_ORDER_TPSAS_PER_PARTICLE * batch_size
+        + SECOND_ORDER_SHARED_TPSAS
+        + SECOND_ORDER_TPSAS_PER_BATCH * n_batches
+    )
+    return 8.0 * monomials * tpsas
 
 
 def _largest_second_order_bytes(pool: WorkerPool, n_params: int, num_batches: int) -> float:
     return max(
         (
-            second_order_bytes(n_params, math.ceil(particles / num_batches))
+            second_order_bytes(n_params, math.ceil(particles / num_batches), num_batches)
             for particles in pool.particle_counts
         ),
         default=0.0,
@@ -133,16 +144,17 @@ def second_order_blocker(pool: WorkerPool, n_params: int, num_batches: int) -> s
     runs with the workers up, so the free memory already excludes their first-order footprint.
     """
     largest = _largest_second_order_bytes(pool, n_params, num_batches)
-    available = psutil.virtual_memory().available
+    budget = memory_budget()
     LOGGER.debug(
-        "Second-order uncertainty: <= %.1f MiB per worker, %.1f MiB available",
+        "Second-order uncertainty: <= %.1f MiB per worker, %.1f MiB budget",
         largest / 2**20,
-        available / 2**20,
+        budget / 2**20,
     )
-    if largest > MEMORY_FRACTION * available:
+    if largest > budget:
         return (
             f"one worker needs up to {largest / 2**30:.2f} GiB, but only "
-            f"{MEMORY_FRACTION * available / 2**30:.2f} GiB of the free memory may be used "
+            f"{budget / 2**30:.2f} GiB may be added before used memory reaches "
+            f"{MEMORY_FRACTION:.0%} of the total "
             "(raise num_batches or drop knobs)"
         )
     return None
@@ -283,7 +295,7 @@ def _drain_parts(
 def _concurrency(
     pool: WorkerPool, n_knobs: int, second_order_batches: int | None, n_hessians: int
 ) -> int:
-    """How many workers may compute and send their parts at once within half the free memory.
+    """How many workers may compute and send their parts at once until the host's used memory reaches half its total.
 
     A part has at most one row per observed point for up to two observables per
     kicked plane, plus one start row per plane and particle. Each row holds
@@ -299,16 +311,18 @@ def _concurrency(
         mad = (
             0.0
             if second_order_batches is None
-            else second_order_bytes(n_knobs, math.ceil(particles / second_order_batches))
+            else second_order_bytes(
+                n_knobs, math.ceil(particles / second_order_batches), second_order_batches
+            )
         )
         largest = max(largest, n_hessians * rows * (n_knobs + 2) * 8 + mad)
-    available = psutil.virtual_memory().available
-    concurrency = max(1, min(len(pool), int(MEMORY_FRACTION * available // max(largest, 1))))
+    budget = memory_budget()
+    concurrency = max(1, min(len(pool), int(budget // max(largest, 1))))
     LOGGER.info(
         "Uncertainty stage: largest worker <= %.1f MiB (part and second-order maps), "
-        "%.1f MiB available, %d worker(s) at once",
+        "%.1f MiB budget, %d worker(s) at once",
         largest / 2**20,
-        available / 2**20,
+        budget / 2**20,
         concurrency,
     )
     return concurrency

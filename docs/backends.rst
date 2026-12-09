@@ -6,8 +6,20 @@ and it returns the derivative of that prediction with respect to every knob. MAD
 production backend. ``xtrack`` is a reference implementation of the same interface, limited
 in scope (see `xtrack backend requirements`_) and slower (``examples/benchmark_madng_vs_xsuite_psb.py``);
 it shows what an xsuite-based fit needs. Cheetah (https://github.com/desy-ml/cheetah) is a
-possible further backend. The backend is chosen with ``Accelerator(backend="madng" | "xtrack")``;
+possible further backend. The backend is chosen with ``Accelerator(backend="madng" | "xtrack" | "mixed")``;
 the interface is :mod:`accelmo.backend.protocol`.
+
+``mixed`` is MAD-NG for everything except the loss-only trial points of tracking fits
+(``TrackingEngine.track_plain``), which run in plain xtrack (``accelmo.backend.xtrack.plain``):
+derivatives, second derivatives and closed orbits stay on MAD-NG. The xtrack engine covers
+full-ring tracking from a marker, forward and backward, with the start closure, cell-grouped
+``dk1l``, quadrupole ``tilt`` (``rot_s_rad``) and the AC kickers (four ``xt.ACDipole`` per ring,
+lag in turns). A backward track is a forced backtrack (``ACDipole`` has no backtrack) started at
+``at_turn = n_turns``; the kick is reversed with half a period of lag. On PSB ring 3
+(``tests/backend/test_mixed_plain_tracking.py``) it agrees with MAD-NG ``track_plain`` to
+1e-11 m after 200 turns and 3e-9 m after 8000 turns (signal 2e-2 m, pt = 1e-3, all knobs
+random), and takes 1.4 s instead of 70 s for 8000 turns. Zero-voltage cavities are exact drifts
+in the xtrack model: xtrack's own cavity drift differed by 3.5e-7 m per 200 turns off momentum.
 
 Backend interface
 -----------------
@@ -281,11 +293,10 @@ Agreement with MAD-NG on PSB ring 3 (``tests/backend/test_xtrack_backend.py``,
 * Closed orbit from one corrector state: 5e-12 m vertical, 3e-13 m horizontal on ~1 mm; the
   corrector sign conventions agree.
 * One-turn horizontal tracking: x 6e-10 m on 5 mm, d(x)/dk 6e-9 on 4e-2.
-* Vertical plane, off momentum: with the bundled MAD-NG release (``mad_Linux`` 1.1.15)
-  d(y)/d(y0) differs by 3e-4 relative at pt = 1e-3 (1e-6 on momentum), accumulated in the
-  quadrupoles. The xsuite TPSA map equals plain xsuite tracking (2e-17 m) and finite
-  differences (6e-10). With the MAD-NG dev build (``MAD/src/mad``, or ``MAD/src/mad_fringe``)
-  the one-turn y difference drops from 3.2e-7 m to 4.3e-10 m, the same as x: the release
-  binary's off-momentum quadrupole map differs, not xsuite.
+* Vertical plane, off momentum (pt = 1e-3): within the same bounds as the horizontal plane
+  (MAD-NG 1.2.0). The 3e-7 m one-turn y difference and 3e-4 relative d(y)/d(y0) difference
+  once attributed to the MAD-NG 1.1.15 quadrupole map came from the xsuite zero-voltage
+  cavities (0.943 m each, eight in PSB ring 3), whose drift is not exact; the model now
+  replaces them by exact drifts. Not rerun with the 1.1.15 binary.
 * Closed orbit with quad knobs at ±2e-3 and correctors on: 1e-4 relative. The knob enters
   MAD-NG as ``dknl[2]`` and xsuite as a thick ``k1`` change, which are different maps.

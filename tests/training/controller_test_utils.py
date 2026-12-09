@@ -289,6 +289,7 @@ def _generate_kicker_track(
     bpms: list[str] | None = None,
     correctors: list[str] | None = None,
     rel_error: float | None = None,
+    extra_strengths: dict[str, float] | None = None,
 ) -> tuple[Path | None, dict[str, float], Path | None, str]:
     """Generate a parquet file containing kicker tracking data with x/px/y/py.
 
@@ -316,6 +317,7 @@ def _generate_kicker_track(
         bpms=bpms,
         correctors=correctors,
         rel_error=rel_error,
+        extra_strengths=extra_strengths,
     )
     magnet_strengths = magnet_strengths or generated_strengths
     save_knobs(matched_tunes, tune_knobs)

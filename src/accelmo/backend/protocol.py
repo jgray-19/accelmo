@@ -39,6 +39,10 @@ class TrackGeometry:
     anchor_sources: tuple[str, ...] = ()
     #: Turns tracked from each start.
     n_turns: int = 1
+    #: Turns from the planned start turn to the turn the start coordinates are read at.
+    init_turn_shift: int = 0
+    #: Element whose state at its first pass is returned with the end state (start closure).
+    closure_marker: str | None = None
 
     @property
     def init_point(self) -> str:
@@ -81,8 +85,8 @@ class TrackGeometry:
 class TrackRequest:
     """What one tracking worker tracks.
 
-    ``turn_offset`` is the start turn minus the file's first turn (AC-kicker phase) and
-    ``file_index`` the measurement file of every particle.
+    ``turn_offset`` is the turn the start coordinates are read at minus the file's first
+    turn (AC-kicker phase, until ``set_turn_offset``) and ``file_index`` the measurement file of every particle.
     """
 
     geometry: TrackGeometry
@@ -114,6 +118,10 @@ class TrackResult:
     ``obs[o]`` is ``(P, N)``; ``d_dk[o]`` is ``(P, K, N)`` with ``K`` the knobs (then
     ``pt`` when the energy is fitted); ``d_dc0[o]`` is ``(P, 4, N)``, the derivatives by
     the start x, px, y, py. Validation engines fill ``obs`` only.
+
+    With a ``closure_marker``, ``closure`` is ``(P, 2, 4)``: x, px, y, py at the marker's
+    first pass, then at the end of the track; ``closure_dk`` ``(P, 2, 4, K)`` and
+    ``closure_dc0`` ``(P, 2, 4, 4)`` are their derivatives (not from loss-only tracks).
     """
 
     obs: dict[str, np.ndarray]
@@ -121,6 +129,9 @@ class TrackResult:
     d_dc0: dict[str, np.ndarray] | None = None
     n_lost: int = 0
     n_total: int = 0
+    closure: np.ndarray | None = None
+    closure_dk: np.ndarray | None = None
+    closure_dc0: np.ndarray | None = None
 
 
 @dataclass
@@ -172,6 +183,9 @@ class TrackingEngine(Protocol):
     ) -> None:
         """Replace the start ``x, px, y, py`` of every particle, in batch order; ``pt`` is kept."""
 
+    def set_turn_offset(self, turn_offset: int) -> None:
+        """Set the AC-kicker phase of the next tracks (:attr:`TrackRequest.turn_offset`)."""
+
     def preflight(self) -> dict[str, int | bool]:
         """One-particle dry run: ``{"observed", "expected", "lost"}``."""
 
@@ -210,11 +224,13 @@ class ClosedOrbitEngine(Protocol):
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
+        observe_end: bool = False,
     ) -> None:
         """Load the model; ``solve`` returns ``optics_names`` and ``orbit_coords`` rows.
 
         ``extra_knobs`` (calibration fits; ``madng`` only) are zero-valued knobs after the magnet
-        knobs, and ``pt`` is then never fitted.
+        knobs, and ``pt`` is then never fitted. ``observe_end`` (``madng`` only) adds the sequence
+        end ``$end`` as a last row: its phase advance is the fractional tune.
         """
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:

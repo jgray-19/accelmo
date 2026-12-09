@@ -1,4 +1,4 @@
-"""ACD sinusoid fits: single steps (IC or k free) and the joint fit with turn continuation.
+"""ACD multi-turn fits: single steps (IC or k free) and the joint fit with turn continuation.
 
 Every step is one tracking LM fit with a different free set. The caller builds the fitter
 for each step from a :class:`Step`; values outside the free set stay fixed at the current
@@ -53,6 +53,7 @@ class State:
     free_knobs: tuple[str, ...] = ()
     gains: dict[str, float] = field(default_factory=dict)
     gain_uncertainties: dict[str, float] = field(default_factory=dict)
+    data_loss: float = float("nan")
 
 
 def fit_step(
@@ -79,6 +80,7 @@ def fit_step(
         tuple(result.knobs),
         result.extra,
         result.extra_uncertainties,
+        fitter.data_loss,
     )
 
 
@@ -88,8 +90,11 @@ def joint(
     ic_errors: Mapping[str, set[str]],
     k_errors: Mapping[str, set[str]],
     turns: tuple[int | None, ...] = (None,),
+    fit_start_coords: bool = True,
 ) -> list[State]:
     """Joint fit of starts, kick and k, once per entry of ``turns`` (continuation).
+
+    With ``fit_start_coords`` False the starts stay at the measured ones of every window.
 
     Each entry is the window length, so the windows (starts) change between entries:
     later entries refit the starts from the measured ones and carry k and the kick.
@@ -98,7 +103,7 @@ def joint(
     history = [state]
     for n_turns in turns:
         start = history[-1] if len(history) == 1 else replace(history[-1], starts=None)
-        history.append(fit_step(make_fitter, start, errors, fit_start_coords=True, n_turns=n_turns))
+        history.append(fit_step(make_fitter, start, errors, fit_start_coords, n_turns=n_turns))
     return history
 
 

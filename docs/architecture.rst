@@ -12,7 +12,7 @@ the main process sums their replies and updates the knobs.
 There are two fitting engines, built the same way:
 
 - **Tracking** (``tracking``): ``TrackingFitter`` and its subclasses
-  ``ArcByArcFitter``, ``KickerFitter``, ``ACDMarkerFitter`` and ``ACDSinusoidFitter`` fit
+  ``ArcByArcFitter``, ``KickerFitter``, ``ACDMarkerFitter`` and ``ACDMultiTurnFitter`` fit
   turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.sgd``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
 - **POCO** (``poco``): ``ClosedOrbitFitter`` and ``CalibratedClosedOrbitFitter`` fit

@@ -82,6 +82,8 @@ class PSB(BasePSB, Accelerator):
         optimise_energy: bool = False,
         group_quadrupoles_by_cell: bool = False,
         differential_cell_tilt: bool = False,
+        differential_cell_dy: bool = False,
+        group_bends_by_cell: bool = False,
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
         acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
@@ -98,6 +100,8 @@ class PSB(BasePSB, Accelerator):
         ``differential_cell_tilt`` (needs ``group_quadrupoles_by_cell``) fits one roll per cell,
         ``BR.QCELL<c>.tilt``: QFO<c>1/2 roll by +v and QDE<c> by -v. The common QFO/QDE roll
         drives ~60x less f1001 than the differential one and is left out.
+        ``differential_cell_dy`` does the same for vertical offsets, ``BR.QCELL<c>.dy``.
+        ``group_bends_by_cell`` fits one bend kick (``BR.BHZCELL<c>.dk0l``) per cell, shared by both bends of the cell.
         """
         if ring not in (1, 2, 3, 4):
             raise ValueError(f"PSB ring must be 1, 2, 3, or 4, got {ring}")
@@ -119,6 +123,10 @@ class PSB(BasePSB, Accelerator):
         self.differential_cell_tilt = bool(differential_cell_tilt)
         if self.differential_cell_tilt and not self.group_quadrupoles_by_cell:
             raise ValueError("differential_cell_tilt needs group_quadrupoles_by_cell")
+        self.group_bends_by_cell = bool(group_bends_by_cell)
+        self.differential_cell_dy = bool(differential_cell_dy)
+        if self.differential_cell_dy and not self.group_quadrupoles_by_cell:
+            raise ValueError("differential_cell_dy needs group_quadrupoles_by_cell")
 
     def copy_with(self, **overrides) -> PSB:
         """Return a new PSB instance with selected parameters overridden."""
@@ -130,6 +138,8 @@ class PSB(BasePSB, Accelerator):
             "bpm_pattern": self.bpm_pattern,
             "group_quadrupoles_by_cell": self.group_quadrupoles_by_cell,
             "differential_cell_tilt": self.differential_cell_tilt,
+            "differential_cell_dy": self.differential_cell_dy,
+            "group_bends_by_cell": self.group_bends_by_cell,
             "acd_drive_tunes": self.acd_drive_tunes,
             **self.selection_kwargs(),
         }
@@ -138,18 +148,24 @@ class PSB(BasePSB, Accelerator):
     def format_result_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
         """Return physical PSB knob values, expanding cell-grouped QFO knobs."""
         formatted = super().format_result_knobs(knobs)
-        if not self.group_quadrupoles_by_cell:
+        if not (self.group_quadrupoles_by_cell or self.group_bends_by_cell):
             return formatted
         return expand_psb_grouped_quadrupole_knobs(
-            formatted, differential_tilt=self.differential_cell_tilt
+            formatted,
+            differential_tilt=self.differential_cell_tilt,
+            differential_dy=self.differential_cell_dy,
+            group_bends=self.group_bends_by_cell,
         )
 
     def normalise_initial_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
         """Collapse physical PSB QFO pairs when native grouping is enabled."""
-        if not self.group_quadrupoles_by_cell:
+        if not (self.group_quadrupoles_by_cell or self.group_bends_by_cell):
             return super().normalise_initial_knobs(knobs)
         return collapse_psb_grouped_quadrupole_knobs(
-            knobs, differential_tilt=self.differential_cell_tilt
+            knobs,
+            differential_tilt=self.differential_cell_tilt,
+            differential_dy=self.differential_cell_dy,
+            group_bends=self.group_bends_by_cell,
         )
 
     @property

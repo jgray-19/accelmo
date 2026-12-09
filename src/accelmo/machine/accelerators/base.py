@@ -90,6 +90,8 @@ class Accelerator(BaseAccelerator, ABC):
     """
 
     FAMILIES: ClassVar[dict[str, MagnetFamily]] = {}
+    #: MAD-NG ``method`` of the closed-orbit and closed-twiss solves.
+    CLOSED_ORBIT_METHOD: ClassVar[int] = 6
 
     def __init__(
         self,

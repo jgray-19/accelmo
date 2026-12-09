@@ -11,10 +11,11 @@ import pandas as pd
 import pytest
 import xtrack as xt
 
-from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
+from accelmo.config import OptimiserConfig, TrackingDataConfig, TrackingParameters, WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.machine.machine_state import merge_machine_states
+from accelmo.runlog import find_stages
 from accelmo.tracking.config.helpers import single_measurement_config
 from accelmo.tracking.fitter import ACDMarkerFitter, FitterOptions, tracking_lm_config
 from tests.training.controller_test_utils import (
@@ -57,6 +58,8 @@ def _generate_acd_track(
     target_qy: float = 0.23,
     rel_error: float = 0.02,
     ramp_up_turns: int = 3,
+    equal_qfo_pairs: bool = False,
+    extra_strengths: dict[str, float] | None = None,
 ) -> tuple[Path | None, dict[str, float], Path | None]:
     """Generate a parquet file with ACD-style tracking data (pre/post-kick markers)."""
     corrector_file: Path | None = None
@@ -74,6 +77,8 @@ def _generate_acd_track(
         target_qx=target_qx,
         target_qy=target_qy,
         rel_error=rel_error,
+        equal_qfo_pairs=equal_qfo_pairs,
+        extra_strengths=extra_strengths,
     )
     save_knobs(matched_tunes, tune_knobs)
 
@@ -338,6 +343,122 @@ def test_lm_gain_prior_does_not_depend_on_particles_per_worker(
             assert few[name] == pytest.approx(many[name], rel=1e-6)
 
 
+def test_lm_logs_held_out_validation_loss_on_the_training_scale(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
+) -> None:
+    """Noise-free ACD data with BPM gains fitted from zero: at every accepted iteration the held-out
+    turns' chi-square per point is logged next to the training one. Both start at the same large
+    value (same data, other turns), fall by >1e3 and the fitted state is no worse on held-out turns."""
+    data = tmp_path / "track_acd_validation.parquet"
+    corrector_file, strengths, tune_knobs = _generate_acd_track(
+        loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
+    )
+    frame = pd.read_parquet(data)
+    for bpm, gain in GAINS.items():
+        frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
+    frame.to_parquet(data, index=False)
+    ctrl = ACDMarkerFitter(
+        PSB(
+            ring=3,
+            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+        ),
+        tracking_lm_config(LM_TEST_ITERATIONS),
+        WorkerRuntime(num_workers=2),
+        TrackingDataConfig(num_batches=1, validation_fraction=0.25),
+        SequenceConfig(magnet_range="$start/$end"),
+        single_measurement_config(
+            data, machine_state=merge_machine_states(corrector_file, tune_knobs)
+        ),
+        options=FitterOptions(
+            parameters=TrackingParameters(bpm_gain_sigma=1.0),
+            initial_knob_strengths=strengths,
+            output_config=OutputConfig(
+                mad_logfile=tmp_path / "mad.log", run_log_root=tmp_path / "runs"
+            ),
+        ),
+    )
+    ctrl.run()
+    (stage,) = find_stages(tmp_path / "runs")
+    history = stage.history()
+    assert history["validation_loss"].notna().all()
+    first, last = history.iloc[0], history.iloc[-1]
+    print(history[["loss", "train_data_loss", "validation_loss"]])
+    assert first["validation_loss"] == pytest.approx(first["train_data_loss"], rel=0.2)
+    assert last["validation_loss"] < 1e-3 * first["validation_loss"]
+    assert last["train_data_loss"] < 1e-3 * first["train_data_loss"]
+
+
+COMMON_Y_GAIN = 0.05
+
+
+@pytest.mark.parametrize("solver", ["lm", "sgd"])
+def test_zero_mean_y_gain_holds_the_fitted_y_gain_mean_at_zero(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface, solver: str
+) -> None:
+    """Every BPM reads y 5% high: the free fit has a y gain mean of order 1e-2 (the common scale is
+    partly degenerate with the ACD starts), the zero-mean fit holds it at 0. With the magnets held
+    (SGD at a tiny rate) the x gains do not move."""
+    data = tmp_path / "track_acd_common_gain.parquet"
+    corrector_file, strengths, tune_knobs = _generate_acd_track(
+        loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
+    )
+    frame = pd.read_parquet(data)
+    frame["y"] *= 1.0 + COMMON_Y_GAIN
+    for bpm, gain in GAINS.items():
+        frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
+    frame.to_parquet(data, index=False)
+    config = (
+        tracking_lm_config(LM_TEST_ITERATIONS)
+        if solver == "lm"
+        else OptimiserConfig(
+            max_epochs=2, warmup_epochs=0, warmup_lr_start=1e-12, max_lr=1e-12, min_lr=1e-12
+        )
+    )
+
+    def fitted_gains(planes: tuple[str, ...]) -> dict[str, np.ndarray]:
+        ctrl = ACDMarkerFitter(
+            PSB(
+                ring=3,
+                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+                sequence_file=seq_psb,
+                errors={"quad": {"k1"}},
+            ),
+            config,
+            WorkerRuntime(num_workers=2),
+            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            SequenceConfig(magnet_range="$start/$end"),
+            single_measurement_config(
+                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
+            ),
+            options=FitterOptions(
+                parameters=TrackingParameters(bpm_gain_sigma=0.1, zero_mean_gain_planes=planes),
+                initial_knob_strengths=strengths,
+                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+            ),
+        )
+        extra = ctrl.run().extra
+        return {
+            plane: np.array(
+                [v for k, v in sorted(extra.items()) if k.startswith(f"bpmgain.{plane}.")]
+            )
+            for plane in ("x", "y")
+        }
+
+    free, held = fitted_gains(()), fitted_gains(("y",))
+    x_shift = np.abs(held["x"] - free["x"]).max()
+    print(
+        f"{solver}: y gain mean free {free['y'].mean():+.6e} held {held['y'].mean():+.3e}; "
+        f"max |x - x_free| {x_shift:.3e}"
+    )
+    # measured 2026-12-04: free 2.2e-2 / 2.4e-2, held 1.5e-7 / 5.7e-7 (lm / sgd)
+    assert abs(free["y"].mean()) > 1e-2
+    assert abs(held["y"].mean()) < 1e-4 * abs(free["y"].mean())
+    if solver == "sgd":
+        assert x_shift < 1e-12
+
+
 def test_lm_knob_prior_shifts_a_knob_by_the_gaussian_posterior_mean(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
@@ -385,3 +506,53 @@ def test_lm_knob_prior_shifts_a_knob_by_the_gaussian_posterior_mean(
             f"{name}: v0 {v0:+.6e} h {h:.3e}, {workers} workers shift {shift:+.6e} expected {expected:+.6e}"
         )
         assert shift == pytest.approx(expected, rel=1e-3)
+
+
+def test_sgd_and_lm_give_the_same_gain_uncertainties(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
+) -> None:
+    """Same noise-free data, gain prior and start at the true magnets: the SGD fit (magnets held by
+    a tiny learning rate, gains at their least-squares values) and the LM fit report the same gain
+    uncertainties, the prior included in both."""
+    data = tmp_path / "track_acd_sgd_gains.parquet"
+    corrector_file, strengths, tune_knobs = _generate_acd_track(
+        loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
+    )
+    frame = pd.read_parquet(data)
+    for bpm, gain in GAINS.items():
+        frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
+    frame.to_parquet(data, index=False)
+    sgd = OptimiserConfig(
+        max_epochs=2, warmup_epochs=0, warmup_lr_start=1e-12, max_lr=1e-12, min_lr=1e-12
+    )
+
+    def gain_widths(solver) -> dict[str, float]:
+        ctrl = ACDMarkerFitter(
+            PSB(
+                ring=3,
+                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+                sequence_file=seq_psb,
+                errors={"quad": {"k1"}},
+            ),
+            solver,
+            WorkerRuntime(num_workers=2),
+            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            SequenceConfig(magnet_range="$start/$end"),
+            single_measurement_config(
+                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
+            ),
+            options=FitterOptions(
+                parameters=TrackingParameters(bpm_gain_sigma=1e-4),
+                initial_knob_strengths=strengths,
+                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+            ),
+        )
+        widths = ctrl.run().extra_uncertainties
+        return {k: v for k, v in widths.items() if k.startswith("bpmgain.")}
+
+    from_sgd, from_lm = gain_widths(sgd), gain_widths(tracking_lm_config(LM_TEST_ITERATIONS))
+    ratio = np.array([from_sgd[k] / from_lm[k] for k in from_lm])
+    print(f"SGD / LM gain uncertainty: {ratio.min():.9f}..{ratio.max():.9f}")
+    assert set(from_sgd) == set(from_lm)
+    # measured 2026-12-04: within 7e-6 (the LM also refits the magnets; SGD holds them)
+    np.testing.assert_allclose(ratio, 1.0, rtol=2e-5)

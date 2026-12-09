@@ -152,17 +152,23 @@ def mad_attr_spec(accelerator: Accelerator, kind: str, attribute: str) -> dict[s
 
 
 def _psb_attr_spec(accelerator: PSB, kind: str, attribute: str) -> dict[str, str]:
-    """Share the two QFO knobs in each cell when native grouping is enabled."""
+    """Share the two QFO knobs (or the two bend kicks) in each cell when native grouping is enabled."""
+    if kind == "sbend" and attribute == "k0" and accelerator.group_bends_by_cell:
+        return {"name_expr": 'string.gsub(e.name, "^(BR%.BHZ)(%d+)%d$", "%1CELL%2") .. ".dk0l"'}
     if not accelerator.group_quadrupoles_by_cell or kind != "quadrupole":
         return {}
     suffix = _PSB_GROUP_SUFFIXES.get(attribute)
     if suffix is None:
         return {}
-    if attribute == "tilt" and accelerator.differential_cell_tilt:
+    differential = {
+        "tilt": accelerator.differential_cell_tilt,
+        "dy": accelerator.differential_cell_dy,
+    }
+    if differential.get(attribute, False):
         return {
             "name_expr": (
                 '(string.gsub((string.gsub(e.name, "^BR%.QFO(%d+)%d$", "BR.QCELL%1")), '
-                '"^BR%.QDE(%d+)$", "BR.QCELL%1")) .. ".tilt"'
+                f'"^BR%.QDE(%d+)$", "BR.QCELL%1")) .. ".{suffix}"'
             ),
             "sign_expr": '(e.name:match("^BR%.QDE") and -1 or 1)',
         }

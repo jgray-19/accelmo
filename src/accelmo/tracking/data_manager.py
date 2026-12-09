@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.config import TrackingDataConfig
-    from accelmo.tracking.config.tracking import TrackingPlan
+    from accelmo.tracking.plans import TrackingPlan
 
     ShuffleTurns = Callable[[list[int]], None]
 
@@ -434,6 +434,12 @@ class DataManager:
         Validation turns are reserved per file so every file keeps its share of
         held-out data, and at least one training turn is always retained per file.
         """
+        if held_files := set(self.tracking_data.validation_files):
+            if not self.tracking_plan.enable_validation:
+                raise ValueError("validation_files needs a plan with validation enabled")
+            held = [t for t in self.available_turns if self.file_map[t] in held_files]
+            kept = [t for t in self.available_turns if self.file_map[t] not in held_files]
+            return sorted(kept), sorted(held)
         if (
             not self.tracking_plan.enable_validation
             or self.tracking_data.validation_fraction <= 0.0

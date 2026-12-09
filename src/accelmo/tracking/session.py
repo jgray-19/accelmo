@@ -85,6 +85,10 @@ class TrackingSession:
         self.validation: WorkerPool[TrackingWorkerConfig] = WorkerPool()
         #: Parameters of the MAD-NG maps (magnet knobs): no readout, and not ``pt``.
         self.n_mad_knobs = 0
+        #: Per training particle: (file, window start turn - file's first turn, direction).
+        self.particle_windows: list[tuple[int, int, int]] = []
+        #: Per training particle: variance of x, px, y, py at its closure marker (none: empty).
+        self.closure_variances = np.zeros((0, 4))
 
     def start(self, tracks: dict[int, FileTracks], initial_knobs: dict[str, float]) -> None:
         """Spawn the training and validation workers, each starting from ``initial_knobs``."""
@@ -98,6 +102,15 @@ class TrackingSession:
             len(validation_payloads),
         )
         self.training = self._spawn(training_payloads, 0, initial_knobs, validation=False)
+        self.particle_windows = [
+            (config.file_idx, int(offset) - config.geometry.init_turn_shift, config.geometry.sdir)
+            for data, config in training_payloads
+            for offset in data.start_turn_offsets[: len(data.init_coords)]
+        ]
+        if all(data.closure_variances is not None for data, _ in training_payloads):
+            self.closure_variances = np.concatenate(
+                [data.closure_variances for data, _ in training_payloads]
+            )
         self.validation = self._spawn(
             validation_payloads, len(training_payloads), initial_knobs, validation=True
         )
@@ -342,8 +355,8 @@ class TrackingSession:
     def _true_hessian_blocker(self) -> str | None:
         """Why the true Hessian cannot run on these workers, or ``None``."""
         backend = self.payload_builder.accelerator.backend
-        if backend != "madng":
-            return f"the {backend} backend has no second derivatives"
+        if backend == "xtrack":
+            return "the xtrack backend has no second derivatives"
         return second_order_blocker(self.training, self.n_mad_knobs, self.tracking_data.num_batches)
 
     def terminate(self) -> None:

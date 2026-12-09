@@ -17,6 +17,19 @@ def test_psb_physical_qfo_pair_collapses_to_grouped_knob() -> None:
     ) == {"BR.QFOCELL11.dk1l": 2e-4, "BR.QDE11.dk1l": 1e-4}
 
 
+def test_psb_grouped_bend_kick_round_trips_and_rejects_unequal_pairs() -> None:
+    expanded = expand_psb_grouped_quadrupole_knobs({"BR.BHZCELL10.dk0l": 3e-3}, group_bends=True)
+
+    assert expanded == {"BR.BHZ101.dk0l": 3e-3, "BR.BHZ102.dk0l": 3e-3}
+    assert collapse_psb_grouped_quadrupole_knobs(expanded, group_bends=True) == {
+        "BR.BHZCELL10.dk0l": 3e-3
+    }
+    with pytest.raises(ValueError, match="equal"):
+        collapse_psb_grouped_quadrupole_knobs(
+            {"BR.BHZ11.dk0l": 1e-4, "BR.BHZ12.dk0l": 2e-4}, group_bends=True
+        )
+
+
 @pytest.mark.parametrize(
     "values, message",
     [
@@ -116,6 +129,23 @@ def test_psb_differential_cell_tilt_collapses_back() -> None:
     }
 
 
+def test_psb_differential_cell_dy_round_trips_with_opposite_qde_sign() -> None:
+    expanded = expand_psb_grouped_quadrupole_knobs(
+        {"BR.QCELL2.dy": 1e-4, "BR.QCELL3.tilt": 1e-3}, differential_dy=True
+    )
+
+    assert expanded == {
+        "BR.QFO21.dy": 1e-4,
+        "BR.QFO22.dy": 1e-4,
+        "BR.QDE2.dy": -1e-4,
+        "BR.QCELL3.tilt": 1e-3,
+    }
+    physical = {k: v for k, v in expanded.items() if k.endswith(".dy")}
+    assert collapse_psb_grouped_quadrupole_knobs(physical, differential_dy=True) == {
+        "BR.QCELL2.dy": 1e-4
+    }
+
+
 @pytest.mark.parametrize(
     "values, message",
     [
@@ -126,3 +156,23 @@ def test_psb_differential_cell_tilt_collapses_back() -> None:
 def test_psb_invalid_differential_cell_tilt_is_rejected(values, message) -> None:
     with pytest.raises(ValueError, match=message):
         collapse_psb_grouped_quadrupole_knobs(values, differential_tilt=True)
+
+
+def test_expand_grouped_covariance_tilt_is_differential():
+    """Cell tilt variance 4 and cross term with dk1l 1: QFO tilts +, QDE tilt -, shared fully correlated."""
+    import numpy as np
+    import pandas as pd
+
+    from accelmo.machine.accelerators.magnet_grouping import expand_psb_grouped_covariance
+
+    names = ["BR.QCELL3.tilt", "BR.QFOCELL3.dk1l"]
+    covariance = pd.DataFrame([[4.0, 1.0], [1.0, 9.0]], index=names, columns=names)
+    physical = expand_psb_grouped_covariance(covariance, differential_tilt=True)
+    qfo1, qfo2, qde = "BR.QFO31.tilt", "BR.QFO32.tilt", "BR.QDE3.tilt"
+    assert physical.loc[qfo1, qfo1] == 4.0
+    assert physical.loc[qfo1, qfo2] == 4.0
+    assert physical.loc[qfo1, qde] == -4.0
+    assert physical.loc[qde, qde] == 4.0
+    assert physical.loc[qde, "BR.QFO31.dk1l"] == -1.0
+    assert physical.loc["BR.QFO31.dk1l", "BR.QFO32.dk1l"] == 9.0
+    assert np.allclose(physical, physical.T)

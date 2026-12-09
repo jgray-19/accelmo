@@ -1,4 +1,4 @@
-"""Gain uncertainties are the marginal sigmas of the full (u, b) normal matrix."""
+"""The posterior covariance of (u, b) is the inverse of the full normal matrix."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 from scipy.linalg import block_diag
 
-from accelmo.poco.calibration import CalibrationBlocks, gain_covariance
+from accelmo.poco.calibration import CalibrationBlocks, joint_covariance
 
 
 @pytest.mark.parametrize("per_bpm", [2, 3])
-def test_marginal_sigmas_match_the_dense_inverse(per_bpm) -> None:
+def test_joint_covariance_matches_the_dense_inverse(per_bpm) -> None:
     n_q, n_g, n_bpm = 4, 2, 3
     n_u, n_b = n_q + n_g, per_bpm * n_bpm
     rng = np.random.default_rng(0)
@@ -24,9 +24,9 @@ def test_marginal_sigmas_match_the_dense_inverse(per_bpm) -> None:
     blocks = CalibrationBlocks(n_q, n_g, n_b, per_bpm)  # chi² Hessian: twice the normal matrix
     blocks.hess_uu[:], blocks.hess_ub[:], blocks.hess_bb[:] = 2 * h_uu, 2 * h_ub, 2 * d
 
-    normal_u, sigma_u, sigma_b = gain_covariance(blocks)
+    normal_u, joint = joint_covariance(blocks)
 
-    dense = np.sqrt(np.diag(np.linalg.inv(physical)))
-    np.testing.assert_allclose(sigma_u, dense[:n_u], rtol=1e-9)
-    np.testing.assert_allclose(sigma_b, dense[n_u:], rtol=1e-9)
+    np.testing.assert_allclose(
+        joint, np.linalg.inv(physical), rtol=1e-8, atol=1e-12 * np.abs(joint).max()
+    )
     assert normal_u.shape == (n_u, n_u)

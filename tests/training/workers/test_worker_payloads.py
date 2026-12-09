@@ -199,7 +199,7 @@ def test_weights_are_inverse_variances_and_every_active_point_is_counted(tmp_pat
     accelerator = _accelerator(tmp_path)
     payload = _weight_payload(accelerator, [2.0, 4.0], [5.0, 8.0])
 
-    assert WorkerPayloadBuilder.attach_weights([payload]) == 4
+    assert WorkerPayloadBuilder.attach_weights([payload], optimise_momenta=True) == 4
     weights = payload[0].precomputed_weights
     assert np.allclose(weights.x, [[0.5]])
     assert np.allclose(weights.y, [[0.25]])

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from accelmo.fitting.priors import ZERO_MEAN_SIGMA
+
 #: Optimisers :class:`OptimiserConfig` can name.
 OPTIMISER_TYPES = ("adam", "lbfgs")
 
@@ -89,7 +91,7 @@ class WorkerRuntime:
 class TrackingDataConfig:
     """Which tracking data the fit uses and how its turns are batched."""
 
-    # Batches each worker's turns are split into. Kicker and ACD-sinusoid fits use 1
+    # Batches each worker's turns are split into. Kicker and ACD multi-turn fits use 1
     # whatever is set here: each worker holds a single track.
     num_batches: int
 
@@ -105,9 +107,13 @@ class TrackingDataConfig:
     # turns. Must be in [0, 1); 0.0 disables held-out validation.
     validation_fraction: float = field(default=0.1)
 
+    # Indices into the measurement files held out whole as the validation set (a file is a
+    # shot); the other files train. Replaces the per-file turn split of `validation_fraction`.
+    validation_files: tuple[int, ...] = ()
+
     # Whether to include momenta (px, py) in loss function
     # When False, only positions (x, y) are used for optimisation
-    optimise_momenta: bool = field(default=True)
+    optimise_momenta: bool = field(default=False)
 
     def __post_init__(self):
         if not 0.0 < self.data_fraction <= 1.0:
@@ -145,8 +151,23 @@ class TrackingParameters:
     # Gauss-Newton blocks include the path through the starts (docs/start_gain_chain_rule.md).
     starts_follow_gains: bool = field(default=False)
 
-    # LM only: planes ("x", "y") whose mean BPM gain is held at 0, for a common scale the data leave free.
-    bpm_gain_zero_mean_planes: tuple[str, ...] = field(default=())
+    # AC kicks driven at one setting: hold their amplitudes equal, over every file and both planes
+    # ("all") or per plane ("planes"), with relative width equal_kick_sigma; the phases stay free.
+    equal_kicks: str | None = field(default=None)
+    equal_kick_sigma: float = field(default=1e-3)
+
+    # With equal_kicks: also hold the kick scale (mean |v|^2 of each group) at its start value.
+    hold_kick_scale: bool = field(default=False)
+
+    # LM only: fitted parameters (by name) held at their start values with these absolute Gaussian
+    # widths; the other parameters stay free. Used to score held-out files at frozen optics.
+    held_knobs: dict[str, float] | None = field(default=None)
+
+    # Planes ("x", "y") whose mean BPM gain is held at 0 (ZERO_MEAN_SIGMA prior); needs fitted gains.
+    zero_mean_gain_planes: tuple[str, ...] = field(default=())
+
+    # Width of that zero-mean gain prior (gain units).
+    zero_mean_gain_sigma: float = field(default=ZERO_MEAN_SIGMA)
 
     # Uncertainty only: "true" is the full chi-square Hessian, Σ w (J Jᵀ + r ∂²m), from order-2 TPSA;
     # "gauss_newton" drops the residual term r ∂²m. The LM fit itself always uses Gauss-Newton.
@@ -163,12 +184,18 @@ class TrackingParameters:
                 f"uncertainty_hessian must be one of {UNCERTAINTY_HESSIANS}, "
                 f"got {self.uncertainty_hessian!r}"
             )
-        if unknown := set(self.bpm_gain_zero_mean_planes) - {"x", "y"}:
-            raise ValueError(f"bpm_gain_zero_mean_planes takes 'x' and 'y', got {sorted(unknown)}")
         if self.bpm_roll_sigma is not None and self.bpm_gain_sigma is None:
             raise ValueError("bpm_roll_sigma needs fitted gains (bpm_gain_sigma)")
-        if self.bpm_gain_zero_mean_planes and self.bpm_gain_sigma is None:
-            raise ValueError("bpm_gain_zero_mean_planes needs fitted gains (bpm_gain_sigma)")
+        if self.equal_kicks not in (None, "all", "planes"):
+            raise ValueError(f"equal_kicks must be 'all' or 'planes', got {self.equal_kicks!r}")
+        if self.hold_kick_scale and self.equal_kicks is None:
+            raise ValueError("hold_kick_scale needs equal_kicks")
+        if self.zero_mean_gain_planes and self.bpm_gain_sigma is None:
+            raise ValueError("zero_mean_gain_planes needs fitted gains (bpm_gain_sigma)")
+        if self.zero_mean_gain_sigma <= 0:
+            raise ValueError(f"zero_mean_gain_sigma must be > 0, got {self.zero_mean_gain_sigma}")
+        if self.equal_kick_sigma <= 0:
+            raise ValueError(f"equal_kick_sigma must be > 0, got {self.equal_kick_sigma}")
 
 
 # Global schema constant for data files (this is appropriate as a global)

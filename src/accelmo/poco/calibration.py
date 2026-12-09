@@ -20,9 +20,9 @@ from scipy.linalg.blas import dsyrk  # ty: ignore[missing-module-member]
 
 from accelmo.fitting.priors import (
     ZERO_MEAN_SIGMA,
-    inverse_variances,
-    quadratic_prior,
-    quadratic_prior_loss,
+    Priors,
+    mean_prior,
+    ridge_prior,
 )
 from accelmo.fitting.uncertainty import covariance
 
@@ -77,6 +77,8 @@ class CalibrationBlocks:
         """
         self.n_q, self.n_g, self.n_b, self.per_bpm = n_q, n_g, n_b, per_bpm
         self.loss = 0.0
+        #: Groups of indices into ``b``, each group's sum held at 0 (hard constraint); set by the solver after the blocks are summed.
+        self.zero_mean_b: list[np.ndarray] = []
         shapes = self.shapes(n_q, n_g, n_b, per_bpm)
         count = self.nbytes(n_q, n_g, n_b, per_bpm) // 8
         if buffer is None:
@@ -194,52 +196,86 @@ def add_series(
             blocks.hess_ub[np.ix_(g_rows, cols[:, j])] += 2.0 * (d_g * (w * d_b[:, j])[:, None]).T
 
 
+def calibration_priors(
+    n_q: int,
+    n_g: int,
+    sigma_g: float,
+    sigma_q: np.ndarray | None = None,
+    zero_mean: np.ndarray | None = None,
+) -> Priors:
+    """Priors on ``u = (q, g)``: ``q ~ N(0, σ_q²)`` (0 = free), ``g ~ N(0, σ_g²)`` and, with
+    ``zero_mean`` (indices into ``g``), the mean of those gains held at 0 (:data:`ZERO_MEAN_SIGMA`).
+    """
+    sigma = np.zeros(n_q + n_g)
+    if sigma_q is not None:
+        sigma[:n_q] = sigma_q
+    if sigma_g > 0:
+        sigma[n_q:] = sigma_g
+    priors = [ridge_prior("knob", sigma)] if sigma.any() else []
+    if zero_mean is not None and len(zero_mean):
+        group = n_q + np.asarray(zero_mean, dtype=int)
+        priors.append(mean_prior("corrector gain mean", group, n_q + n_g, ZERO_MEAN_SIGMA))
+    return Priors(priors, n_q + n_g)
+
+
 def apply_prior(
     blocks: CalibrationBlocks,
     u: np.ndarray,
     b: np.ndarray,
-    sigma_g: float,
+    priors: Priors,
     ridge_b: np.ndarray,
-    sigma_q: np.ndarray | None = None,
     *,
-    zero_mean: np.ndarray | None = None,
     loss_only: bool = False,
 ):
-    """Gaussian priors ``g²/σ_g²``, ``Σ ridge_b b²`` and ``q²/σ_q²`` added to the chi² blocks.
+    """``priors`` on ``u`` and ``Σ ridge_b b²`` added to the chi² blocks.
 
-    ``ridge_b`` is ``1/σ²`` per readout parameter (0 leaves it free).
-
-    ``sigma_q`` holds one absolute width per magnet knob (the knob's units); an entry of 0 leaves that knob free.
-    ``loss_only`` adds the priors to ``blocks.loss`` alone (``blocks`` then needs only ``loss`` and ``n_q``): a loss-only trial
-    evaluation has no gradient or Hessian blocks. ``zero_mean`` (indices into ``g``) holds the mean of those gains at 0
-    with width :data:`ZERO_MEAN_SIGMA`.
+    ``ridge_b`` is ``1/σ²`` per readout parameter (0 leaves it free), kept diagonal so ``H_bb``
+    stays block-diagonal. ``loss_only`` adds the priors to ``blocks.loss`` alone (``blocks`` then
+    needs only ``loss``): a loss-only trial evaluation has no gradient or Hessian blocks.
     """
-    n_q = blocks.n_q
-    ridge = np.zeros(len(u))
-    if sigma_q is not None:
-        ridge[:n_q] = inverse_variances(sigma_q)
-    if sigma_g > 0:
-        ridge[n_q:] = 1.0 / sigma_g**2
-    groups = (
-        [n_q + np.asarray(zero_mean, dtype=int)] if zero_mean is not None and len(zero_mean) else []
-    )
-    prior = quadratic_prior(ridge, groups, 1.0 / ZERO_MEAN_SIGMA**2)
-    blocks.loss += quadratic_prior_loss(u, prior)
-    if not loss_only:
-        blocks.grad_u += 2.0 * prior @ u
-        blocks.hess_uu += 2.0 * prior
-    blocks.loss += float(ridge_b @ b**2)
-    if not loss_only:
-        blocks.grad_b += 2.0 * ridge_b * b
-        k = blocks.per_bpm
-        blocks.hess_bb[:, range(k), range(k)] += 2.0 * ridge_b.reshape(-1, k)
+    if loss_only:
+        blocks.loss += priors.loss(u) + float(ridge_b @ b**2)
+        return
+    loss, grad, hess = priors.terms(u)
+    blocks.loss += loss + float(ridge_b @ b**2)
+    blocks.grad_u += grad
+    blocks.hess_uu += hess
+    blocks.grad_b += 2.0 * ridge_b * b
+    k = blocks.per_bpm
+    blocks.hess_bb[:, range(k), range(k)] += 2.0 * ridge_b.reshape(-1, k)
+
+
+def _constraint_matrix(blocks: CalibrationBlocks) -> np.ndarray | None:
+    """``A`` ``(n_groups, n_b)``: one indicator row per readout group held at zero mean, or ``None``."""
+    if not blocks.zero_mean_b:
+        return None
+    a = np.zeros((len(blocks.zero_mean_b), blocks.n_b))
+    for row, group in zip(a, blocks.zero_mean_b, strict=True):
+        row[group] = 1.0
+    return a
+
+
+def _project(inv_a: np.ndarray, a: np.ndarray, m_inv_a: np.ndarray) -> np.ndarray:
+    """``M H⁻¹Aᵀ (AH⁻¹Aᵀ)⁻¹ AH⁻¹`` from ``inv_a = AH⁻¹`` and ``m_inv_a = M H⁻¹Aᵀ``."""
+    return m_inv_a @ np.linalg.solve(a @ inv_a.T, inv_a)
 
 
 def _bpm_blocks(blocks: CalibrationBlocks, matrix: np.ndarray) -> np.ndarray:
-    """``matrix`` ``(rows, n_b)`` times the block-diagonal ``H_bb⁻¹``."""
+    """``matrix`` ``(rows, n_b)`` times the block-diagonal ``H_bb⁻¹``.
+
+    With ``zero_mean_b`` set it is ``P = H⁻¹ - H⁻¹Aᵀ (AH⁻¹Aᵀ)⁻¹ AH⁻¹`` instead: the inverse on the subspace ``Ab = 0``.
+    """
     k = blocks.per_bpm
     inv = np.linalg.inv(blocks.hess_bb)
-    return np.einsum("unk,nkl->unl", matrix.reshape(len(matrix), -1, k), inv).reshape(matrix.shape)
+
+    def times_inverse(m: np.ndarray) -> np.ndarray:
+        return np.einsum("unk,nkl->unl", m.reshape(len(m), -1, k), inv).reshape(m.shape)
+
+    out = times_inverse(matrix)
+    if (a := _constraint_matrix(blocks)) is not None:
+        v = times_inverse(a)
+        out -= _project(v, a, matrix @ v.T)
+    return out
 
 
 def reduce_blocks(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
@@ -250,22 +286,46 @@ def reduce_blocks(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
     return grad, 0.5 * (hess + hess.T)
 
 
-def gain_covariance(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Physical normal matrix of ``u``, and the 1-sigma of ``u`` and of ``b``, from blocks that include the priors.
+def joint_covariance(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
+    """Physical normal matrix of ``u`` and the posterior covariance of ``(u, b)``, from blocks that include the priors.
 
-    The blocks hold the chi² Hessian, so ``hess / 2`` is the inverse-variance normal matrix and its inverse the posterior covariance (the priors are part of the fit). ``b`` is marginalised over ``u``:
-    with the block-diagonal ``H_bb``, ``Cov_bb = H_bb⁻¹ + H_bb⁻¹ H_ubᵀ Cov_u H_ub H_bb⁻¹`` and only its diagonal is formed.
+    The blocks hold the chi² Hessian, so ``hess / 2`` is the inverse-variance normal matrix and its inverse the posterior
+    covariance (the priors are part of the fit). With ``C = H_ub H_bb⁻¹`` (``H_bb`` block-diagonal) and ``Cov_u`` the
+    inverse of the Schur complement over ``b``::
+
+        Cov = [[Cov_u,    -Cov_u C                  ],
+               [-Cᵀ Cov_u, H_bb⁻¹ + Cᵀ Cov_u C]]
     """
     scale = 0.5
     normal_u = reduce_blocks(blocks)[1] * scale
     cov_u = covariance(normal_u)
-    k = blocks.per_bpm
-    inv_bb = np.linalg.inv(blocks.hess_bb * scale)
     coupling = _bpm_blocks(blocks, blocks.hess_ub)  # H_ub H_bb⁻¹: the scale cancels
-    var_b = inv_bb[:, range(k), range(k)].ravel() + np.einsum(
-        "ij,ij->j", coupling, cov_u @ coupling
-    )
-    return normal_u, np.sqrt(np.clip(np.diag(cov_u), 0.0, None)), np.sqrt(np.clip(var_b, 0.0, None))
+    inv_bb = np.zeros((blocks.hess_ub.shape[1],) * 2)
+    k = blocks.per_bpm
+    for i, block in enumerate(np.linalg.inv(blocks.hess_bb * scale)):
+        inv_bb[i * k : (i + 1) * k, i * k : (i + 1) * k] = block
+    if (a := _constraint_matrix(blocks)) is not None:
+        v = a @ inv_bb
+        inv_bb -= _project(v, a, v.T)
+    cross = -cov_u @ coupling
+    cov_b = inv_bb + coupling.T @ cov_u @ coupling
+    joint = np.block([[cov_u, cross], [cross.T, cov_b]])
+    return normal_u, 0.5 * (joint + joint.T)
+
+
+def full_system(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
+    """Dense gradient and Gauss-Newton Hessian over ``(u, b)``, without eliminating ``b``."""
+    if blocks.zero_mean_b:
+        raise ValueError("The dense (u, b) system has no zero-mean BPM gain constraint")
+    n_u, k = blocks.n_q + blocks.n_g, blocks.per_bpm
+    hess = np.zeros((n_u + blocks.n_b,) * 2)
+    hess[:n_u, :n_u] = blocks.hess_uu
+    hess[:n_u, n_u:] = blocks.hess_ub
+    hess[n_u:, :n_u] = blocks.hess_ub.T
+    for i, block in enumerate(blocks.hess_bb):
+        rows = slice(n_u + i * k, n_u + (i + 1) * k)
+        hess[rows, rows] = block
+    return np.concatenate([blocks.grad_u, blocks.grad_b]), hess
 
 
 def back_substitute(blocks: CalibrationBlocks, delta_u: np.ndarray) -> np.ndarray:

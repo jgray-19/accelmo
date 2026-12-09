@@ -7,6 +7,7 @@ with ``create_knobs=True``, creates the fit knobs selected by the accelerator.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
     from accelmo.machine.accelerators import Accelerator
 
 BPM_PATTERN = "^BPM"
+# Stops glibc brk grow/trim churn in MAD (5x faster Hessian tracks).
+MAD_MALLOC_ENV = {"MALLOC_TOP_PAD_": "268435456", "MALLOC_TRIM_THRESHOLD_": "1073741824"}
 LOGGER = logging.getLogger(__name__)
 
 _INDEXED_MULTIPOLE_RE = re.compile(r"^(knl|ksl)\[(\d+)\]$")
@@ -209,6 +212,8 @@ class MadInterface(KnobMadInterface):
         observe_anchor_markers: bool = True,
     ):
         stdout, redirect_stderr = self._resolve_mad_stdout(mad_logfile, discard_mad_output)
+        for name, value in MAD_MALLOC_ENV.items():
+            os.environ.setdefault(name, value)
 
         super().__init__(
             accelerator=accelerator,

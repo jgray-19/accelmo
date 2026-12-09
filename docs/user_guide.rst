@@ -58,9 +58,9 @@ Fitters
    * - :class:`~accelmo.tracking.fitter.KickerFitter`
      - Kicker marker
      - One worker, forward only, ``turns_per_track`` turns.
-   * - :class:`~accelmo.tracking.fitter.ACDSinusoidFitter`
+   * - :class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`
      - Before-marker, every ``turns_per_track`` turns
-     - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers.
+     - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers; optionally also backward, with the start closure.
 
 All fit families, the knob families of each machine and the solvers are listed in
 :doc:`fit_families`.
@@ -109,6 +109,9 @@ Example
    )
    result = fitter.run()
    print(result.knobs, result.uncertainties, result.diagnostics.reason)
+
+``num_workers`` must give at least one worker per file with training turns (one batch per file);
+a smaller value raises ``ValueError`` instead of adding workers.
 
 FitterOptions
 ~~~~~~~~~~~~~

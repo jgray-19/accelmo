@@ -13,9 +13,9 @@ from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import STOP, Ack, UncertaintyProgress
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
-from accelmo.tracking.config.tracking import TrackingPlan
 from accelmo.tracking.data_manager import FileTracks
 from accelmo.tracking.dispatch.setup import KickPlane, TrackingWorkerConfig, plan_workers
+from accelmo.tracking.plans import TrackingPlan
 from accelmo.tracking.ranges import BpmRanges
 from accelmo.tracking.session import TrackingSession
 from accelmo.tracking.uncertainty import (

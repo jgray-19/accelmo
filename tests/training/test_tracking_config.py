@@ -1,4 +1,4 @@
-"""Tests for tracking-mode planning in accelmo.tracking.config.tracking."""
+"""Tests for tracking-mode planning in accelmo.tracking.plans."""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ import pytest
 
 from accelmo.config import OptimiserConfig, TrackingDataConfig, TrackingParameters, WorkerRuntime
 from accelmo.machine.accelerators import PSB
-from accelmo.tracking.config.tracking import (
+from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions
+from accelmo.tracking.plans import (
     ACDArcByArcTrackingPlan,
-    ACDSinusoidTrackingPlan,
+    ACDMultiTurnTrackingPlan,
     ACDTrackingPlan,
     KickerTrackingPlan,
     TrackingPlan,
 )
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions
 from accelmo.tracking.ranges import BpmRanges
 
 if TYPE_CHECKING:
@@ -159,7 +159,7 @@ class TestModeConfiguration:
         with pytest.raises(ValueError, match="turns_per_track"):
             KickerTrackingPlan(kicker_name="KICKER1", turns_per_track=0)
         with pytest.raises(ValueError, match="turns_per_track"):
-            ACDSinusoidTrackingPlan(psb_accelerator.ac_dipole_name, turns_per_track=0)
+            ACDMultiTurnTrackingPlan(psb_accelerator.ac_dipole_name, turns_per_track=0)
 
     def test_acd_marker_tracks_one_turn_from_both_markers(self, psb_accelerator: PSB) -> None:
         plan = ACDTrackingPlan(acd_name=psb_accelerator.ac_dipole_name)
@@ -171,8 +171,8 @@ class TestModeConfiguration:
         )
         assert plan.first_bpm_fallback is None
 
-    def test_acd_sinusoid_is_one_batch_from_the_before_marker(self, psb_accelerator: PSB) -> None:
-        plan = ACDSinusoidTrackingPlan(acd_name=psb_accelerator.ac_dipole_name, turns_per_track=30)
+    def test_acd_multiturn_is_one_batch_from_the_before_marker(self, psb_accelerator: PSB) -> None:
+        plan = ACDMultiTurnTrackingPlan(acd_name=psb_accelerator.ac_dipole_name, turns_per_track=30)
 
         config = plan.configure(TrackingDataConfig(num_batches=4))
 
@@ -194,10 +194,8 @@ def test_arc_by_arc_fitter_requires_start_and_end_points(
 @pytest.mark.parametrize(
     "parameters",
     [
-        TrackingParameters(knob_sigmas={"dk1l": 1e-3}),
         TrackingParameters(fit_start_coords=True),
         TrackingParameters(starts_follow_gains=True),
-        TrackingParameters(bpm_gain_sigma=1e-2, bpm_gain_zero_mean_planes=("x",)),
     ],
 )
 def test_lm_only_parameters_refuse_the_sgd_solver(parameters: TrackingParameters) -> None:

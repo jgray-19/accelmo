@@ -22,7 +22,7 @@ local function contract(elm, mflw, _, slc)
         observe_count = observe_count + 1
     end
 end
-track_batch(contract, da_x0_c[batch])
+track_batch(contract, da_x0_c[batch], hessian_method)
 
 local n = #knob_names
 local kcols = {}

@@ -8,9 +8,86 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from accelmo.fitting.setup import MachineSetup
-    from accelmo.tracking.config.tracking import TrackingPlan
+    from accelmo.tracking.plans import TrackingPlan
 
 LOGGER = logging.getLogger(__name__)
+
+
+def extract_bpm_range_names(
+    all_bpms: list[str],
+    start_bpm: str,
+    end_bpm: str,
+    sdir: int,
+) -> list[str]:
+    """BPM names from ``start_bpm`` to ``end_bpm`` round the ring, reversed for ``sdir`` -1."""
+    if start_bpm not in all_bpms:
+        raise ValueError(f"Start BPM '{start_bpm}' not found in BPM list")
+    start_pos = all_bpms.index(start_bpm)
+
+    if end_bpm not in all_bpms:
+        raise ValueError(f"End BPM '{end_bpm}' not found in BPM list")
+    end_pos = all_bpms.index(end_bpm) + 1
+
+    if end_pos <= start_pos:
+        # Circular wrapping
+        extracted = all_bpms[start_pos:] + all_bpms[:end_pos]
+    else:
+        extracted = all_bpms[start_pos:end_pos]
+    # Reverse for negative direction
+    if sdir == -1:
+        extracted = extracted[::-1]
+
+    return extracted
+
+
+def create_bpm_range_specs(
+    bpm_start_points: list[str],
+    bpm_end_points: list[str],
+    use_fixed_bpm: bool,
+    fixed_start: str | None = None,
+    fixed_end: str | None = None,
+) -> list[tuple[str, str, int]]:
+    """``(start, end, sdir)`` of every worker range: every pair both ways, or the fixed pairs."""
+    if use_fixed_bpm:
+        LOGGER.warning(
+            "Using fixed BPM pairs for optimisation. This will create fewer, more constrained measurement combinations."
+        )
+        if fixed_start is None or fixed_end is None:
+            raise ValueError("fixed_start and fixed_end must be provided when use_fixed_bpm=True")
+        # Forward: start -> fixed_end; Backward: fixed_start -> end
+        range_specs = [(s, fixed_end, 1) for s in bpm_start_points] + [
+            (fixed_start, e, -1) for e in bpm_end_points
+        ]
+    else:
+        # Cartesian product: every start with every end in both directions
+        range_specs = [
+            (s, e, sdir) for s in bpm_start_points for e in bpm_end_points for sdir in (1, -1)
+        ]
+
+    # MAD tracks "A/A" as the single element A: the worker would observe only its own
+    # start point and constrain nothing.
+    degenerate = sorted({s for s, e, _ in range_specs if s == e})
+    if degenerate:
+        raise ValueError(
+            f"BPM ranges must not start and end at the same BPM: {degenerate}. "
+            "Choose start and end points that differ (with use_fixed_bpm, the fixed start "
+            "and end BPMs must also not appear among the end and start points)."
+        )
+    return range_specs
+
+
+def bpm_behind(all_bpms: list[str], bpm: str) -> str:
+    """Return the BPM immediately behind ``bpm`` in ring order."""
+    if bpm not in all_bpms:
+        raise ValueError(f"Start BPM '{bpm}' not found in model BPM list")
+    return all_bpms[all_bpms.index(bpm) - 1]
+
+
+def bpm_ahead(all_bpms: list[str], bpm: str) -> str:
+    """Return the BPM immediately ahead of ``bpm`` in ring order."""
+    if bpm not in all_bpms:
+        raise ValueError(f"Start BPM '{bpm}' not found in model BPM list")
+    return all_bpms[(all_bpms.index(bpm) + 1) % len(all_bpms)]
 
 
 def filter_bad_bpms(

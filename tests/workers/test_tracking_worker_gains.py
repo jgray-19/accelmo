@@ -141,7 +141,6 @@ def _sgd_loop(worker):
 
     loop = SGDLoop.__new__(SGDLoop)
     loop.gain_names, loop.num_batches = worker.readout.names, 1
-    loop.readout_ridge = np.zeros(worker.readout.size)
     return loop
 
 

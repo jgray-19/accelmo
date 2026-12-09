@@ -158,14 +158,15 @@ def test_orbit_only_map_is_first_order(seq_psb: Path) -> None:
         del iface
 
 
-def test_every_solver_pins_the_integrator_to_method_6() -> None:
+def test_every_solver_pins_the_integrator_method() -> None:
     """cofind, track and twiss each take their own ``method``; none may fall back to a default."""
     script = CLOSED_TWISS_INIT.read_text()
+    assert re.search(r"^orbit_method = 6\b", script, flags=re.MULTILINE)
     for command in ("twiss", "cofind", "track"):
         blocks = re.findall(rf"\b{command}\s*\{{(.*?)\}}", script, flags=re.DOTALL)
         assert blocks, f"no {command}{{}} call found in the init script"
         for block in blocks:
-            assert re.search(r"method\s*=\s*6", block), f"{command} call lacks method = 6"
+            assert re.search(r"method\s*=\s*orbit_method\b", block), f"{command} call lacks method"
 
 
 def _worker_config(seq_psb: Path) -> WorkerConfig:

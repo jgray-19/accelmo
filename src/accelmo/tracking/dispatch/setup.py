@@ -20,7 +20,7 @@ from accelmo.fitting.worker import WorkerConfig
 
 if TYPE_CHECKING:
     from accelmo.machine.accelerators import Accelerator
-    from accelmo.tracking.config.tracking import WorkerRangeSpec
+    from accelmo.tracking.plans import WorkerRangeSpec
     from accelmo.tracking.ranges import BpmRanges
 
 
@@ -205,6 +205,8 @@ def _worker(
             anchor_mode=plan.tracking_anchor_mode,
             anchor_sources=tuple(plan.tracking_anchor_sources),
             n_turns=plan.turns_per_track,
+            init_turn_shift=plan.init_turn_shift(range_spec),
+            closure_marker=plan.closure_marker(range_spec),
         ),
         file_idx=file_idx,
         bpm_names=bpm_names,

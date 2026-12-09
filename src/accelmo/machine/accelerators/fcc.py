@@ -20,6 +20,7 @@ class FCC(BaseFCC, Accelerator):
     # Arc quadrupoles only (QD1A, QF2A, QF3A, QD1AM, QF... .N); the IR/straight-section quads carry an r/l suffix.
     PATTERN_QUAD = "^Q[DF][123]AM?%.%d+$"
     PATTERN_CORRECTOR = "^[HV]COR_"
+    CLOSED_ORBIT_METHOD = 4  # agrees with method 6 to 1e-11 m on the Z lattice
 
     FAMILIES = {
         "quad": MagnetFamily(

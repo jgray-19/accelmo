@@ -9,12 +9,13 @@ gradients, only the loss.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from accelmo.backend.protocol import TrackRequest
+from accelmo.backend.protocol import SecondOrderBlocks, TrackRequest, TrackResult
 from accelmo.fitting.bpm_readout import (
     NO_READOUT,
     PLANES,
@@ -38,9 +39,10 @@ from accelmo.tracking.dispatch.setup import TrackingWorkerConfig
 from accelmo.tracking.uncertainty import UncertaintyPart, eliminate_fitted_starts
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from multiprocessing.connection import Connection
 
-    from accelmo.backend.protocol import SecondOrderBlocks, TrackingEngine, TrackResult
+    from accelmo.backend.protocol import TrackingEngine
     from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
     from accelmo.fitting.protocol import Command, Evaluate
 
@@ -86,6 +88,9 @@ class TrackingData:
     readout: ReadoutLayout = NO_READOUT
     #: Index of each point's BPM in ``readout.bpms``, -1 for none. Shape: (n_data_points,)
     point_readout_index: np.ndarray | None = None
+    #: Variance of x, px, y, py at the closure marker in the start row (inf: none).
+    #: Shape: (n_particles, 4)
+    closure_variances: np.ndarray | None = None
 
 
 class ParticleLostError(Exception):
@@ -125,6 +130,22 @@ def _largest_divisor_at_most(value: int, limit: int) -> int:
         if value % candidate == 0:
             return candidate
     return 1
+
+
+def join_particles(results: list[TrackResult]) -> TrackResult:
+    """One result over the particles of ``results``; the lost counts add up."""
+    joined = {}
+    for field in fields(TrackResult):
+        values = [getattr(r, field.name) for r in results]
+        if field.name in ("n_lost", "n_total"):
+            joined[field.name] = sum(values)
+        elif values[0] is None:
+            joined[field.name] = None
+        elif isinstance(values[0], dict):
+            joined[field.name] = {k: np.concatenate([v[k] for v in values]) for k in values[0]}
+        else:
+            joined[field.name] = np.concatenate(values)
+    return TrackResult(**joined)
 
 
 class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
@@ -194,7 +215,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         self.init_pts = [batch.tolist() for batch in np.array_split(data.init_pts, num_batches)]
         self.batch_size = len(self.init_coords[0])
         self.num_batches = num_batches
-        self.turn_offsets = np.unique(data.start_turn_offsets[:n_init])
+        self.turn_offsets = data.start_turn_offsets[:n_init].tolist()
         # Reading ids carry the file index in their high 32 bits; a worker holds one file.
         self.file_index = int(data.init_reading_ids[0] >> 32)
 
@@ -343,19 +364,24 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         """Build the tracking engine, load the particles and check the observation geometry."""
         self._update_readout(knobs)
         init_knobs = without_bpm_readout(knobs)
+        #: AC-kicker phase of every window, when each needs its own track; else empty.
+        self.windows: list[int] = []
         turn_offset = 0
         if self.config.accelerator.has_ac_kickers:
-            if len(self.turn_offsets) > 1:
-                raise ValueError(
-                    f"Worker {self.worker_id}: particles start {self.turn_offsets.tolist()} turns "
-                    "after their file's first turn; one track shares one AC-kicker phase"
-                )
-            turn_offset = int(self.turn_offsets[0])
+            turn_offset = self.turn_offsets[0]
+            if len(set(self.turn_offsets)) > 1:
+                if self.num_batches != 1:
+                    raise ValueError(f"Worker {self.worker_id}: several windows need num_batches=1")
+                self.windows = self.turn_offsets
+        coords, pts = self.init_coords, self.init_pts
+        if self.windows:
+            coords, pts = [[c] for c in coords[0]], [[p] for p in pts[0]]
+        self.engine_batches = len(coords)
         plan = TrackRequest(
             geometry=self.config.geometry,
             observables=self.tracked,
-            batch_size=self.batch_size,
-            num_batches=self.num_batches,
+            batch_size=len(coords[0]),
+            num_batches=self.engine_batches,
             validation=self.validation,
             file_index=self.file_index,
             turn_offset=turn_offset,
@@ -368,7 +394,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         self.fixed_pt = float(init_knobs.get("pt", 0.0)) if "pt" not in knob_names else 0.0
         # Replies carry one gradient entry per fitted knob (not the fixed model values).
         self.n_reply_knobs = len(knob_names)
-        self.engine.load_particles(self.init_coords, self.init_pts)
+        self.engine.load_particles(coords, pts)
         self.run_preflight_check()
         LOGGER.debug(
             f"Worker {self.worker_id}: Ready for computation with {self.engine.nbpms} BPMs"
@@ -432,13 +458,37 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         machine_pt = knob_updates.get("pt", self.fixed_pt)
         self._update_readout(knob_updates)
         self.engine.set_knobs(knob_updates)
-        self.engine.set_pts(machine_pt, batch, batch)
+        first, last = (0, self.engine_batches - 1) if self.windows else (batch, batch)
+        self.engine.set_pts(machine_pt, first, last)
         if plain:
-            return self._results(self.engine.track_plain(batch), plain=True)
+            return self._results(self._track(self.engine.track_plain, batch), plain=True)
         start_derivatives = self.parameters.start_derivatives and not self.validation
-        return self._results(
-            self.engine.track(batch, start_derivatives=start_derivatives),
-            readout_columns=readout_columns,
+        track = partial(self.engine.track, start_derivatives=start_derivatives)
+        return self._results(self._track(track, batch), readout_columns=readout_columns)
+
+    def _track(self, track: Callable[[int], TrackResult], batch: int) -> TrackResult:
+        """``track`` of one batch; several windows are tracked one by one and joined."""
+        if not self.windows:
+            return track(batch)
+        results = []
+        for window, turn_offset in enumerate(self.windows):
+            self.engine.set_turn_offset(turn_offset)
+            results.append(track(window))
+        return join_particles(results)
+
+    def _second_order(self, batch: int, weighted: dict[str, np.ndarray]) -> SecondOrderBlocks:
+        """``second_order`` of one batch, summed and joined over its windows."""
+        if not self.windows:
+            return self.engine.second_order(batch, weighted)
+        blocks = []
+        for window, turn_offset in enumerate(self.windows):
+            self.engine.set_turn_offset(turn_offset)
+            terms = {o: values[window : window + 1] for o, values in weighted.items()}
+            blocks.append(self.engine.second_order(window, terms))
+        return SecondOrderBlocks(
+            sum(b.knob_knob for b in blocks),
+            np.concatenate([b.knob_start for b in blocks]),
+            np.concatenate([b.start_start for b in blocks]),
         )
 
     def _results(
@@ -452,6 +502,9 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         results: dict[str, np.ndarray] = dict(result.obs)
         if self.validation:
             return self._apply_readout(results)
+        for key in ("closure", "closure_dk", "closure_dc0"):
+            if (value := getattr(result, key)) is not None:
+                results[key] = value
         if not plain:
             if result.d_dk is None:
                 raise ValueError(
@@ -572,7 +625,12 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
                 plain=message.loss_only,
             )
             if message.loss_only:
-                return GradReply(self.worker_id, self._compute_loss(results, batch), zeros)
+                return GradReply(
+                    self.worker_id,
+                    self._compute_loss(results, batch),
+                    zeros,
+                    extra=self._closure_extra(results, n_cols, derivatives=False),
+                )
         except ParticleLostError as exc:
             LOGGER.warning(
                 "Worker %d: %s — sending zero contribution; epoch update will be rejected",
@@ -587,6 +645,8 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             extra = (
                 self._start_blocks(results, batch) if self.parameters.start_derivatives else None
             )
+            if closure := self._closure_extra(results, n_cols, derivatives=True):
+                extra = {**(extra or {}), **closure}
             return GradReply(self.worker_id, loss, grad, normal, extra)
         return GradReply(
             self.worker_id,
@@ -594,6 +654,21 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             grad,
             extra=self._readout_sums(results, batch) if self.fit_readout else None,
         )
+
+    @staticmethod
+    def _closure_extra(
+        results: dict[str, np.ndarray], n_cols: int, *, derivatives: bool
+    ) -> dict[str, np.ndarray] | None:
+        """The closure states (and derivatives, knob columns padded to ``n_cols``); none without."""
+        if "closure" not in results:
+            return None
+        extra = {"closure": results["closure"]}
+        if derivatives:
+            dk = results["closure_dk"]
+            padded = np.zeros((*dk.shape[:-1], n_cols))
+            padded[..., : dk.shape[-1]] = dk
+            extra |= {"closure_dk": padded, "closure_dc0": results["closure_dc0"]}
+        return extra
 
     def total_chi2(self, knobs: dict[str, float]) -> float:
         """Chi-square of every batch at ``knobs``."""
@@ -614,7 +689,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             case SetKnobs(knobs):
                 self._update_readout(knobs)
                 self.engine.set_knobs(knobs)
-                self.engine.set_pts(knobs.get("pt", self.fixed_pt), 0, self.num_batches - 1)
+                self.engine.set_pts(knobs.get("pt", self.fixed_pt), 0, self.engine_batches - 1)
             case UpdateInitCoords(coords):
                 self._send_init_condition_update(
                     *(np.asarray(coords[:, [i]], dtype=np.float64) for i in range(4))
@@ -683,7 +758,8 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         """
         weighted = []
         for batch in range(self.num_batches):
-            results = self._results(self.engine.track(batch, start_derivatives=False))
+            track = partial(self.engine.track, start_derivatives=False)
+            results = self._results(self._track(track, batch))
             weights, residuals = self._batch_weights(batch), self._residuals(results, batch)
             terms = {o: weights[o] * residuals[o] for o in self.observables}
             terms.update({o: np.zeros_like(results[o]) for o in self.tracked if o not in terms})
@@ -697,7 +773,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         self.engine.begin_second_order()
         blocks = []
         for batch in range(self.num_batches):
-            blocks.append(self.engine.second_order(batch, weighted[batch]))
+            blocks.append(self._second_order(batch, weighted[batch]))
             self.send_reply(UncertaintyProgress(self.worker_id))
         return blocks
 
@@ -764,9 +840,8 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         normal = np.zeros((n_knobs, n_knobs))
         ids, sensitivities, variances = [], [], []
         for batch in range(self.num_batches):
-            results = self._results(
-                self.engine.track(batch, start_derivatives=True), readout_columns=True
-            )
+            track = partial(self.engine.track, start_derivatives=True)
+            results = self._results(self._track(track, batch), readout_columns=True)
             weights = self._batch_weights(batch)
             residuals = self._residuals(results, batch)
             n_particles = len(self.init_reading_ids[batch])

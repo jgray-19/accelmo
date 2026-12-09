@@ -18,6 +18,7 @@ from xtrack.tpsa._knobs import KnobParameters
 from accelmo.backend.protocol import ClosedSolution, TrackResult
 from accelmo.backend.xtrack.closed_orbit import COORD_INDEX, COORDS, ClosedOrbitSolver
 from accelmo.backend.xtrack.model import XtrackModel, _range_indices
+from accelmo.backend.xtrack.starts import ParticleStarts
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -45,6 +46,11 @@ def _model(
     config: WorkerConfig, init_knobs: Mapping[str, float], geometry: TrackGeometry | None = None
 ) -> XtrackModel:
     """The worker's model: ``geometry``'s segment, cycled; the whole ring, uncycled, without it."""
+    accelerator = config.accelerator
+    if getattr(accelerator, "group_quadrupoles_by_cell", False) or accelerator.misalignments:
+        raise NotImplementedError(
+            "xtrack TPSA backend: grouped knobs and misalignment knobs are not supported"
+        )
     model = XtrackModel(
         config.accelerator,
         magnet_range=config.magnet_range,
@@ -92,7 +98,7 @@ class _Parametric:
         self.applied = False
 
 
-class TrackingEngine:
+class TrackingEngine(ParticleStarts):
     """One parametric ``ParticlesTpsa`` track per particle."""
 
     def __init__(
@@ -133,29 +139,6 @@ class TrackingEngine:
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_knobs`."""
         self.params.set(knobs)
-
-    def load_particles(
-        self, init_coords: list[list[list[float]]], init_pts: list[list[float]]
-    ) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.load_particles`."""
-        self.coords = [np.asarray(batch, dtype=float) for batch in init_coords]
-        self.offsets = [np.asarray(batch, dtype=float) for batch in init_pts]
-        self.pts = [np.array(batch) for batch in self.offsets]
-
-    def set_pts(self, pt: float, first_batch: int, last_batch: int) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.set_pts`."""
-        for batch in range(first_batch, last_batch + 1):
-            self.pts[batch] = pt + self.offsets[batch]
-
-    def set_start_coords(
-        self, x: np.ndarray, px: np.ndarray, y: np.ndarray, py: np.ndarray
-    ) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.set_start_coords`."""
-        flat = np.column_stack([np.ravel(v) for v in (x, px, y, py)])
-        first = 0
-        for batch in self.coords:
-            batch[:, :4] = flat[first : first + len(batch)]
-            first += len(batch)
 
     def _track_one(self, coords: np.ndarray, pt: float) -> np.ndarray | None:
         """``(turns * points, coords, 5 + K)`` coefficients, or ``None`` when lost."""
@@ -256,8 +239,11 @@ class ClosedOrbitEngine:
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
+        observe_end: bool = False,
     ) -> None:
         del worker_id, logfile
+        if observe_end:
+            raise NotImplementedError("xtrack backend: no tune row (observe_end)")
         if extra_knobs is not None:
             raise NotImplementedError("xtrack backend: no corrector calibration (extra_knobs)")
         if optics_names:

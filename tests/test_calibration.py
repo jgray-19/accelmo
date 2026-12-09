@@ -8,6 +8,8 @@ from accelmo.poco.calibration import (
     add_series,
     apply_prior,
     back_substitute,
+    calibration_priors,
+    joint_covariance,
     reduce_blocks,
 )
 
@@ -147,9 +149,10 @@ def test_gauss_newton_hessian_matches_jacobian(per_bpm):
 def test_schur_step_equals_dense_step(per_bpm):
     q, g, b = point(per_bpm)
     blocks = blocks_at(q, g, b)
+    # the g/b scale degeneracy needs the prior
     apply_prior(
-        blocks, np.concatenate([q, g]), b, 0.01, np.full(len(b), 1e4)
-    )  # the g/b scale degeneracy needs the prior
+        blocks, np.concatenate([q, g]), b, calibration_priors(N_Q, N_G, 0.01), np.full(len(b), 1e4)
+    )
     n_u = N_Q + N_G
     hess = np.block([[blocks.hess_uu, blocks.hess_ub], [blocks.hess_ub.T, dense_bb(blocks)]])
     grad = np.concatenate([blocks.grad_u, blocks.grad_b])
@@ -161,12 +164,44 @@ def test_schur_step_equals_dense_step(per_bpm):
     assert np.allclose(db, dense[n_u:])
 
 
+@pytest.mark.parametrize("per_bpm", [2, 3])
+@pytest.mark.parametrize("planes", [(1,), (0, 1), (2,), (1, 2)], ids=["y", "xy", "roll", "y-roll"])
+def test_zero_mean_gain_step_equals_dense_constrained_step(per_bpm, planes):
+    """With each plane's gain (or roll) sum held at 0, the Schur step is the dense KKT step and the covariance has no variance along it."""
+    if max(planes) >= per_bpm:
+        pytest.skip("rolls need per_bpm 3")
+    q, g, b = point(per_bpm)
+    blocks = blocks_at(q, g, b)
+    apply_prior(
+        blocks, np.concatenate([q, g]), b, calibration_priors(N_Q, N_G, 0.01), np.full(len(b), 1e4)
+    )
+    blocks.zero_mean_b = [np.arange(plane, len(b), per_bpm) for plane in planes]
+    n_u, n_b = N_Q + N_G, len(b)
+    constraint = np.zeros((len(planes), n_b))
+    for row, group in zip(constraint, blocks.zero_mean_b, strict=True):
+        row[group] = 1.0
+    hess = np.block([[blocks.hess_uu, blocks.hess_ub], [blocks.hess_ub.T, dense_bb(blocks)]])
+    grad = np.concatenate([blocks.grad_u, blocks.grad_b])
+    a = np.hstack([np.zeros((len(planes), n_u)), constraint])
+    kkt = np.block([[hess, a.T], [a, np.zeros((len(planes),) * 2)]])
+    dense = np.linalg.solve(kkt, np.concatenate([-grad, np.zeros(len(planes))]))[: n_u + n_b]
+    g_r, h_r = reduce_blocks(blocks)
+    du = np.linalg.solve(h_r, -g_r)
+    db = back_substitute(blocks, du)
+    assert np.allclose(du, dense[:n_u])
+    assert np.allclose(db, dense[n_u:])
+    assert np.allclose(constraint @ db, 0.0, atol=1e-12)
+    _, joint = joint_covariance(blocks)
+    assert np.allclose(joint[n_u:, n_u:] @ constraint.T, 0.0, atol=1e-10)
+
+
 def test_quad_prior_matches_finite_difference_and_leaves_zero_sigma_free():
     q, g, b = point(2)
     sigma_q = np.array([0.5, 0.0, 2.0, 0.1, 0.0])
     base = blocks_at(q, g, b)
     with_prior = blocks_at(q, g, b)
-    apply_prior(with_prior, np.concatenate([q, g]), b, 0.0, np.zeros(len(b)), sigma_q)
+    priors = calibration_priors(N_Q, N_G, 0.0, sigma_q)
+    apply_prior(with_prior, np.concatenate([q, g]), b, priors, np.zeros(len(b)))
     free = sigma_q == 0
     expected = np.sum((q[~free] / sigma_q[~free]) ** 2)
     assert np.isclose(with_prior.loss - base.loss, expected)
@@ -187,9 +222,10 @@ def test_apply_prior_loss_only_matches_the_full_prior_loss():
     sigma_q = np.array([0.5, 0.0, 1.0, 2.0, 0.1])
     full = CalibrationBlocks(n_q, n_g, n_b)
     full.loss = 12.5
-    apply_prior(full, u, b, 0.02, ridge_b, sigma_q)
-    shell = SimpleNamespace(loss=12.5, n_q=n_q)
-    apply_prior(shell, u, b, 0.02, ridge_b, sigma_q, loss_only=True)
+    priors = calibration_priors(n_q, n_g, 0.02, sigma_q, zero_mean=np.array([0, 2]))
+    apply_prior(full, u, b, priors, ridge_b)
+    shell = SimpleNamespace(loss=12.5)
+    apply_prior(shell, u, b, priors, ridge_b, loss_only=True)
     assert shell.loss == pytest.approx(full.loss, rel=1e-14)
 
 
@@ -210,3 +246,12 @@ def test_knob_sigma_array_rejects_bad_widths_and_unknown_knobs(sigmas, message) 
 
     with pytest.raises(ValueError, match=message):
         knob_sigma_array(["BR.QNO10.dk1l"], sigmas)
+
+
+def test_zero_mean_roll_group_selects_the_rolls():
+    from accelmo.fitting.bpm_readout import zero_mean_roll_group
+
+    names = ["bpmgain.x.A", "bpmgain.y.A", "bpmroll.A", "bpmgain.x.B", "bpmgain.y.B", "bpmroll.B"]
+    assert zero_mean_roll_group(names).tolist() == [2, 5]
+    with pytest.raises(ValueError, match="no fitted BPM rolls"):
+        zero_mean_roll_group(names[:2])

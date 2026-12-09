@@ -57,13 +57,13 @@ class LHC(BaseLHC, Accelerator):
         "quad": MagnetFamily(
             {"quadrupole": PATTERN_MAIN_QUAD},
             errors=frozenset({"k1"}),
-            misalignments=frozenset({"dy"}),
+            misalignments=frozenset({"dy", "tilt"}),
             nonzero_attr="k1",
         ),
         "other_quad": MagnetFamily(
             {"quadrupole": PATTERN_QUAD_NON_TUNE},
             errors=frozenset({"k1"}),
-            misalignments=frozenset({"dx", "dy"}),
+            misalignments=frozenset({"dx", "dy", "tilt"}),
             nonzero_attr="k1",
             attr_patterns={
                 "dx": PATTERN_QUAD_DISPLACEMENT_X,
@@ -109,7 +109,7 @@ class LHC(BaseLHC, Accelerator):
             bpm_pattern: Pattern for identifying BPMs in the sequence
             errors: Field errors to fit, keyed by ``FAMILIES`` (``bend``, ``quad``
                 (MQ. main quads), ``other_quad``, ``sextupole``, ``corrector``)
-            misalignments: Alignment errors to fit (``quad``: dy, ``other_quad``: dx/dy)
+            misalignments: Alignment errors to fit (``quad``: dy/tilt, ``other_quad``: dx/dy/tilt)
             optimise_energy: Whether to optimise beam energy
             normalise_bends: Whether to normalise bend strengths (default: when fitting bend k0)
             acd_drive_tunes: One (qx, qy) AC-dipole drive tune pair per file (see ``Accelerator``)

@@ -21,6 +21,8 @@ from accelmo.backend.madng.interface import MadInterface
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_TWISS_INIT,
+    CLOSURE_SEND,
+    HESSIAN_TRACK_METHOD,
     KNOBS_TO_PLAIN,
     KNOBS_TO_TPSA,
     PARTICLE_MAPS,
@@ -57,6 +59,11 @@ if TYPE_CHECKING:
     from accelmo.machine.machine_state import MachineState
 
 LOGGER = logging.getLogger(__name__)
+
+#: Sequence end marker: its twiss row carries the full-turn phase advance, the tune.
+END_MARKER = "$end"
+#: MAD-NG turn counter at the first AC-kicker pass, forward and backward.
+FIRST_AC_TURN = 1
 
 
 class _MadngSession:
@@ -159,20 +166,29 @@ class TrackingEngine:
         mad["optimise_energy"] = accelerator.optimise_energy
         mad["tracking_range"] = plan.geometry.tracking_range
         mad["n_run_turns"] = plan.geometry.n_turns
+        mad["closure_marker"] = plan.geometry.closure_marker or False
         if accelerator.has_ac_kickers:
             freqs = accelerator.ac_kicker_freqs(plan.file_index)
             assert freqs is not None
-            set_ac_kicker_freqs(mad, freqs)
             volt_knobs = accelerator.ac_kicker_volt_knobs(plan.file_index)
             if volt_knobs is not None:
                 bind_ac_kicker_volts(mad, volt_knobs)  # ty: ignore[invalid-argument-type]
-            shift_ac_kicker_phase(mad, plan.turn_offset)
+            # Backward MAD turn t acts as forward turn 2 FIRST_AC_TURN - t (phase reversed).
+            sdir = plan.geometry.sdir
+            set_ac_kicker_freqs(mad, (sdir * freqs[0], sdir * freqs[1]))
+            self.set_turn_offset(plan.turn_offset)
         self._install_knob_parameters(accelerator)
         self._build_scripts(config)
         self._save_start = False
         #: Knobs are plain numbers (after :meth:`track_plain`) until the next TPSA call.
         self._plain = False
         self._plain_ready = False
+
+    def set_turn_offset(self, turn_offset: int) -> None:
+        """See :meth:`accelmo.backend.protocol.TrackingEngine.set_turn_offset`."""
+        backward = self.plan.geometry.sdir < 0
+        shift = -(turn_offset + 2 * FIRST_AC_TURN) if backward else turn_offset
+        shift_ac_kicker_phase(self.session.mad, shift)
 
     def _install_knob_parameters(self, accelerator: Accelerator) -> None:
         """Knobs as TPSA parameters; a validation engine tracks numbers only."""
@@ -244,6 +260,8 @@ init_pts = python:recv()
         mad.send(PARTICLE_MAPS.read_text())
         mad.send(TRACK_BATCH.read_text())
         mad.send(self._init_script)
+        if self.plan.geometry.closure_marker:
+            mad.send(CLOSURE_SEND)
 
     def set_pts(self, pt: float, first_batch: int, last_batch: int) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_pts`."""
@@ -312,7 +330,17 @@ end
         d_dc0 = (
             {o: np.stack(mad.recv(), axis=0) for o in observables} if start_derivatives else None
         )
-        return TrackResult(obs, d_dk, d_dc0, int(loss_info["n_lost"]), int(loss_info["n_total"]))
+        result = TrackResult(obs, d_dk, d_dc0, int(loss_info["n_lost"]), int(loss_info["n_total"]))
+        if self.plan.geometry.closure_marker:
+            result.closure = self._recv_closure()
+            n = len(result.closure)
+            result.closure_dk = np.asarray(mad.recv()).reshape(n, 2, 4, -1)
+            result.closure_dc0 = np.asarray(mad.recv()).reshape(n, 2, 4, 4)
+        return result
+
+    def _recv_closure(self) -> np.ndarray:
+        """``(particles, 2, 4)``: x, px, y, py at the closure marker's first pass, then at the end."""
+        return np.asarray(self.session.mad.recv()).reshape(-1, 2, 4)
 
     def _recv_observables(self) -> dict[str, np.ndarray]:
         return {o: np.asarray(self.session.mad.recv()).squeeze(-1) for o in self.plan.observables}
@@ -330,7 +358,12 @@ end
         mad.send(self._plain_track_script)
         loss_info: dict = mad.recv()
         obs = self._recv_observables()
-        return TrackResult(obs, n_lost=int(loss_info["n_lost"]), n_total=int(loss_info["n_total"]))
+        result = TrackResult(
+            obs, n_lost=int(loss_info["n_lost"]), n_total=int(loss_info["n_total"])
+        )
+        if self.plan.geometry.closure_marker:
+            result.closure = self._recv_closure()
+        return result
 
     def begin_second_order(self) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.begin_second_order`."""
@@ -346,6 +379,7 @@ end
         observables = self.plan.observables
         mad["observables"] = list(observables)
         mad.send(f"batch = {batch + 1}")
+        mad["hessian_method"] = HESSIAN_TRACK_METHOD
         mad.send(SECOND_ORDER.read_text())
         for observable in observables:
             mad.send(np.ascontiguousarray(weighted_residuals[observable], dtype=np.float64))
@@ -399,10 +433,13 @@ class ClosedOrbitEngine:
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
+        observe_end: bool = False,
     ) -> None:
         del worker_id
         self.session = _MadngSession(config, init_knobs, logfile)
         mad = self.session.mad
+        if observe_end:
+            self.session.iface.observe_element(END_MARKER, unobserve_first=False)
         self.optics_names = list(optics_names)
         self.orbit_coords = list(orbit_coords)
         #: ``pt`` is fitted (as a parameter after the knobs) when MAD created it as a knob.
@@ -423,6 +460,7 @@ class ClosedOrbitEngine:
         mad["optics_columns"] = self._value_columns + self._derivative_columns
         mad["orbit_coords"] = self.orbit_coords
         mad.send(CLOSED_TWISS_INIT.read_text())
+        mad["orbit_method"] = config.accelerator.CLOSED_ORBIT_METHOD
         mad.send(build_zero_field_removal_script())
         self._solver = "compute_closed_twiss()" if self.optics_names else "compute_closed_orbit()"
         #: Knobs are plain numbers (after a ``jacobian=False`` solve) until the next full solve.

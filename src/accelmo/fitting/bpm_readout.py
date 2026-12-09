@@ -30,9 +30,15 @@ as ``bpmgain.<x|y>.<BPM>`` and ``bpmroll.<BPM>``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from turn_by_turn.structures import TbtData
 
 GAIN_PREFIX = "bpmgain"
 ROLL_PREFIX = "bpmroll"
@@ -67,6 +73,33 @@ def without_bpm_readout(knobs: dict[str, float]) -> dict[str, float]:
 def only_bpm_readout(knobs: dict[str, float]) -> dict[str, float]:
     """Only the BPM readout parameters of ``knobs``."""
     return {k: v for k, v in knobs.items() if is_bpm_readout(k)}
+
+
+def zero_mean_gain_groups(names: list[str], planes: tuple[str, ...]) -> list[np.ndarray]:
+    """Per plane of ``planes``, the indices into ``names`` of that plane's BPM gains.
+
+    These are the groups whose mean a fit with ``zero_mean_gain_planes`` holds at 0.
+    """
+    if unknown := sorted(set(planes) - set(PLANES)):
+        raise ValueError(f"zero_mean_gain_planes must be among {PLANES}, got {unknown}")
+    groups = []
+    for plane in planes:
+        prefix = f"{GAIN_PREFIX}.{plane}."
+        group = np.array([i for i, name in enumerate(names) if name.startswith(prefix)], dtype=int)
+        if not len(group):
+            raise ValueError(f"zero_mean_gain_planes: no fitted BPM {plane} gains")
+        groups.append(group)
+    return groups
+
+
+def zero_mean_roll_group(names: list[str]) -> np.ndarray:
+    """The indices into ``names`` of the BPM rolls, the group whose mean a ``zero_mean_roll`` fit holds at 0."""
+    group = np.array(
+        [i for i, name in enumerate(names) if name.startswith(f"{ROLL_PREFIX}.")], dtype=int
+    )
+    if not len(group):
+        raise ValueError("zero_mean_roll: no fitted BPM rolls")
+    return group
 
 
 def bpm_gains(knobs: dict[str, float], plane: str, bpms: list[str] | tuple[str, ...]) -> np.ndarray:
@@ -141,3 +174,30 @@ def readout_matrices(params: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
             d2m[:, 2, plane, plane] = drot[:, plane]
         d2m[:, 2, 2] = -m
     return m, dm, d2m
+
+
+def _bpm_key(name: object) -> str:
+    return str(name).strip().strip('"').upper()
+
+
+def remove_readout_from_tbt(tbt: TbtData, readout: Mapping[str, float]) -> TbtData:
+    """``tbt`` with the readout ``(x, y)_read = diag(1 + g) R(theta) (x, y)`` inverted per BPM.
+
+    ``readout`` holds ``bpmgain.<plane>.<BPM>`` and ``bpmroll.<BPM>`` values (upper-case BPM
+    names); BPMs without one are untouched. The inversion divides by ``1 + g``, then rotates
+    by ``-theta``. Apply it before harmonic analysis: it mixes the planes, so it cannot be
+    undone on per-plane spectra.
+    """
+
+    def gain(frame, plane):
+        return np.array(
+            [1 + readout.get(bpm_gain_name(plane, _bpm_key(n)), 0.0) for n in frame.index]
+        )
+
+    def matrix(m):
+        x, y = m.X.div(gain(m.X, "x"), axis=0), m.Y.div(gain(m.Y, "y"), axis=0)
+        theta = np.array([readout.get(bpm_roll_name(_bpm_key(n)), 0.0) for n in x.index])[:, None]
+        c, s = np.cos(theta), np.sin(theta)
+        return replace(m, X=x * c - y * s, Y=x * s + y * c)
+
+    return replace(tbt, matrices=[matrix(m) for m in tbt.matrices])

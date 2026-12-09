@@ -23,7 +23,7 @@ Primary Entry Points
    accelmo.tracking.fitter.ArcByArcFitter
    accelmo.tracking.fitter.ACDMarkerFitter
    accelmo.tracking.fitter.KickerFitter
-   accelmo.tracking.fitter.ACDSinusoidFitter
+   accelmo.tracking.fitter.ACDMultiTurnFitter
    accelmo.tracking.fitter.FitterOptions
    accelmo.tracking.fitter.tracking_lm_config
    accelmo.tracking.config.models.MeasurementConfig
@@ -34,6 +34,7 @@ Primary Entry Points
    accelmo.poco.closed_orbit.ClosedOrbitSeries
    accelmo.poco.calibrated.CalibratedClosedOrbitFitter
    accelmo.poco.closed_orbit.closed_twiss_series
+   accelmo.joint.JointFitter
    accelmo.optimisers.levenberg_marquardt.LevenbergMarquardtConfig
 
 
@@ -123,7 +124,7 @@ Tracking Fits
    accelmo.tracking.config
    accelmo.tracking.config.helpers
    accelmo.tracking.config.models
-   accelmo.tracking.config.tracking
+   accelmo.tracking.plans
 
 
 Shared Fitting Base

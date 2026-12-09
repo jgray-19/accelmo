@@ -669,7 +669,7 @@ def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> N
     assert_map_of_noise_free_data(fitter, fitted, truth, dy_chi2)
 
 
-def test_closed_twiss_worker_uses_method_6():
+def test_closed_twiss_worker_pins_the_method():
     """The worker bypasses ``run_twiss`` and must pin the integrator itself."""
     script = CLOSED_TWISS_INIT.read_text()
-    assert "method   = 6" in script
+    assert "method   = orbit_method" in script

@@ -1,5 +1,5 @@
 -- Track one batch of maps with the standard options and return the final flow.
-function track_batch(atexit_fn, x0)
+function track_batch(atexit_fn, x0, method)
     local _, mflw = track {
         sequence=loaded_sequence,
         X0=x0,
@@ -9,7 +9,7 @@ function track_batch(atexit_fn, x0)
         range=tracking_range,
         dir=sdir,
         aperture={kind='circle', 100},
-        method=6,
+        method=method,
     }
     return mflw
 end

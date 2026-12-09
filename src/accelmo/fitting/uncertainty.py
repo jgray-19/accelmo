@@ -73,18 +73,28 @@ def warn_if_singular(
     return n_weak
 
 
+def sandwich_covariance(
+    normal_matrix: np.ndarray,
+    noise_matrix: np.ndarray,
+    *,
+    min_eigenvalue: float = HESSIAN_MIN_EIGENVALUE,
+) -> np.ndarray:
+    """Full parameter covariance ``A⁻¹ B A⁻¹``.
+
+    Invariant to a common scale of the loss weights (``A ∝ w``, ``B ∝ w²``).
+    """
+    inverse = covariance(normal_matrix, min_eigenvalue=min_eigenvalue)
+    return inverse @ np.asarray(noise_matrix, dtype=np.float64) @ inverse
+
+
 def sandwich_uncertainties(
     normal_matrix: np.ndarray,
     noise_matrix: np.ndarray,
     *,
     min_eigenvalue: float = HESSIAN_MIN_EIGENVALUE,
 ) -> np.ndarray:
-    """1-sigma uncertainties ``sqrt(diag(A⁻¹ B A⁻¹))``.
-
-    Invariant to a common scale of the loss weights (``A ∝ w``, ``B ∝ w²``).
-    """
-    inverse = covariance(normal_matrix, min_eigenvalue=min_eigenvalue)
-    sandwich = inverse @ np.asarray(noise_matrix, dtype=np.float64) @ inverse
+    """1-sigma uncertainties ``sqrt(diag(A⁻¹ B A⁻¹))``."""
+    sandwich = sandwich_covariance(normal_matrix, noise_matrix, min_eigenvalue=min_eigenvalue)
     return np.sqrt(np.clip(np.diag(sandwich), 0.0, None))
 
 

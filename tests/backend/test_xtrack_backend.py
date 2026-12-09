@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from pymadng_utils.physics import ELECTRON_MASS_GEV
 
 from accelmo.backend import get_backend
 from accelmo.backend.protocol import TrackGeometry, TrackRequest
@@ -114,14 +115,6 @@ def test_horizontal_tracking_matches_madng(seq_psb: Path) -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Bundled MAD-NG mad_Linux 1.1.15: off-momentum quadrupole map differs from xsuite "
-        "vertically (one turn, pt=1e-3: 3.2e-7 m in y, d(y)/d(y0) 3e-4 rel); the MAD-NG dev "
-        "build agrees to 4e-10 m"
-    ),
-)
 def test_vertical_tracking_matches_madng(seq_psb: Path) -> None:
     """The same bounds as the horizontal plane; the second particle is at pt = 1e-3."""
     rng = np.random.default_rng(1)
@@ -187,3 +180,15 @@ def test_kicker_start_matches_madng(seq_psb: Path) -> None:
         np.testing.assert_allclose(
             results["xtrack"].obs[o], results["madng"].obs[o], rtol=0, atol=1e-9
         )
+
+
+def test_reference_particle_is_the_accelerators(seq_psb: Path) -> None:
+    """A lepton accelerator must not be tracked with the proton mass."""
+    accelerator = PSB(
+        ring=3, sequence_file=seq_psb, errors=ERRORS, backend="xtrack", particle="electron"
+    )
+    model = get_backend("xtrack").open_model(accelerator, magnet_range="$start/$end")
+    reference = model.particle_ref
+    model.close()
+    np.testing.assert_allclose(reference.mass0, ELECTRON_MASS_GEV * 1e9, rtol=1e-12)
+    np.testing.assert_allclose(reference.energy0[0], accelerator.energy * 1e9, rtol=1e-12)
