@@ -64,8 +64,6 @@ dev = [
 
 [tool.uv.sources]
 xtrack-tools = { git = "https://github.com/jgray-19/xtrack_tools", rev = "0e6779d35546db12182a99d25c1cba60d395c90e" }
-pymadng = { path = "../MAD-NG.py", editable = true }
-pymadng-utils = { path = "../pymadng-utils", editable = true }
 
 
 [tool.setuptools]
