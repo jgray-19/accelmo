@@ -17,8 +17,7 @@ dependencies = [
     "threadpoolctl",
     "pandas",
     "tfs-pandas",
-    "pymadng>=1.0.0",
-    "pymadng-utils>=0.0.2",
+    "pymadng-utils>=0.0.3",
     "matplotlib",
     "uncertainties",
     "scipy>=1.17.1",
@@ -65,6 +64,8 @@ dev = [
 
 [tool.uv.sources]
 xtrack-tools = { git = "https://github.com/jgray-19/xtrack_tools", rev = "0e6779d35546db12182a99d25c1cba60d395c90e" }
+pymadng = { path = "../MAD-NG.py", editable = true }
+pymadng-utils = { path = "../pymadng-utils", editable = true }
 
 
 [tool.setuptools]
