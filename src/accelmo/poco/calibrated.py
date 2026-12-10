@@ -172,7 +172,8 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
     eliminated by a Schur complement each iteration and recovered by back-substitution, so the Levenberg-Marquardt solve
     is over the magnet knobs and the corrector gains only. ``sigma_bpm`` / ``sigma_corrector`` are Gaussian priors that
     also fix the ``b``/``g`` scale degeneracy. ``sigma_bpm_roll`` (rad) also fits one roll per BPM (MAD tilt
-    convention, :mod:`accelmo.fitting.bpm_readout`); rolls need ``x`` and ``y`` observables in every series. ``knob_sigmas`` is the magnet-knob prior of :class:`LMFitter`. After the fit, :attr:`calibration_result` holds every gain.
+    convention, :mod:`accelmo.fitting.bpm_readout`); rolls need ``x`` and ``y`` observables in every series.
+    ``knob_sigmas`` is the magnet-knob prior of :class:`LMFitter`. After the fit, :attr:`calibration_result` holds every gain.
 
     With ``fit_corrector_gains=False`` only the BPM gains are fitted: no kick is scaled and ``sigma_corrector`` is unused. This is the
     mode for absolute orbits, where every corrector's standing kick is part of the orbit and only the correctors some series sets could
