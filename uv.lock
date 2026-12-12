@@ -21,7 +21,7 @@ resolution-markers = [
 
 [[package]]
 name = "accelmo"
-version = "0.0.2"
+version = "0.0.3"
 source = { editable = "." }
 dependencies = [
     { name = "matplotlib" },
