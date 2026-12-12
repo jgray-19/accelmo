@@ -118,6 +118,7 @@ def _build(
         errors={"acd": {"volt"}},
         acd_drive_tunes=(DRIVE_TUNES,),
         backend=backend,
+        dipole_fshift=False,
     )
     start = {name: 0.9 * value for name, value in _truth_acd_knobs().items()}
     if solver is None and track_backward:

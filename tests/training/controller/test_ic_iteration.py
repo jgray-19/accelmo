@@ -103,6 +103,7 @@ def _setup(
             errors=step.errors,
             group_quadrupoles_by_cell=group_qfo and "quad" in step.errors,
             acd_drive_tunes=(DRIVE_TUNES,) * (2 if drop_turns else 1),
+            dipole_fshift=False,
         )
         return ACDMultiTurnFitter(
             accelerator,

@@ -19,6 +19,7 @@ local function run_cofind(atexit, start)
     local _, mflw = cofind{
         sequence = loaded_sequence,
         method   = orbit_method,
+        cotol    = 1e-12,
         observe  = 1,
         X0       = X0,
         save     = false,

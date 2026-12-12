@@ -36,7 +36,7 @@ end
 
 -- A predicted start is Newton-iterated with parametric passes until the step is below this, so the Jacobian is taken at the
 -- closed orbit (one accepted larger step leaves the Jacobian first-order wrong).
-local newton_tol = 1e-10
+local newton_tol = 1e-13
 
 -- One parametric track of the one-turn map from the start ``x0`` (6 coordinates). Fills the orbit buffers with the values and
 -- Jacobian at the Newton-corrected closed orbit; returns S, the largest Newton step and the corrected start, or nil if the particle is lost.
