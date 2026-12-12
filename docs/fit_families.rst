@@ -78,12 +78,12 @@ readings are compared.
      - Measured, at the kicker marker rows
      - ``turns_per_track`` turns forward, one worker per file
      - All BPMs
-   * - :class:`~accelmo.tracking.fitter.ACDSinusoidFitter`
+   * - :class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`
      - Measured, at the before-marker every ``turns_per_track`` turns
      - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers
      - All BPMs, every turn
 
-Each fitter builds a tracking plan (``tracking/config/tracking.py``) that fixes the ranges
+Each fitter builds a tracking plan (``tracking/plans.py``) that fixes the ranges
 and the markers. The step-by-step run of one fit is in :doc:`tracking_tour`.
 
 Measurement files
@@ -96,7 +96,7 @@ One parquet file per measurement, with the columns
 momentum offset ``machine_deltap``, ``first_bpm``). Columns, units and the machine state are
 described in :doc:`measurement_data`.
 
-* ``ACDMarkerFitter`` and ``ACDSinusoidFitter`` need ``<acd>_before`` and ``<acd>_after``
+* ``ACDMarkerFitter`` and ``ACDMultiTurnFitter`` need ``<acd>_before`` and ``<acd>_after``
   rows.
 * ``KickerFitter`` needs ``x``, ``px``, ``y``, ``py`` at the kicker marker.
 
@@ -104,9 +104,10 @@ Tracking fit options
 ~~~~~~~~~~~~~~~~~~~~
 
 These :class:`~accelmo.config.TrackingParameters` fields (``FitterOptions.parameters``) change
-what a tracking fit parameterises. All but ``bpm_gain_sigma`` need a Levenberg-Marquardt fit
-(``solver=tracking_lm_config(n)``, :func:`~accelmo.tracking.fitter.tracking_lm_config`).
-The last two rows are :class:`~accelmo.config.TrackingDataConfig` fields.
+what a tracking fit parameterises. ``fit_start_coords`` and ``starts_follow_gains`` need a
+Levenberg-Marquardt fit (``solver=tracking_lm_config(n)``,
+:func:`~accelmo.tracking.fitter.tracking_lm_config`); the priors apply to both solvers.
+The last three rows and ``optimise_momenta`` are :class:`~accelmo.config.TrackingDataConfig` fields.
 
 .. list-table::
    :header-rows: 1
@@ -122,14 +123,26 @@ The last two rows are :class:`~accelmo.config.TrackingDataConfig` fields.
    * - ``starts_follow_gains``
      - Starts are functions of the BPM gains; the gradient includes that path
        (``docs/start_gain_chain_rule.md``)
-   * - ``bpm_gain_zero_mean_planes``
-     - Holds the mean gain of the listed planes at zero
    * - ``knob_sigmas``
      - Zero-centred Gaussian prior on named knobs
    * - ``optimise_momenta``
-     - Includes ``px`` and ``py`` in the loss
+     - Includes ``px`` and ``py`` in the loss (default ``False``)
+   * - ``zero_mean_gain_planes``, ``zero_mean_gain_sigma``
+     - Planes (``"x"``, ``"y"``) whose mean BPM gain is held at 0 with a Gaussian prior of this
+       width; needs ``bpm_gain_sigma``
+   * - ``equal_kicks``, ``equal_kick_sigma``, ``hold_kick_scale``
+     - ``"all"`` or ``"planes"``: holds the AC-kick amplitudes of every file (and plane) equal
+       to relative width ``equal_kick_sigma``, the phases free; ``hold_kick_scale`` also holds
+       each group's mean ``|v|^2`` at its start value. Needs nonzero start kicks
+   * - ``held_knobs``
+     - LM only: named parameters held at their start values with these absolute widths, to
+       score held-out files at frozen optics
    * - ``validation_fraction``, ``data_fraction``
      - Held-out and used fractions of the turns of each file
+   * - ``validation_files``
+     - Indices of whole measurement files held out as the validation set; replaces the
+       per-file split of ``validation_fraction``. The LM run log then records
+       ``validation_loss`` and ``train_data_loss`` at every accepted point
 
 POCO fitters
 ------------
@@ -153,7 +166,9 @@ Levenberg-Marquardt.
    * - :class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter`
      - Same
      - BPM gains and corrector kick gains, with Gaussian priors ``sigma_bpm`` and
-       ``sigma_corrector``
+       ``sigma_corrector``. ``zero_mean_gain_planes`` holds the mean BPM gain of a plane at 0
+       and ``zero_mean_roll`` the mean BPM roll (hard constraints; a warning is logged at every
+       fit)
 
 ``machine_state`` is a set of fixed MAD globals (quadrupole strengths, corrector kicks, tune
 knobs). Planes listed in ``absolute_planes`` are fitted as absolute orbits; the other planes
@@ -185,12 +200,12 @@ name pattern. Elements whose ``nonzero`` attribute is zero get no knob.
      - ``quad``
      - ``MQ%.``
      - ``k1``
-     - ``dy``
+     - ``dy``, ``tilt``
    * -
      - ``other_quad``
      - ``MQ[^.TSY]``
      - ``k1``
-     - ``dx``, ``dy``
+     - ``dx``, ``dy``, ``tilt``
    * -
      - ``sextupole``
      - ``MSS?%.``
@@ -205,12 +220,12 @@ name pattern. Elements whose ``nonzero`` attribute is zero get no knob.
      - ``quad``
      - ``^BR%.Q[FD][OE]%d+$``
      - ``k0s``, ``k1``, ``k1s``
-     - ``ds``, ``dx``, ``dy``, ``tilt``
+     - ``dx``, ``dy``, ``dz``, ``tilt``
    * -
      - ``bend``
      - ``^BR%.BHZ%d+$``, ``^BR%.BSW%d+L%d+%.%d+$``
      - ``k0``
-     - ``ds``, ``dx``, ``dy``, ``tilt``
+     - ``dx``, ``dy``, ``dz``, ``tilt``
    * -
      - ``sextupole``
      - ``^BR%d+%.XNO%d+L1$``
@@ -258,6 +273,38 @@ Other fitted parameters:
     Fits the beam momentum offset ``pt``.
 ``custom_knobs_to_optimise``
     Extra global MAD variables, by name.
+
+PSB cell grouping (all need ``group_quadrupoles_by_cell`` except the bends):
+
+``group_quadrupoles_by_cell``
+    The two ``BR.QFO`` of a cell share one knob.
+``differential_cell_tilt``, ``differential_cell_dy``
+    ``BR.QCELL<c>.tilt`` / ``.dy`` move both QFO of cell c by +v and the QDE by -v.
+``group_bends_by_cell``
+    One bend kick ``BR.BHZCELL<c>.dk0l`` per cell, shared by the two bends of the cell.
+
+``FitResult.fit_knobs`` holds the fitted knobs under the accelerator's own (grouped) names and
+``FitResult.covariance`` the posterior covariance over them when uncertainties were computed;
+the run log stores it as ``covariance.npz``.
+
+Joint fits
+----------
+
+:class:`~accelmo.joint.JointFitter` runs one Levenberg-Marquardt fit over several fitters
+(closed-orbit and tracking) at once: each member keeps its workers, model and data and the chi²
+add. Parameters whose name matches a ``link`` pattern (:mod:`fnmatch`, e.g. ``"bpmgain.*"``) are
+shared by every member; other names are shared only within a ``working_point``. Particle starts
+and per-file kicks stay private to their member. Where members give different prior widths, the
+first member's wins. :class:`~accelmo.joint.JointResult` returns the parameters, the posterior
+covariance and each member's information split from the priors'.
+
+Comparing fitted models with measured optics
+--------------------------------------------
+
+``python -m accelmo.analysis.optics_comparison`` propagates the fitted knob covariance through one
+parametric closed twiss and plots model - measured phase advance, beta beating and tune against
+an omc3 optics folder, per model, with the knob and measured errors in quadrature. See the module
+docstring for the arguments.
 
 Knob names follow the element name, for example ``MQ.12R3.B1.dk1l`` (integrated gradient
 error) and ``<element>.tilt``. A tilt knob starts at 1e-9 rad. Values the fitter reports are

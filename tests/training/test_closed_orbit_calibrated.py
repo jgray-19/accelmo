@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.fitting.config import SequenceConfig
+from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
     ClosedOrbitMeasurement,
@@ -39,6 +39,8 @@ pytestmark = [pytest.mark.serial, pytest.mark.slow]
 
 #: Corrector variables of the PSB sequence, renamed ``k_<corrector>`` in the copy.
 RENAMED = {"kbr3dhz2l4": "k_dhz2l4", "kbr3dhz8l1": "k_dhz8l1"}
+#: Vertical correctors renamed the same way, for the BPM y gain tests.
+RENAMED_VERTICAL = {"kbr3dvt2l4": "k_dvt2l4", "kbr3dvt8l1": "k_dvt8l1"}
 
 
 @pytest.fixture(scope="module")
@@ -48,6 +50,17 @@ def seq_k(seq_psb: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
         assert old in text
         text = text.replace(old, new)
     path = tmp_path_factory.mktemp("psb_k") / seq_psb.name
+    path.write_text(text)
+    return path
+
+
+@pytest.fixture(scope="module")
+def seq_kv(seq_psb: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    text = seq_psb.read_text()
+    for old, new in RENAMED_VERTICAL.items():
+        assert old in text
+        text = text.replace(old, new)
+    path = tmp_path_factory.mktemp("psb_kv") / seq_psb.name
     path.write_text(text)
     return path
 
@@ -120,11 +133,44 @@ def test_corrector_kick_gain_is_recovered(seq_k: Path) -> None:
         seq_k, series, sigma_corrector=0.5
     )  # the default 1e-2 prior would pull a true 0.1 to ~0
     try:
-        fitter.run()
+        result = fitter.run()
     finally:
         fitter.close()
 
     gains = fitter.calibration_result
+    assert gains["corrgain.DHZ2L4"] - gains["corrgain.DHZ8L1"] == pytest.approx(0.1, abs=0.03)
+
+    covariance = result.covariance
+    assert list(covariance.index) == list(covariance.columns)
+    assert set(result.fit_knobs) | set(result.extra) == set(covariance.index)
+    np.testing.assert_allclose(covariance.to_numpy(), covariance.to_numpy().T, rtol=1e-12, atol=0)
+    assert np.linalg.eigvalsh(covariance.to_numpy()).min() > 0.0
+    gain_names = list(result.extra)
+    np.testing.assert_allclose(
+        np.sqrt(np.diag(covariance.loc[gain_names, gain_names])),
+        [result.extra_uncertainties[name] for name in gain_names],
+        rtol=1e-12,
+        atol=0,
+    )
+
+
+def test_no_covariance_without_uncertainty(seq_k: Path) -> None:
+    """``include_uncertainty=False`` fits the same gains and builds no covariance."""
+    truth = _truth(seq_k, seed=8)
+    labels = ("nominal", "both", "opposite", "focusing-up", "defocusing-down")
+    series = [_series(seq_k, truth, label, "k_dhz2l4", gain=0.1) for label in labels]
+    series += [_series(seq_k, truth, label, "k_dhz8l1") for label in labels]
+
+    output = OutputConfig(include_uncertainty=False, write_run_log=False)
+    fitter = _fitter(seq_k, series, sigma_corrector=0.5, output_config=output)
+    try:
+        result = fitter.run()
+    finally:
+        fitter.close()
+
+    assert result.covariance is None
+    assert result.extra_uncertainties == {}
+    gains = result.extra
     assert gains["corrgain.DHZ2L4"] - gains["corrgain.DHZ8L1"] == pytest.approx(0.1, abs=0.03)
 
 
@@ -170,6 +216,38 @@ def test_zero_mean_gain_pattern_moves_the_common_scale_to_the_bpms(seq_k: Path) 
     assert gains["corrgain.DHZ2L4"] == pytest.approx(0.0, abs=0.01)
     bpm_x = [value for name, value in gains.items() if name.startswith("bpmgain.x.")]
     assert np.mean(bpm_x) == pytest.approx(0.1, abs=0.01)
+
+
+def test_zero_mean_y_gain_moves_the_common_scale_to_the_vertical_correctors(
+    seq_kv: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both vertical correctors kick 10% high and the BPM y gains are exact: the mean y gain is held at 0, so they are recovered as +0.1.
+
+    Without the constraint the priors leave the mean y gain nonzero (0.012 in this set-up).
+    """
+    truth = _truth(seq_kv, seed=8)
+    labels = ("nominal", "both", "opposite", "focusing-up", "defocusing-down")
+    series = [
+        _series(seq_kv, truth, label, corrector, gain=0.1)
+        for label in labels
+        for corrector in ("k_dvt2l4", "k_dvt8l1")
+    ]
+
+    fitter = _fitter(
+        seq_kv, series, sigma_corrector=0.5, sigma_bpm=0.5, zero_mean_gain_planes=("y",)
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            fitter.run()
+    finally:
+        fitter.close()
+
+    gains = fitter.calibration_result
+    assert gains["corrgain.DVT2L4"] == pytest.approx(0.1, abs=0.02)
+    assert gains["corrgain.DVT8L1"] == pytest.approx(0.1, abs=0.02)
+    bpm_y = [value for name, value in gains.items() if name.startswith("bpmgain.y.")]
+    assert np.mean(bpm_y) == pytest.approx(0.0, abs=1e-8)
+    assert "zero_mean_gain_planes" in caplog.text
 
 
 def test_off_momentum_series_without_a_kick_joins_a_gain_fit(seq_k: Path) -> None:
@@ -346,7 +424,7 @@ def test_bpm_gain_uncertainties_match_the_scatter_over_noise_seeds(seq_psb: Path
         finally:
             fitter.close()
         for plane in ("x", "y"):
-            for index, bpm in enumerate(fitter.calibration_spec.bpms):
+            for index, bpm in enumerate(fitter.calibration_spec.readout.bpms):
                 name = f"bpmgain.{plane}.{bpm}"
                 assert result.extra_uncertainties[name] > 0.0
                 z.append(

@@ -1,0 +1,20 @@
+-- Knob values as TPSA parameters or plain numbers. ``knob_map`` is the damap holding the parameters.
+function knobs_to_plain()
+    for _, p in ipairs(knob_names) do loaded_sequence[p] = loaded_sequence[p]:get0() end
+end
+
+function knobs_to_param()
+    for _, p in ipairs(knob_names) do loaded_sequence[p] = loaded_sequence[p] + knob_map[p] end
+end
+
+-- Set the knobs named in set_names to the received vector (plain: assign; else the TPSA constant part).
+function set_knobs(plain)
+    local v = python:recv()
+    for i, name in ipairs(set_names) do
+        if plain then
+            loaded_sequence[name] = v[i]
+        else
+            loaded_sequence[name]:set0(v[i])
+        end
+    end
+end

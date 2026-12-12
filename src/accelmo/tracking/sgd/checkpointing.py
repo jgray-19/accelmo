@@ -170,7 +170,7 @@ class OptimisationCheckpointer:
     ) -> dict[str, float]:
         """Build the starting current-knob map used when restoring checkpoints."""
         if base_current_knobs is None:
-            return {k: (1e-6 if k == "pt" else 0.0) for k in self._knob_names}
+            return dict.fromkeys(self._knob_names, 0.0)
 
         if set(base_current_knobs.keys()) != set(self._knob_names):
             raise ValueError(

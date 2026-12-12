@@ -12,6 +12,13 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
+from accelmo.tracking.ranges import (
+    bpm_ahead,
+    bpm_behind,
+    create_bpm_range_specs,
+    extract_bpm_range_names,
+)
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -19,102 +26,11 @@ if TYPE_CHECKING:
     from accelmo.tracking.ranges import BpmRanges
 
 
-def extract_bpm_range_names(
-    all_bpms: list[str],
-    start_bpm: str,
-    end_bpm: str,
-    sdir: int,
-) -> list[str]:
-    """Extract BPM names between start and end BPMs, handling circular wrapping.
-
-    Args:
-        all_bpms: List of all BPM names
-        start_bpm: Starting BPM name
-        end_bpm: Ending BPM name
-        sdir: Direction (1 for forward, -1 for reverse)
-
-    Returns:
-        List of BPM names in the range
-    """
-    if start_bpm not in all_bpms:
-        raise ValueError(f"Start BPM '{start_bpm}' not found in BPM list")
-    start_pos = all_bpms.index(start_bpm)
-
-    if end_bpm not in all_bpms:
-        raise ValueError(f"End BPM '{end_bpm}' not found in BPM list")
-    end_pos = all_bpms.index(end_bpm) + 1
-
-    if end_pos <= start_pos:
-        # Circular wrapping
-        extracted = all_bpms[start_pos:] + all_bpms[:end_pos]
-    else:
-        extracted = all_bpms[start_pos:end_pos]
-    # Reverse for negative direction
-    if sdir == -1:
-        extracted = extracted[::-1]
-
-    return extracted
-
-
-def create_bpm_range_specs(
-    bpm_start_points: list[str],
-    bpm_end_points: list[str],
-    use_fixed_bpm: bool,
-    fixed_start: str | None = None,
-    fixed_end: str | None = None,
-) -> list[tuple[str, str, int]]:
-    """Create BPM range specifications for optimisation workers.
-
-    Args:
-        bpm_start_points: List of starting BPM names
-        bpm_end_points: List of ending BPM names
-        use_fixed_bpm: If True, use fixed BPM pairs; if False, create cartesian product
-        fixed_start: Fixed start BPM for backward tracking (only used if use_fixed_bpm=True)
-        fixed_end: Fixed end BPM for forward tracking (only used if use_fixed_bpm=True)
-
-    Returns:
-        List of (start_bpm, end_bpm, sdir) tuples where sdir is 1 for forward, -1 for reverse
-    """
-    if use_fixed_bpm:
-        logger.warning(
-            "Using fixed BPM pairs for optimisation. This will create fewer, more constrained measurement combinations."
-        )
-        if fixed_start is None or fixed_end is None:
-            raise ValueError("fixed_start and fixed_end must be provided when use_fixed_bpm=True")
-        # Forward: start -> fixed_end; Backward: fixed_start -> end
-        range_specs = [(s, fixed_end, 1) for s in bpm_start_points] + [
-            (fixed_start, e, -1) for e in bpm_end_points
-        ]
-    else:
-        # Cartesian product: every start with every end in both directions
-        range_specs = [
-            (s, e, sdir) for s in bpm_start_points for e in bpm_end_points for sdir in (1, -1)
-        ]
-
-    # MAD tracks "A/A" as the single element A: the worker would observe only its own
-    # start point and constrain nothing.
-    degenerate = sorted({s for s, e, _ in range_specs if s == e})
-    if degenerate:
-        raise ValueError(
-            f"BPM ranges must not start and end at the same BPM: {degenerate}. "
-            "Choose start and end points that differ (with use_fixed_bpm, the fixed start "
-            "and end BPMs must also not appear among the end and start points)."
-        )
-    return range_specs
-
-
 def _boundary_turns_for_track(track_turns: list, margin: int) -> list:
     """Return the boundary turns (first/last ``margin`` entries) for one track."""
     if len(track_turns) <= 2 * margin:
         return track_turns
     return track_turns[:margin] + track_turns[-margin:]
-
-
-def _bpm_behind(all_bpms: list[str], bpm: str) -> str:
-    """Return the BPM immediately behind ``bpm`` in ring order."""
-    if bpm not in all_bpms:
-        raise ValueError(f"Start BPM '{bpm}' not found in model BPM list")
-    return all_bpms[all_bpms.index(bpm) - 1]
 
 
 def _window_starts(
@@ -127,7 +43,9 @@ def _window_starts(
     starts = []
     for file_idx, bunches in bunch_turns_by_file.items():
         if len(bunches) != 1:
-            raise ValueError(f"File {file_idx} has {len(bunches)} bunches; ACD sinusoid needs one")
+            raise ValueError(
+                f"File {file_idx} has {len(bunches)} bunches; ACD multi-turn needs one"
+            )
         (turns,) = bunches.values()
         starts.extend(range(min(turns), max(turns) - window + 1, window))
     return {file_idx: set() for file_idx in bunch_turns_by_file}, sorted(starts)
@@ -210,6 +128,21 @@ class TrackingPlan:
         """Return the measured marker used for a worker's initial coordinates."""
         del range_spec
         return self.init_marker
+
+    def init_turn_shift(self, range_spec: WorkerRangeSpec) -> int:
+        """Turns from a planned start turn to the turn a worker reads its start coordinates at."""
+        del range_spec
+        return 0
+
+    def closure_marker(self, range_spec: WorkerRangeSpec) -> str | None:
+        """Element whose first-pass state a worker returns for the start closure; none here."""
+        del range_spec
+        return None
+
+    @property
+    def closure(self) -> bool:
+        """Whether the fitted starts of paired forward/backward tracks are tied (start closure)."""
+        return False
 
     def observed_bpms(self, bpms_in_range: list[str], all_bpms: list[str]) -> list[str]:
         """Return the BPMs compared against measurements."""
@@ -308,11 +241,6 @@ class KickerTrackingPlan(TrackingPlan):
         return (self.kicker_name,)
 
     @property
-    def tracking_anchor_sources(self) -> tuple[str, ...]:
-        """The kicker marker."""
-        return (self.kicker_name,)
-
-    @property
     def cycle_marker(self) -> str:
         """Marker at the kicker centre."""
         return f"{self.kicker_name}_centre"
@@ -333,7 +261,7 @@ class KickerTrackingPlan(TrackingPlan):
     def build_range_specs(self, ctx: BpmRanges) -> list[WorkerRangeSpec]:
         """One forward range from the first BPM round the ring."""
         start = ctx.all_bpms[0]
-        return [WorkerRangeSpec(start, _bpm_behind(ctx.all_bpms, start), sdir=1)]
+        return [WorkerRangeSpec(start, bpm_behind(ctx.all_bpms, start), sdir=1)]
 
 
 @dataclass(frozen=True)
@@ -351,6 +279,11 @@ class _AcdPlan(TrackingPlan):
     @property
     def acd_before(self) -> str:
         return f"{self.acd_name}_before"
+
+    @property
+    def extra_markers(self) -> tuple[str, ...]:
+        """The ``after`` and ``before`` markers."""
+        return (self.acd_after, self.acd_before)
 
     def get_range_bpm_names(
         self,
@@ -380,11 +313,6 @@ class ACDTrackingPlan(_AcdPlan):
         """The ``after`` and ``before`` markers."""
         return (self.acd_after, self.acd_before)
 
-    @property
-    def extra_markers(self) -> tuple[str, ...]:
-        """The ``before`` and ``after`` markers."""
-        return (self.acd_after, self.acd_before)
-
     def observed_bpms(self, bpms_in_range: list[str], all_bpms: list[str]) -> list[str]:
         """Every BPM."""
         return all_bpms
@@ -402,17 +330,24 @@ class ACDTrackingPlan(_AcdPlan):
 
 
 @dataclass(frozen=True)
-class ACDSinusoidTrackingPlan(_AcdPlan):
-    """Forward multi-turn tracking from the AC-dipole before-marker through the AC kickers.
+class ACDMultiTurnTrackingPlan(_AcdPlan):
+    """Multi-turn tracking from the AC-dipole markers through the AC kickers.
 
-    Each file is cut into back-to-back tracks of ``turns_per_track`` turns: one starts at the
-    file's first turn and a new one every ``turns_per_track`` turns, each seeded from the
-    measured before-marker at its start turn. The kick comes from the model AC kickers
-    ``AC_KICKERS`` (PSB ``acd_drive_tunes``).
+    Each file is cut into back-to-back windows of ``turns_per_track`` turns: one starts at the
+    file's first turn and a new one every ``turns_per_track`` turns. Each window is tracked
+    forward from the measured before-marker at its start turn and, with ``track_backward``,
+    backward from the measured after-marker ``turns_per_track`` turns later; both cover the
+    same BPM readings. The two fitted starts of a window are tied by the closure: the forward
+    track's end matches the backward track at ``before`` on its first pass, and the backward
+    track's end matches the forward track at ``after`` on its first pass, each weighted by the
+    reconstructed variance at that marker and turn. The kick comes from
+    the model AC kickers ``AC_KICKERS`` (``acd_drive_tunes``).
     """
 
     #: Turns tracked from each start, and the spacing of the starts.
     turns_per_track: int
+    #: Also track every window backward, its start tied to the forward one by the closure.
+    track_backward: bool = False
 
     enable_validation = False
     one_start_per_worker = True
@@ -427,22 +362,32 @@ class ACDSinusoidTrackingPlan(_AcdPlan):
 
     @property
     def start_points(self) -> tuple[str, ...]:
-        """The ``before`` marker."""
-        return (self.acd_before,)
+        """The track starts."""
+        return (self.acd_before, self.acd_after) if self.track_backward else (self.acd_before,)
+
+    def closure_marker(self, range_spec: WorkerRangeSpec) -> str | None:
+        """``after`` forward, ``before`` backward: where the other direction's track ends."""
+        if not self.track_backward:
+            return None
+        return self.acd_after if range_spec.sdir > 0 else self.acd_before
+
+    @property
+    def closure(self) -> bool:
+        """``track_backward``."""
+        return self.track_backward
 
     @property
     def init_marker(self) -> str:
-        """The ``before`` marker."""
+        """The forward start, the ``before`` marker."""
         return self.acd_before
 
-    @property
-    def extra_markers(self) -> tuple[str, ...]:
-        """The ``before`` and ``after`` markers."""
-        return (self.acd_after, self.acd_before)
+    def initial_condition_marker(self, range_spec: WorkerRangeSpec) -> str:
+        """``before`` forward, ``after`` backward."""
+        return range_spec.init_bpm
 
-    def observed_bpms(self, bpms_in_range: list[str], all_bpms: list[str]) -> list[str]:
-        """BPMs in the range."""
-        return bpms_in_range
+    def init_turn_shift(self, range_spec: WorkerRangeSpec) -> int:
+        """A backward track starts at its window's end, ``turns_per_track`` turns on."""
+        return 0 if range_spec.sdir > 0 else self.turns_per_track
 
     def select_available_turns(
         self,
@@ -454,8 +399,13 @@ class ACDSinusoidTrackingPlan(_AcdPlan):
         return _window_starts(bunch_turns_by_file, self.turns_per_track)
 
     def build_range_specs(self, ctx: BpmRanges) -> list[WorkerRangeSpec]:
-        """One forward range from ``before`` round the ring."""
-        return [WorkerRangeSpec(self.acd_before, _bpm_behind(ctx.all_bpms, self.acd_before), 1)]
+        """Forward from ``before`` round the ring; backward from ``after`` when asked."""
+        specs = [WorkerRangeSpec(self.acd_before, bpm_behind(ctx.all_bpms, self.acd_before), 1)]
+        if self.track_backward:
+            specs.append(
+                WorkerRangeSpec(bpm_ahead(ctx.all_bpms, self.acd_after), self.acd_after, -1)
+            )
+        return specs
 
 
 @dataclass(frozen=True)
@@ -478,10 +428,10 @@ class ACDArcByArcTrackingPlan(_AcdPlan):
     crossing test; they are not observed against the measurement.
     """
 
+    extra_markers = ()
+
     def observed_bpms(self, bpms_in_range: list[str], all_bpms: list[str]) -> list[str]:
         """BPMs in the range, without the AC-dipole markers."""
-        # Keep the exciter markers out of the measurement comparison; they exist only
-        # to locate the AC dipole for the crossing test.
         markers = {self.acd_after, self.acd_before}
         return [bpm for bpm in bpms_in_range if bpm not in markers]
 

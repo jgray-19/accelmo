@@ -12,14 +12,31 @@ from pymadng_utils.physics import PROTON_MASS_GEV
 from accelmo.machine.accelerators.base import Accelerator, KnobSpec, MagnetFamily
 
 if TYPE_CHECKING:
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 
 class ConcreteAccelerator(Accelerator):
     """Concrete implementation of Accelerator for testing."""
 
-    def __init__(self, *args, bpm_pattern: str = "^BPM", **kwargs):
-        super().__init__(*args, bpm_pattern=bpm_pattern, **kwargs)  # ty:ignore[parameter-already-assigned]
+    def __init__(
+        self,
+        sequence_file,
+        kinetic_energy,
+        bpm_pattern: str = "^BPM",
+        errors=None,
+        misalignments=None,
+        optimise_energy=False,
+        custom_knobs_to_optimise=None,
+        backend="madng",
+    ):
+        super().__init__(sequence_file, kinetic_energy, bpm_pattern=bpm_pattern)
+        self.configure_fit(
+            errors=errors,
+            misalignments=misalignments,
+            optimise_energy=optimise_energy,
+            custom_knobs_to_optimise=custom_knobs_to_optimise,
+            backend=backend,
+        )
 
     @property
     def seq_name(self) -> str:
@@ -179,37 +196,6 @@ class TestAcceleratorBase:
             custom_knobs_to_optimise=["K1"],
         )
         assert acc.has_any_optimisation() is True
-
-    def test_get_bend_lengths_returns_none(self, test_sequence_file: Path) -> None:
-        """Test that base get_bend_lengths returns None."""
-        acc = ConcreteAccelerator(
-            sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
-        )
-        result = acc.get_bend_lengths()
-        assert result is None
-
-    def test_normalise_true_strengths_returns_unchanged(self, test_sequence_file: Path) -> None:
-        """Test that base normalise_true_strengths returns unchanged dictionary."""
-        acc = ConcreteAccelerator(
-            sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
-        )
-        test_strengths = {"K1": 0.5, "K2": -0.3}
-        result = acc.normalise_true_strengths(test_strengths, None)
-        assert result == test_strengths
-        assert result is test_strengths  # Should return same object
-
-    def test_normalise_true_strengths_with_bend_lengths(self, test_sequence_file: Path) -> None:
-        """Test normalise_true_strengths with bend lengths provided."""
-        acc = ConcreteAccelerator(
-            sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
-        )
-        test_strengths = {"K0": 1.0}
-        bend_lengths = {"K0": 2.0}
-        result = acc.normalise_true_strengths(test_strengths, bend_lengths)
-        assert result == test_strengths
 
     def test_format_result_knob_names_without_energy(self, test_sequence_file: Path) -> None:
         """Test format_result_knob_names without energy optimisation."""

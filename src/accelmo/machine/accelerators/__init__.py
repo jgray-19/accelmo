@@ -7,6 +7,7 @@ tune configuration the MAD-NG interface needs.
 from accelmo.machine.accelerators.base import (
     MISALIGNMENT_ATTRS,
     Accelerator,
+    KnobGroupRule,
     KnobSpec,
     MagnetFamily,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "PSB",
     "SPS",
     "Accelerator",
+    "KnobGroupRule",
     "KnobSpec",
     "MagnetFamily",
 ]

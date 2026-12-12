@@ -1,8 +1,9 @@
 Tracking Fit Tour
 =================
 
-A tour of :class:`~accelmo.tracking.fitter.ArcByArcFitter` and
-:class:`~accelmo.tracking.fitter.ACDMarkerFitter`: what each part of the code does, in the
+A tour of :class:`~accelmo.tracking.fitter.ArcByArcFitter`,
+:class:`~accelmo.tracking.fitter.ACDMarkerFitter` and
+:class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`: what each part of the code does, in the
 order it runs. The other fitters differ only in where the particles start and which
 readings are compared (:doc:`fit_families`). Other model backends are described in
 :doc:`backends`. Underlined words are defined in the :ref:`tour-glossary` at the bottom
@@ -29,7 +30,7 @@ Package map
     The tracking fitters.
 
     * ``fitter.py``: the fitter classes
-    * ``config/tracking.py``: the :term:`plan` for each mode
+    * ``plans.py``: the :term:`plan` for each mode
     * ``data_manager.py``: reads the measurement files
     * ``session.py``, ``dispatch/``: start the :term:`workers <worker>`
     * ``worker.py``: the tracking worker
@@ -66,10 +67,11 @@ Fitter input
 The fitter reads one :term:`parquet` file per measurement with the columns
 ``name, turn, bunch_number, x, px, y, py, var_x, var_y, var_px, var_py``.
 
-Arc-by-arc vs ACD marker
-------------------------
+Arc-by-arc and AC-dipole fitters
+--------------------------------
 
-Both fitters run the same code. They differ in which parts of the ring are tracked.
+All three run the same code. They differ in which parts of the ring are tracked, and for
+how long.
 
 .. raw:: html
 
@@ -87,36 +89,62 @@ Both fitters run the same code. They differ in which parts of the ring are track
 
 .. raw:: html
 
+   </div><div>
+
+.. raw:: html
+   :file: _static/tour/ring_acd_multiturn.svg
+
+.. raw:: html
+
    </div></div>
 
-**Left, ArcByArcFitter:** tracks every start BPM to every end BPM, forward (teal) and
-backward (orange), for one turn. With ``acd_excited=True``, a range containing the
+**Left, arc fitter** (``ArcByArcFitter``): tracks every start BPM to every end BPM, forward
+(teal) and backward (orange), for one turn. With ``acd_excited=True``, a range containing the
 :term:`AC dipole` is tracked round the other side of the ring (dashed).
 
-**Right, ACDMarkerFitter:** two tracks round the whole ring: forward from
-``<acd>_after``, backward from ``<acd>_before``.
+**Middle, single-turn fitter** (``ACDMarkerFitter``): two tracks of one turn round the whole
+ring: forward from ``<acd>_after``, backward from ``<acd>_before``.
+
+**Right, multi-turn fitter** (``ACDMultiTurnFitter``): forward from ``<acd>_before``, for
+``turns_per_track`` turns through the model AC kickers. Each file is cut into back-to-back
+windows, each starting at the measured marker state. With ``track_backward`` every window is
+also tracked backward from ``<acd>_after`` and the two fitted starts are tied by the start
+closure (needs ``fit_start_coords``).
 
 .. list-table::
    :header-rows: 1
-   :widths: 25 40 35
+   :widths: 19 27 27 27
 
    * -
-     - ArcByArcFitter
-     - ACDMarkerFitter
+     - Arc
+     - Single-turn
+     - Multi-turn
+   * - Fitter class
+     - ``ArcByArcFitter``
+     - ``ACDMarkerFitter``
+     - ``ACDMultiTurnFitter``
    * - :term:`Plan <plan>` class
      - ``TrackingPlan`` or ``ACDArcByArcTrackingPlan``
      - ``ACDTrackingPlan``
-   * - Tracks per :term:`batch`
-     - starts × ends × 2
-     - 2
+     - ``ACDMultiTurnTrackingPlan``
+   * - AC dipole in the model
+     - no, ranges avoid it
+     - no, tracks start at its markers
+     - yes (``acd_drive_tunes``); the kick can be fitted
    * - Start point
      - first BPM of the range
-     - ACD marker
+     - ACD markers
+     - ``<acd>_before``, every ``turns_per_track`` turns
+   * - Tracks
+     - starts × ends × 2 per :term:`batch`
+     - 2 per batch
+     - one per start turn (two with ``track_backward``), one batch
    * - BPMs compared
      - BPMs inside the range
      - all BPMs
+     - all BPMs, every turn
 
-Both setup functions live in ``tracking/config/tracking.py``.
+The plans live in ``tracking/plans.py``.
 
 Trace one fit
 -------------
@@ -214,7 +242,7 @@ From ``fitter = ArcByArcFitter(...)`` to ``fitter.run()``. Paths are relative to
      - ``tracking/sgd/loop.py``
      - Sends ``Evaluate(knobs, batch)`` to every worker.
    * - Track
-     - ``backend/madng/scripts.py``
+     - ``backend/madng/mad_scripts/tracking.mad``
      - MAD-NG tracks the batch and stores x, y and their knob derivatives at each BPM.
    * - Loss and gradient
      - ``tracking/worker.py``

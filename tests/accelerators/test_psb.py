@@ -57,6 +57,23 @@ class TestPSBAccelerator:
             "BR.QDE1.dk1l": -1e-4,
         }
 
+    def test_cell_tilt_uncertainty_is_shared_and_positive_on_every_magnet(
+        self, test_sequence_file: Path
+    ) -> None:
+        psb = PSB(
+            ring=3,
+            sequence_file=test_sequence_file,
+            group_quadrupoles_by_cell=True,
+            differential_cell_tilt=True,
+        )
+        tilt = {"BR.QCELL1.tilt": 3e-4}
+        assert psb.format_result_knobs(tilt)["BR.QDE1.tilt"] == -3e-4
+        assert psb.format_result_uncertainties(tilt) == {
+            "BR.QFO11.tilt": 3e-4,
+            "BR.QFO12.tilt": 3e-4,
+            "BR.QDE1.tilt": 3e-4,
+        }
+
     @pytest.mark.parametrize("ring", [1, 2, 3, 4])
     def test_seq_name_uses_ring_number(self, test_sequence_file: Path, ring: int) -> None:
         """Test sequence name follows the PSB ring convention."""
@@ -213,9 +230,9 @@ class TestPSBAccelerator:
             ring=3,
             sequence_file=test_sequence_file,
             errors={"quad": {"k0s", "k1s"}},
-            misalignments={"quad": {"ds"}},
+            misalignments={"quad": {"dz"}},
         )
         copy = psb.copy_with(optimise_energy=True)
         assert copy.errors == {"quad": frozenset({"k0s", "k1s"})}
-        assert copy.misalignments == {"quad": frozenset({"ds"})}
+        assert copy.misalignments == {"quad": frozenset({"dz"})}
         assert copy.optimise_energy is True

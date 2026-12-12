@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from pymadng_utils.io.utils import read_knobs
 
 from accelmo.backend import get_backend
-from accelmo.fitting.bpm_gains import is_bpm_gain
+from accelmo.fitting.bpm_readout import is_bpm_readout
 from accelmo.fitting.config import OutputConfig
 from accelmo.machine.knob_names import is_magnet_strength_name
 from accelmo.runlog import RunLog
@@ -94,7 +94,7 @@ class MachineSetup:
             b2_errors=b2_errors,
             bad_bpms=sequence_config.bad_bpms,
             debug=debug,
-            mad_logfile=self.output_config.mad_logfile,
+            engine_logfile=self.output_config.engine_logfile,
             anchor_mode=anchor_mode,
             anchor_markers=anchor_markers,
         )
@@ -175,10 +175,12 @@ class MachineSetup:
             "full cycled sequence ($start/$end)" if magnet_range == "$start/$end" else magnet_range
         )
         LOGGER.debug(
-            "Total BPMs in model: %d, BPMs in configured observation range %s: %d",
+            "%s model: %d knobs, %d BPMs, %d in observation range %s",
+            self.accelerator.backend,
+            len(self.knob_names),
             len(self.all_bpms),
-            range_label,
             len(self.bpms_in_range),
+            range_label,
         )
 
     def _initialise_knobs(self, provided: dict[str, float] | None) -> dict[str, float]:
@@ -200,7 +202,7 @@ class MachineSetup:
         if provided is not None:
             invalid: list[str] = []
             for name, value in provided.items():
-                if name in knob_name_set or is_bpm_gain(name):
+                if name in knob_name_set or is_bpm_readout(name):
                     continue
                 if name == "pt" or is_magnet_strength_name(name):
                     self.initial_model_values[name] = value

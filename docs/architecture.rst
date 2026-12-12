@@ -12,7 +12,7 @@ the main process sums their replies and updates the knobs.
 There are two fitting engines, built the same way:
 
 - **Tracking** (``tracking``): ``TrackingFitter`` and its subclasses
-  ``ArcByArcFitter``, ``KickerFitter``, ``ACDMarkerFitter`` and ``ACDSinusoidFitter`` fit
+  ``ArcByArcFitter``, ``KickerFitter``, ``ACDMarkerFitter`` and ``ACDMultiTurnFitter`` fit
   turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.sgd``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
 - **POCO** (``poco``): ``ClosedOrbitFitter`` and ``CalibratedClosedOrbitFitter`` fit
@@ -149,5 +149,4 @@ coordinates.
 dp/p and pt are related by ``pymadng_utils.physics`` (or ``accelerator.dp2pt``).
 Momentum offsets are carried through MAD-NG ``pt``.
 
-Quadrupole tilts are fitted through ``<element>.tilt`` knobs, seeded at 1e-9 rad because
-a zero-angle rotation does not carry a differentiable parameter in MAD-NG.
+Quadrupole tilts are fitted through ``<element>.tilt`` knobs.

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
 
-from accelmo.fitting.bpm_gains import point_gain_index
+from accelmo.fitting.bpm_readout import NO_READOUT, ReadoutLayout
 from accelmo.fitting.weights import variance_to_weight
 from accelmo.tracking.worker import (
     PrecomputedTrackingWeights,
@@ -97,9 +97,9 @@ class _PayloadArrays:
 class WorkerPayloadBuilder:
     """Build tracking payload arrays and shared weights for workers."""
 
-    def __init__(self, accelerator: Accelerator, gain_bpms: tuple[str, ...] = ()) -> None:
+    def __init__(self, accelerator: Accelerator, readout: ReadoutLayout = NO_READOUT) -> None:
         self.accelerator = accelerator
-        self.gain_bpms = gain_bpms
+        self.readout = readout
 
     def compute_pt(self, file_idx: int, machine_deltaps: list[float]) -> float:
         """Return the reference ``pt`` for a measurement file's energy offset."""
@@ -125,10 +125,13 @@ class WorkerPayloadBuilder:
         sdir = config.geometry.sdir
         track_turns = config.geometry.n_turns
         init_marker = config.geometry.init_point
+        init_shift = config.geometry.init_turn_shift
         n_turns = len(turn_batch)
         n_points = len(bpm_names) * track_turns
 
         arrays = _PayloadArrays.empty(n_turns, n_points)
+        closure_marker = config.geometry.closure_marker
+        closure_variances = np.full((n_turns, 4), np.inf)
         pts = np.empty(n_turns)
         start_turn_offsets = np.zeros(n_turns, dtype=np.int64)
 
@@ -141,7 +144,7 @@ class WorkerPayloadBuilder:
             batch_rows_by_file[file_idx].append(i)
             turns_by_file[file_idx].append(turn)
             pts[i] = self.compute_pt(file_idx, machine_deltaps)
-            start_turn_offsets[i] = turn - tracks[file_idx].first_turn
+            start_turn_offsets[i] = turn + init_shift - tracks[file_idx].first_turn
 
         for file_idx, batch_rows in batch_rows_by_file.items():
             file_tracks = tracks[file_idx]
@@ -152,7 +155,7 @@ class WorkerPayloadBuilder:
             values = file_tracks.values
 
             cols = file_tracks.cols(bpm_names * track_turns)
-            start_rows = file_tracks.rows(turns_by_file[file_idx])
+            start_rows = file_tracks.rows([t + init_shift for t in turns_by_file[file_idx]])
             rows = start_rows[:, None] + observation_turn_offsets(cols, sdir)[None, :]
 
             init_col = file_tracks.marker_col[init_marker]
@@ -173,6 +176,15 @@ class WorkerPayloadBuilder:
                     f"Initial coordinates for turn {turn} at marker {init_marker} are all zero"
                 )
             arrays.fill_points(batch_rows, values, rows, cols, active)
+            if closure_marker is not None:
+                # The closure marker's first pass is in the start row (it sits next to the start).
+                closure_col = file_tracks.marker_col[closure_marker]
+                for plane, keys in enumerate(_PLANE_KEYS):
+                    if active[plane]:
+                        for offset, key in enumerate(keys):
+                            closure_variances[batch_rows, 2 * plane + offset] = values[
+                                f"var_{key}"
+                            ][start_rows, closure_col]
 
         for array in (arrays.pos, arrays.mom, arrays.pos_var, arrays.mom_var):
             array.setflags(write=False)
@@ -189,12 +201,13 @@ class WorkerPayloadBuilder:
             init_variances=arrays.init_variances,
             start_turn_offsets=start_turn_offsets,
             precomputed_weights=None,
-            gain_bpms=self.gain_bpms,
-            point_gain_index=point_gain_index(bpm_names * track_turns, self.gain_bpms),
+            readout=self.readout,
+            point_readout_index=self.readout.point_index(bpm_names * track_turns),
+            closure_variances=closure_variances if closure_marker is not None else None,
         )
 
     @staticmethod
-    def attach_weights(payloads: list[WorkerPayload], *, optimise_momenta: bool = True) -> int:
+    def attach_weights(payloads: list[WorkerPayload], *, optimise_momenta: bool) -> int:
         """Attach inverse-variance weights to every payload; returns the number of weighted points."""
         n_points = 0
         for data, config in payloads:

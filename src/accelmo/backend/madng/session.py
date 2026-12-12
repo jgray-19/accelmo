@@ -1,4 +1,4 @@
-"""The MAD-NG session of accelmo: :class:`MadInterface`.
+"""The MAD-NG session of accelmo (:class:`MadInterface`), also the worker model of the engines.
 
 Loads the sequence and beam, observes and thins the BPMs, applies the machine state and,
 with ``create_knobs=True``, creates the fit knobs selected by the accelerator.
@@ -7,72 +7,36 @@ with ``create_knobs=True``, creates the fit knobs selected by the accelerator.
 from __future__ import annotations
 
 import logging
-import re
+import os
 from typing import TYPE_CHECKING
 
 import numpy as np
-import tfs
 from pymadng_utils.mad.accelerator_mad_interface import (
     MAX_MULTIPOLE,
-    MULTIPOLE_ATTRS,
     MultipoleInfo,
 )
 from pymadng_utils.mad.knob_mad_interface import KnobMadInterface
 
-from accelmo.machine.accelerators import LHC
-from accelmo.machine.knob_names import is_magnet_strength_name
+from accelmo.machine.accelerators import LHC, Accelerator
+from accelmo.machine.knob_names import absolute_name_from_dk_knob, is_magnet_strength_name
+from accelmo.machine.knobs import Element, KnobPlan, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
 
-from .accelerator_hooks import knob_expansion_block, mad_attr_spec, prepare_knob_creation
 from .machine_state import set_vars
+from .scripts import ELEMENT_TABLE, INSTALL_KNOBS, KNOBS, PYTHON_IN_MAD
+from .sequence_edits import apply_b2_errors_to_sequence, ensure_cycleable_start_element
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
     from pathlib import Path
 
-    from accelmo.machine.accelerators import Accelerator
+    from accelmo.backend.protocol import TrackGeometry
+    from accelmo.fitting.worker import WorkerConfig
 
 BPM_PATTERN = "^BPM"
+# Stops glibc brk grow/trim churn in MAD (5x faster Hessian tracks).
+MAD_MALLOC_ENV = {"MALLOC_TOP_PAD_": "268435456", "MALLOC_TRIM_THRESHOLD_": "1073741824"}
 LOGGER = logging.getLogger(__name__)
-
-_INDEXED_MULTIPOLE_RE = re.compile(r"^(knl|ksl)\[(\d+)\]$")
-
-
-def indexed_multipole_attr_info(attr: str) -> MultipoleInfo | None:
-    """Return multipole metadata for indexed MAD attrs such as ``knl[3]`` or ``ksl[3]``."""
-    match = _INDEXED_MULTIPOLE_RE.fullmatch(attr)
-    if match is None:
-        return None
-
-    base_table, index_str = match.groups()
-    index = int(index_str)
-    if index < 1 or index > MAX_MULTIPOLE:
-        return None
-
-    order = index - 1
-    base_attr = f"k{order}" if base_table == "knl" else f"k{order}s"
-    return MULTIPOLE_ATTRS[base_attr]
-
-
-def _ensure_cycleable_start_element(
-    iface: MadInterface,
-    start_bpm: str,
-    observed_bpms: list[str],
-) -> None:
-    """Replace a non-BPM start element with a same-name marker for MAD cycling."""
-    if start_bpm in observed_bpms:
-        return
-    iface.mad.send(f"""
-correct_elm = MADX['{start_bpm}']
-local new_elm = MAD.element.marker ('{start_bpm}') {{ at=loaded_sequence:upos(correct_elm) }}
-local replaced = loaded_sequence:replace({{new_elm}}, '{start_bpm}')
-MADX['{start_bpm}'] = new_elm
-{iface.py_name}:send(replaced and #replaced or 0)
-correct_elm = nil
-    """)
-    if iface.mad.recv() != 1:
-        raise ValueError(f"Failed to replace start element {start_bpm} with a marker")
-    LOGGER.debug("Replaced non-BPM start element with cycle marker: %s", start_bpm)
 
 
 def _unique_names(names: Iterable[str]) -> list[str]:
@@ -80,110 +44,11 @@ def _unique_names(names: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _absolute_name_from_dk_knob(knob_name: str) -> str | None:
-    """Map a dknl/dksl perturbation knob name back to its absolute strength attribute."""
-    for abs_attr, mp in MULTIPOLE_ATTRS.items():
-        if not mp.is_delta and knob_name.endswith(f".{mp.dk_suffix}"):
-            return knob_name[: -(len(mp.dk_suffix) + 1)] + f".{abs_attr}"
-    return None
-
-
-def _deferred_table_helpers() -> str:
-    """Lua helpers that defer dknl/dksl tables without resetting current values."""
-    values = ",\n        ".join(f"old[{idx}] or 0.0" for idx in range(1, MAX_MULTIPOLE + 1))
-    return "".join(
-        f"""
-local function make_{table}_deferred_knob(e)
-    if not MAD.typeid.is_deferred(loaded_sequence[e.name].{table}) then
-        local old = loaded_sequence[e.name].{table} or {{}}
-        loaded_sequence[e.name].{table} = MAD.typeid.deferred {{
-        {values},
-        }}
-    end
-end"""
-        for table in ("dknl", "dksl")
-    )
-
-
-def read_b2_error_table(path: Path | str) -> dict[str, float]:
-    """Read an OMC3-style ``.errors`` table as an element-name to K1L mapping."""
-    table = tfs.read(path, index="NAME")
-    return {str(name): float(value) for name, value in table["K1L"].items()}  # ty: ignore[missing-attribute]
-
-
-def apply_b2_errors_to_sequence(
-    mad,
-    py_name: str,
-    b2_errors: Path | None,
-    machine_state: MachineState | None,
-) -> None:
-    """Route a b2 dipole error table into the loaded sequence's dknl[2] slots.
-
-    Works on any MAD interface whose sequence is bound to the ``loaded_sequence``
-    global (the reconstruction ``ACDipoleMadDriver`` and the optimisation
-    ``MadInterface`` both qualify). The b2 K1L is added to the quadrupole
-    perturbation slot (dknl[2]), leaving the dipole slot dknl[1] untouched. b2
-    errors shift the machine tunes, so a machine state holding the tune knobs is required
-    to restore them.
-    """
-    if b2_errors is None:
-        return
-    if machine_state is None:
-        raise ValueError(
-            "The tune knobs in the machine state are designed to compensate for the known b2 errors."
-            "Therefore it makes no sense to apply b2 errors without also applying a machine state."
-        )
-
-    b2_table = read_b2_error_table(b2_errors)
-    if not b2_table:
-        LOGGER.warning("No entries found in b2 error table %s", b2_errors)
-        return
-
-    zeros = ", ".join(["0.0"] * MAX_MULTIPOLE)
-    mad.send(
-        f"""
-local b2_errors = {py_name}:recv()
-local applied = {{}}
-local missing = {{}}
-
-for name, k1l in pairs(b2_errors) do
-    local element = loaded_sequence[name]
-    if element == nil then
-        table.insert(missing, name)
-    elseif k1l ~= 0 then
-        -- Route the b2 K1L into the dknl perturbation table, leaving the
-        -- dipole slot dknl[1] at 0 and adding the quadrupole error to dknl[2].
-        if not MAD.typeid.is_deferred(element.dknl) then
-            element.dknl = MAD.typeid.deferred {{{zeros}}}
-        end
-        element.dknl[2] = (element.dknl[2] or 0.0) + k1l
-        applied[name] = element.dknl[2]
-    end
-end
-
-{py_name}:send(applied, true)
-{py_name}:send(missing, true)
-"""
-    )
-    mad.send(b2_table)
-    applied = mad.recv()
-    missing = mad.recv()
-
-    if missing:
-        preview = ", ".join(sorted(str(name) for name in missing[:8]))
-        raise ValueError(
-            f"B2 error table {b2_errors} contains elements not present in the loaded "
-            f"sequence: {preview}"
-        )
-
-    LOGGER.debug("Applied %d b2 dipole error entries from %s", len(applied), b2_errors)
-
-
 class MadInterface(KnobMadInterface):
     """MAD-NG session: sequence, beam, observed thin BPMs, machine state and (optionally) fit knobs.
 
     ``create_knobs=True`` creates the knobs selected by the accelerator's ``errors`` and
-    ``misalignments`` (accelerator hooks in :mod:`accelmo.backend.madng.accelerator_hooks`)
+    ``misalignments`` (from the accelerator's ``knob_group_rules``)
     and then applies ``initial_model_values``.
     """
 
@@ -202,13 +67,20 @@ class MadInterface(KnobMadInterface):
         initial_model_values: dict[str, float] | None = None,
         py_name: str = "py",
         debug: bool = False,
-        mad_logfile: Path | None = None,
+        engine_logfile: Path | None = None,
         discard_mad_output: bool = False,
         tracking_anchor_mode: str | None = None,
         tracking_anchor_markers: list[str] | None = None,
         observe_anchor_markers: bool = True,
     ):
-        stdout, redirect_stderr = self._resolve_mad_stdout(mad_logfile, discard_mad_output)
+        if not isinstance(accelerator, Accelerator):
+            raise TypeError(
+                f"MadInterface needs an accelmo accelerator (accelmo.machine.accelerators), "
+                f"got {type(accelerator).__module__}.{type(accelerator).__name__}"
+            )
+        stdout, redirect_stderr = self._resolve_mad_stdout(engine_logfile, discard_mad_output)
+        for name, value in MAD_MALLOC_ENV.items():
+            os.environ.setdefault(name, value)
 
         super().__init__(
             accelerator=accelerator,
@@ -217,13 +89,16 @@ class MadInterface(KnobMadInterface):
             py_name=py_name,
             debug=debug,
         )
+        if accelerator.quadrupole_fringe:
+            self.enable_quadrupole_fringe()
+        if not accelerator.dipole_fshift:
+            self.disable_dipole_fshift()
 
         self.accelerator = accelerator
         self.magnet_range = magnet_range
         self.bpm_range = bpm_range if bpm_range is not None else magnet_range
         self.knob_names: list[str] = []
         self.knob_name_set: set[str] = set()
-        self.elem_spos: list[float] = []
 
         # Set MAD variables for ranges and patterns
         self.mad["magnet_range"] = self.magnet_range
@@ -255,6 +130,81 @@ class MadInterface(KnobMadInterface):
                 LOGGER.warning("create_knobs=True but the accelerator selects no knobs")
         self.apply_initial_model_values(initial_model_values)
 
+    @classmethod
+    def for_worker(
+        cls,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        logfile: Path | None,
+        geometry: TrackGeometry | None = None,
+    ) -> MadInterface:
+        """A worker's model: sequence, observed BPMs, knobs, cycled start.
+
+        ``geometry`` is the tracked segment; without it the whole ring is observed, uncycled.
+        """
+        model = cls(
+            accelerator=config.accelerator,
+            magnet_range=config.magnet_range,
+            bpm_range="$start/$end" if geometry is None else geometry.bpm_range,
+            machine_state=config.machine_state,
+            b2_errors=config.b2_errors,
+            initial_model_values=dict(init_knobs),
+            bad_bpms=config.bad_bpms,
+            debug=config.debug,
+            engine_logfile=logfile,
+            py_name=PYTHON_IN_MAD,
+            tracking_anchor_mode=None if geometry is None else geometry.anchor_mode,
+            tracking_anchor_markers=None if geometry is None else list(geometry.anchor_sources),
+            # Tracking workers read the anchor markers from the data; they never observe them.
+            observe_anchor_markers=geometry is None,
+            create_knobs=True,
+        )
+        if geometry is not None:
+            model.cycle_to_start(geometry.cycle_target)
+        model._settable = set(model.knob_names)
+        missing = model._settable - set(init_knobs)
+        if missing:
+            raise ValueError(
+                f"{len(missing)} MAD knobs have no initial value, e.g. {sorted(missing)[:5]}"
+            )
+        mad = model.mad
+        mad["knob_names"] = model.knob_names
+        # Without a tracking range (kicker mode) MAD tracks the full cycled ring and
+        # observes every monitor, including the one wrapping past the start marker.
+        full_ring = geometry is not None and geometry.tracking_range is None
+        model.worker_nbpms = len(model.all_bpms) if full_ring else model.nbpms
+        mad["nbpms"] = model.worker_nbpms
+        mad["sdir"] = 1 if geometry is None else geometry.sdir
+        mad.import_module("MAD", "damap", "matrix", "vector")
+        mad.import_module("MAD.utility", "tblcat")
+        mad.send(KNOBS.read_text())
+        return model
+
+    def set_worker_knobs(self, knobs: Mapping[str, float], *, plain: bool) -> None:
+        """Set this process's knobs; ``plain`` assigns numbers instead of the TPSA constant part."""
+        names = [name for name in knobs if name != "pt" and name in self._settable]
+        if names:
+            self.mad["set_names"] = names
+            self.mad.send(f"set_knobs({'true' if plain else 'false'})")
+            self.mad.send(np.array([[knobs[name]] for name in names], dtype=np.float64))
+
+    def fitted_knobs_without_pt(self) -> list[str]:
+        """``pt`` is applied per particle or pinned on the map, never a sequence knob."""
+        names = [name for name in self.mad["knob_names"] if name != "pt"]
+        self.mad["knob_names"] = names
+        return names
+
+    def create_base_damap(self, knob_order: int = 1) -> None:
+        """Create the base DA map with the fitted knobs as parameters."""
+        self.mad.send(
+            f"da_x0_base = damap{{nv=6, np=#knob_names, "
+            f"mo={knob_order}, po={knob_order}, to={knob_order}, pn=knob_names}}"
+        )
+
+    def silence(self) -> None:
+        """Silence MAD-NG's console output."""
+        self.mad.send("shush()")
+
     def observe_bpms(
         self,
         bpm_pattern: str | None = None,
@@ -271,7 +221,7 @@ class MadInterface(KnobMadInterface):
         get_bpms_mad = f"""
         local all_bpms = {{}}
         local bpm_in_range = {{}}
-        for _, elm in loaded_sequence:iter() do
+        for _, elm in loaded_sequence:siter() do -- siter follows the cycle start (MAD-NG >= 1.2)
             if elm:is_observed() then
                 table.insert(all_bpms, elm.name)
             end
@@ -332,22 +282,22 @@ class MadInterface(KnobMadInterface):
         explicitly. A non-BPM start element is first replaced with a same-name
         marker so MAD can cycle to it.
         """
-        _ensure_cycleable_start_element(self, start_marker, self.all_bpms)
+        ensure_cycleable_start_element(self, start_marker, self.all_bpms)
         self.cycle_sequence(marker_name=start_marker)
         LOGGER.debug("Cycled sequence to start at: %s", start_marker)
 
     @staticmethod
     def _resolve_mad_stdout(
-        mad_logfile: Path | None, discard_mad_output: bool
+        engine_logfile: Path | None, discard_mad_output: bool
     ) -> tuple[Path | str | None, bool]:
         """Return (stdout, redirect_stderr) for the MAD process."""
-        if mad_logfile is not None:
+        if engine_logfile is not None:
             if discard_mad_output:
                 LOGGER.warning(
                     "MAD logfile specified, but discard_mad_output is True. MAD output will be logged."
                 )
-            LOGGER.debug("MAD logfile set to: %s", mad_logfile.absolute())
-            return mad_logfile, True
+            LOGGER.debug("MAD logfile set to: %s", engine_logfile.absolute())
+            return engine_logfile, True
         if discard_mad_output:
             return "/dev/null", True
         return None, False
@@ -366,18 +316,15 @@ class MadInterface(KnobMadInterface):
     def recount_bpms(self) -> None:
         """Refresh ``all_bpms`` and ``bpms_in_range`` (after a cycle)."""
         self.all_bpms, self.bpms_in_range = self.get_bpm_list(self.bpm_range)
-        LOGGER.debug("Counted %d BPMs in range %s", len(self.bpms_in_range), self.bpm_range)
 
     def make_all_monitors_thin(self, monitors: list[str], observe_after: bool = True) -> None:
         """Replace monitor elements with thin observation markers."""
         self.make_elements_thin(monitors, observe_after=observe_after, require_kind="monitor")
-        LOGGER.debug("Replaced %d monitor BPMs with thin observation markers", len(monitors))
 
     def _set_machine_state(self, machine_state: MachineState) -> None:
         """Put the model in *machine_state* (see :mod:`accelmo.machine.machine_state`)."""
         state = resolve_machine_state(machine_state)
         set_vars(self.mad, state)
-        LOGGER.debug("Set %d machine-state entries", len(state))
 
     def apply_initial_model_values(self, values: dict[str, float] | None) -> None:
         """Apply a full initial machine-state map without changing the trainable set."""
@@ -413,59 +360,6 @@ class MadInterface(KnobMadInterface):
         if magnet_values:
             self.set_magnet_strengths(magnet_values)
 
-    def _build_attr_block(self, attr_conditions: list[tuple[str, str, str]]) -> str:
-        """
-        Build the MAD-NG Lua block that assigns a deferred knob variable to each matched element.
-
-        Each entry in attr_conditions is (kind, attr, lua_condition). For multipole
-        attrs (k1, k1s, dk1l, …) the knob routes through dknl/dksl so the base
-        strength is never mutated. For direct attrs (kick, dx, …) the element
-        attribute itself becomes a deferred variable.
-        """
-        lines: list[str] = []
-
-        for kind, attr, condition in attr_conditions:
-            spec = mad_attr_spec(self.accelerator, kind, attr)
-            mp = MULTIPOLE_ATTRS.get(attr) or indexed_multipole_attr_info(attr)
-
-            # The knob variable name in MAD (e.g. "MQXA.1R1.dk1l")
-            default_name_expr = (
-                f'e.name .. ".{mp.dk_suffix}"' if mp is not None else f'e.name .. ".{attr}"'
-            )
-            name_expr = spec.get("name_expr", default_name_expr)
-            mad_value = spec.get("mad_value", f"e.{attr}")
-
-            tmpl = [
-                f"if {condition} then",
-                f"    local k_str_name = {name_expr}",
-            ]
-            if mp is not None:
-                tmpl += [
-                    f"    make_{mp.dk_table}_deferred_knob(e)",
-                    (
-                        f"    loaded_sequence[k_str_name] = loaded_sequence[k_str_name] "
-                        f"or loaded_sequence[e.name].{mp.dk_table}[{mp.index}] or 0.0"
-                    ),
-                    f"    loaded_sequence[e.name].{mp.dk_table}[{mp.index}] = \\->loaded_sequence[k_str_name]",
-                ]
-            elif "sign_expr" in spec:
-                # Shared knob with a per-element sign: element value = sign * knob.
-                tmpl += [
-                    f"    local k_sign = {spec['sign_expr']}",
-                    f"    loaded_sequence[k_str_name] = loaded_sequence[k_str_name] or k_sign * {mad_value}",
-                    f"    loaded_sequence[e.name].{attr} = \\->k_sign * loaded_sequence[k_str_name]",
-                ]
-            else:
-                tmpl += [
-                    f"    loaded_sequence[k_str_name] = loaded_sequence[k_str_name] or {mad_value}",
-                    f"    loaded_sequence[e.name].{attr} = \\->loaded_sequence[k_str_name]",
-                ]
-            tmpl.append(f"    store_knobs(k_str_name, {mad_value}, '{attr}', s)")
-            tmpl.append("end")
-            lines.extend(f"    {line}" for line in tmpl)
-
-        return "\n".join(lines) if lines else "        -- no attributes selected"
-
     def get_absolute_knob_values(self, knob_names: list[str]) -> dict[str, float]:
         """Return underlying absolute strengths for optimisation knob names.
 
@@ -473,86 +367,52 @@ class MadInterface(KnobMadInterface):
         element strength before any perturbation. For direct knobs it returns the
         current value from the sequence.
         """
-        absolute_names = [_absolute_name_from_dk_knob(knob) or knob for knob in knob_names]
+        absolute_names = [absolute_name_from_dk_knob(knob) or knob for knob in knob_names]
         return self.get_base_magnet_strengths(absolute_names)
 
-    def _make_adj_knobs(self) -> None:
-        """Create deferred-strength knobs in MAD for all elements matching the knob specs."""
+    def _script(self, path: Path) -> str:
+        """A static script of ``mad_scripts``, which sends to Python as ``python``."""
+        return f"local python = {self.py_name}\n{path.read_text()}"
+
+    def _list_elements(self) -> list[Element]:
+        """The elements of ``magnet_range`` that can carry a fit knob."""
         specs = self.accelerator.get_knob_specs()
-        prepare_knob_creation(self, self.accelerator, specs)
+        self.mad["table_kinds"] = sorted({spec.kind for spec in specs})
+        self.mad["table_nonzero"] = sorted({s.nonzero_attr for s in specs if s.nonzero_attr})
+        self.mad.send(self._script(ELEMENT_TABLE))
+        names, kinds, nonzero = self.mad.recv(), self.mad.recv(), self.mad.recv()
+        return [
+            Element(name, kind, frozenset(flags.split(",")) - {""})
+            for name, kind, flags in zip(names, kinds, nonzero, strict=True)
+        ]
 
-        attr_block = ""
-        if specs:
-            attr_conditions = [
-                (
-                    kind,
-                    attr,
-                    f'(e.kind == "{kind}" {"and e." + nonzero_attr + " ~=0 " if nonzero_attr else ""}and e.name:match("{pattern}"))',
-                )
-                for kind, attr, pattern, nonzero_attr, _label in specs
-            ]
-            attr_block = f"""
-local function store_knobs(k_str_name, mad_value, attr, spos)
-    if not used[k_str_name] then
-        used[k_str_name] = #knob_names + 1  ! deduplicate (e.g. shared PSB QFO knobs)
-        counts[k_str_name] = 1
-        table.insert(knob_names, k_str_name)
-        table.insert(spos_list, spos)
-    else
-        local count = counts[k_str_name] + 1
-        local index = used[k_str_name]
-        spos_list[index] = (spos_list[index] * (count - 1) + spos) / count
-        counts[k_str_name] = count
-    end
-end
-{_deferred_table_helpers()}
-for i, e, s, ds in loaded_sequence:siter(magnet_range) do
-{self._build_attr_block(attr_conditions)}
-end
-"""
+    def _install_knobs(self, plan: KnobPlan) -> None:
+        mad = self.mad
+        mad["knob_element"] = [m.element for m in plan.members]
+        mad["knob_attr"] = [m.attribute for m in plan.members]
+        mad["knob_name"] = [m.knob for m in plan.members]
+        mad["knob_sign"] = [m.sign for m in plan.members]
+        mad["knob_table"] = [m.multipole.dk_table if m.multipole else "" for m in plan.members]
+        mad["knob_index"] = [m.multipole.index if m.multipole else 0 for m in plan.members]
+        mad["knob_copy_from"] = [source for source, _ in plan.copies]
+        mad["knob_copy_to"] = [copy for _, copy in plan.copies]
+        mad["max_multipole"] = MAX_MULTIPOLE
+        mad.send(self._script(INSTALL_KNOBS))
+        if "pt" in plan.knob_names:
+            mad.send("loaded_sequence['pt'] = loaded_sequence['pt'] or 0.0")
 
-        energy_block = ""
-        if self.accelerator.optimise_energy:
-            energy_block = """
-loaded_sequence['pt'] = loaded_sequence['pt'] or 1e-6
-table.insert(knob_names, "pt")
-"""
-
-        self.mad.send(f"""
-local knob_names = {{}}
-local spos_list = {{}}
-local used = {{}}
-local counts = {{}}
-{attr_block}
-{knob_expansion_block(self.accelerator)}
-{energy_block}
-{self.py_name}:send(knob_names, true)
-{self.py_name}:send(spos_list, true)
-        """)
-        knob_names_all: list[str] = self.mad.recv()
-        elem_spos_all: list[float] = self.mad.recv()
-
-        # Optionally restrict to a user-specified subset of knobs
-        if self.accelerator.custom_knobs_to_optimise is not None:
-            keep = set(self.accelerator.custom_knobs_to_optimise)
-            pairs = [(k, s) for k, s in zip(knob_names_all, elem_spos_all) if k in keep]
-            knob_names_all, elem_spos_all = (list(x) for x in zip(*pairs)) if pairs else ([], [])
-            LOGGER.debug(
-                f"Filtered to {len(knob_names_all)} knobs based on custom_knobs_to_optimise"
-            )
-
-        self.knob_names = knob_names_all
-        self.elem_spos = elem_spos_all
+    def _make_adj_knobs(self) -> None:
+        """Install the accelerator's fit knobs (:func:`accelmo.machine.knobs.plan_knobs`)."""
+        accelerator = self.accelerator
+        if accelerator.acd_drive_tunes is not None:
+            self.install_ac_kickers((0.0, 0.0, 0.0, 0.0), accelerator.acd_drive_tunes[0])
+        plan = plan_knobs(
+            accelerator, self._list_elements() if accelerator.get_knob_specs() else []
+        )
+        self._install_knobs(plan)
+        self.knob_names = list(plan.knob_names)
         self.knob_name_set = set(self.knob_names)
         self.mad["knob_names"] = self.knob_names
-
-        if self.elem_spos:
-            LOGGER.debug(
-                f"Created {len(self.knob_names)} knobs from {self.elem_spos[0]} to {self.elem_spos[-1]}"
-            )
-            LOGGER.debug("Knob names: %s", self.knob_names)
-        else:
-            LOGGER.debug("No knobs created")
 
     def _set_multipole_perturbation(
         self,
@@ -597,4 +457,3 @@ local counts = {{}}
         commands = [f"loaded_sequence['{n}'] = {v}" for n, v in knob_values.items()]
         if commands:
             self.mad.send("\n".join(commands))
-        LOGGER.debug("Updated %d knobs from %d provided", len(commands), len(knob_values))

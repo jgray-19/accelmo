@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from pymadng_utils.io.utils import read_knobs
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC, PSB
 from accelmo.machine.machine_state import merge_machine_states
 from tests.mad.helpers import (
@@ -233,7 +233,6 @@ class TestOptimisationMadInterfaceInit:
         check_beam_setup(interface, particle="proton", kinetic_energy=ke or KE)
 
         assert interface.knob_names == []
-        assert interface.elem_spos == []
 
         cleanup_interface(interface)
 
@@ -365,12 +364,6 @@ class TestOptimisationMadInterfaceInit:
 
         if optimise_energy and not errors:
             assert len(interface.knob_names) == 1
-            assert len(interface.elem_spos) == 0
-        else:
-            if optimise_energy:
-                assert len(interface.elem_spos) == len(interface.knob_names) - 1
-            else:
-                assert len(interface.elem_spos) == len(interface.knob_names)
         cleanup_interface(interface)
 
     @pytest.mark.parametrize("apply_correctors", [True, False])
@@ -561,8 +554,8 @@ def test_recv_update_knob_values(
         "loaded_sequence.a = 1.0; loaded_sequence.b = 2.1; loaded_sequence.c = -3.2"
     )
     values = optimising_interface.knob_values()
-    # The "pt" knob should have a default value of 1e-6 (as set in get_base_knob_values), and the new knobs should have the values we set
-    assert all(values == [1e-6, 1.0, 2.1, -3.2]), f"Unexpected knob values: {values}"
+    # The "pt" knob should default to 0.0, and the new knobs should have the values we set
+    assert all(values == [0.0, 1.0, 2.1, -3.2]), f"Unexpected knob values: {values}"
 
     # Update knobs (including a non-existent one "pt" that should be ignored)
     update_table = {"a": 4.5, "b": -6.7, "c": 8.9, "pt": 1.0}

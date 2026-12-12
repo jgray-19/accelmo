@@ -2,7 +2,7 @@
 
 ``twiss`` also normalises the parametric one-turn map and fills every optical-function
 column, none of which an x/y observable reads. When only orbit coordinates are observed
-the worker calls ``compute_closed_orbit`` (``run_closed_twiss_init.mad``), which finds the
+the worker calls ``compute_closed_orbit`` (``mad_scripts/closed_orbit``), which finds the
 closed orbit with ``cofind`` and tracks once a first-order map already seeded with the
 closed orbit's knob dependence ``dX0/dk = (I-R)^-1 dM/dk``.
 
@@ -40,7 +40,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_TWISS_INIT, PYTHON_IN_MAD
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD
 from accelmo.config import WorkerRuntime
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
@@ -78,10 +78,11 @@ def _send_init(
     mad["knob_names"] = knobs
     mad["optics_columns"] = optics_columns
     mad["orbit_coords"] = COORDS
+    mad.send(KNOBS.read_text())
     mad.send(
         "\n".join(
             line
-            for line in CLOSED_TWISS_INIT.read_text().splitlines()
+            for line in CLOSED_ORBIT_SCRIPT.splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         )
     )
@@ -158,14 +159,15 @@ def test_orbit_only_map_is_first_order(seq_psb: Path) -> None:
         del iface
 
 
-def test_every_solver_pins_the_integrator_to_method_6() -> None:
+def test_every_solver_pins_the_integrator_method() -> None:
     """cofind, track and twiss each take their own ``method``; none may fall back to a default."""
-    script = CLOSED_TWISS_INIT.read_text()
+    script = CLOSED_ORBIT_SCRIPT
+    assert re.search(r"^orbit_method = 6\b", script, flags=re.MULTILINE)
     for command in ("twiss", "cofind", "track"):
         blocks = re.findall(rf"\b{command}\s*\{{(.*?)\}}", script, flags=re.DOTALL)
         assert blocks, f"no {command}{{}} call found in the init script"
         for block in blocks:
-            assert re.search(r"method\s*=\s*6", block), f"{command} call lacks method = 6"
+            assert re.search(r"method\s*=\s*orbit_method\b", block), f"{command} call lacks method"
 
 
 def _worker_config(seq_psb: Path) -> WorkerConfig:

@@ -8,7 +8,7 @@ from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.fitting.setup import MachineSetup
 from accelmo.machine.accelerators import LHC
 from accelmo.tracking.config.models import MeasurementConfig, MeasurementDetails
-from accelmo.tracking.config.tracking import TrackingPlan
+from accelmo.tracking.plans import TrackingPlan
 from accelmo.tracking.ranges import resolve_bpm_ranges
 
 START, END = "BPM.9R1.B1", "BPM.9L2.B1"

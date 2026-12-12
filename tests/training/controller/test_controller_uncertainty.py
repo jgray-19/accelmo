@@ -7,7 +7,11 @@ import pytest
 from accelmo.config import TrackingDataConfig, WorkerRuntime
 from accelmo.fitting.config import OutputConfig
 from accelmo.fitting.protocol import Evaluate
-from accelmo.fitting.uncertainty import HESSIAN_MIN_EIGENVALUE, sandwich_uncertainties
+from accelmo.fitting.uncertainty import (
+    HESSIAN_MIN_EIGENVALUE,
+    sandwich_covariance,
+    sandwich_uncertainties,
+)
 from accelmo.machine.machine_state import merge_machine_states
 from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions, TrackingFitter
 from accelmo.tracking.uncertainty import (
@@ -29,6 +33,16 @@ def test_sandwich_uncertainties_are_finite_and_non_negative_for_an_indefinite_no
     assert np.all(uncertainties >= 0.0)
     assert np.isclose(uncertainties[0], 0.5)
     assert np.isclose(uncertainties[1], 1.0 / np.sqrt(HESSIAN_MIN_EIGENVALUE))
+
+
+def test_sandwich_covariance_is_the_full_matrix_behind_the_sigmas() -> None:
+    normal = np.array([[4.0, 1.0, 0.0], [1.0, 3.0, 0.5], [0.0, 0.5, 2.0]])
+    noise = np.array([[5.0, 0.2, 0.0], [0.2, 4.0, 0.1], [0.0, 0.1, 3.0]])
+    cov = sandwich_covariance(normal, noise)
+    inverse = np.linalg.inv(normal)
+    np.testing.assert_allclose(cov, inverse @ noise @ inverse, rtol=1e-12)
+    np.testing.assert_allclose(np.sqrt(np.diag(cov)), sandwich_uncertainties(normal, noise))
+    assert abs(cov[0, 1]) > 0.0
 
 
 def test_shared_reading_noise_is_summed_before_squaring() -> None:
@@ -207,7 +221,7 @@ def _lhc_subset_hessians(
         bpm_end_points,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "controller_hessian.log",
+                engine_logfile=tmp_path / "controller_hessian.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -308,7 +322,7 @@ PSB_READING_VARIANCE = (1e-4) ** 2
 
 def _restrict_to_directions(monkeypatch, sdirs: tuple[int, ...]) -> None:
     """Plan only the workers tracking in the given directions (``+1`` forward, ``-1`` backward)."""
-    from accelmo.tracking.config.tracking import TrackingPlan
+    from accelmo.tracking.plans import TrackingPlan
 
     all_specs = TrackingPlan.build_range_specs
     monkeypatch.setattr(
@@ -376,6 +390,7 @@ def _make_psb_fitter(
             kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
             sequence_file=seq_psb,
             errors={"quad": {"k1"}},
+            dipole_fshift=False,
         ),
         optimiser_config,
         WorkerRuntime(num_workers=num_workers),
@@ -388,7 +403,7 @@ def _make_psb_fitter(
         bpm_end_points,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "controller_psb_hessian.log", write_run_log=False
+                engine_logfile=tmp_path / "controller_psb_hessian.log", write_run_log=False
             ),
             true_strengths=magnet_strengths.copy(),
             parameters=TrackingParameters(uncertainty_hessian=hessian),

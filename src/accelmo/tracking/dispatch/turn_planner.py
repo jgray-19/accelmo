@@ -13,11 +13,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from accelmo.fitting.protocol import machine_worker_limit
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from accelmo.config import TrackingDataConfig
-    from accelmo.tracking.config.tracking import TrackingPlan
+    from accelmo.tracking.plans import TrackingPlan
 
     ShuffleTurns = Callable[[list[int]], None]
 
@@ -117,22 +119,19 @@ class WorkerTurnPlanner:
         worker_turn_batches = max(1, num_workers // max(1, workers_per_batch))
         total_turns = sum(len(turns) for turns in turns_by_file.values())
         if self.tracking_plan.one_start_per_worker:
+            # One worker per start up to the machine limit, then several starts per worker.
+            limit = machine_worker_limit()[0]
             worker_turn_batches = total_turns
+            if total_turns * workers_per_batch > limit:
+                worker_turn_batches = max(len(turns_by_file), limit // workers_per_batch)
         num_turn_batches = min(worker_turn_batches, total_turns)
-        # Every batch comes from one file, so fewer batches than files would leave
-        # whole files untrained (lowest file ids win). Never drop data to honour the
-        # worker cap: give every file with training turns at least one batch.
+        # One file per batch: fewer batches than files leave the highest-id files untrained.
         if num_turn_batches < len(turns_by_file):
-            LOGGER.warning(
-                "num_workers=%d gives %d turn batches for %d files with training turns; "
-                "raising to %d batches (%d workers) so that every file is trained",
-                num_workers,
-                num_turn_batches,
-                len(turns_by_file),
-                len(turns_by_file),
-                len(turns_by_file) * workers_per_batch,
+            raise ValueError(
+                f"num_workers={num_workers} gives {num_turn_batches} turn batches for "
+                f"{len(turns_by_file)} files with training turns ({workers_per_batch} workers "
+                f"per file): need num_workers >= {len(turns_by_file) * workers_per_batch}"
             )
-            num_turn_batches = len(turns_by_file)
 
         LOGGER.debug(
             "Worker planning: requested=%d workers, %d workers per turn batch",

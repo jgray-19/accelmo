@@ -143,7 +143,7 @@ def test_worker_loss_prefers_the_true_quadrupole_strengths(
             output_config=OutputConfig(
                 write_run_log=False,
                 include_uncertainty=False,
-                mad_logfile=tmp_path / "acd_mad.log",
+                engine_logfile=tmp_path / "acd_mad.log",
             ),
         ),
     )

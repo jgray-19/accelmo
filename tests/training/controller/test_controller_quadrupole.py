@@ -28,7 +28,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
     from accelmo.config import OptimiserConfig
 
 
@@ -88,7 +88,7 @@ def _build_lhc_quad_controller(
         bpm_end_points,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad_logfile.log",
+                engine_logfile=tmp_path / "engine_logfile.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -112,7 +112,7 @@ def test_controller_quad_opt_simple(
         start_marker=start_marker,
         optimiser_config=tracking_lm_config(LM_TEST_ITERATIONS),
     )
-    logger.info("Starting controller with logfile at %s", tmp_path / "mad_logfile.log")
+    logger.info("Starting controller with logfile at %s", tmp_path / "engine_logfile.log")
     if controller_test_mode == "loss_regression":
         initial_loss = evaluate_controller_worker_loss(ctrl, ctrl.machine.initial_knobs)
         true_loss = evaluate_controller_worker_loss(ctrl, true_values)

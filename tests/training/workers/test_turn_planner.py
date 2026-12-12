@@ -1,6 +1,8 @@
-"""Turn planning must train every file, whatever the worker cap."""
+"""Turn planning raises when the worker cap cannot give every file a batch."""
 
 from __future__ import annotations
+
+import pytest
 
 from accelmo.config import TrackingDataConfig
 from accelmo.tracking.dispatch.turn_planner import WorkerTurnPlanner
@@ -33,12 +35,19 @@ def _plan(num_workers: int, num_files: int, turns_per_file: int = 50):
     return batches, trained
 
 
-def test_worker_cap_below_file_count_still_trains_every_file():
-    # psb_md's default: 8 workers, 2 range specs -> 4 batches for 15 files.
-    batches, trained = _plan(num_workers=8, num_files=15)
-    assert trained == set(range(15))
-    assert len(batches) == 15
-    assert sum(len(b) for b in batches) == 15 * 50
+def test_worker_cap_below_file_count_raises():
+    # 15 files at 2 workers per batch need 30 workers.
+    with pytest.raises(ValueError, match="need num_workers >= 30"):
+        _plan(num_workers=8, num_files=15)
+
+
+def test_worker_cap_boundary_is_one_batch_per_file():
+    with pytest.raises(ValueError, match="need num_workers >= 60"):
+        _plan(num_workers=59, num_files=30)
+    batches, trained = _plan(num_workers=60, num_files=30)
+    assert trained == set(range(30))
+    assert len(batches) == 30
+    assert sum(len(b) for b in batches) == 30 * 50
 
 
 def test_worker_cap_above_file_count_is_unchanged():

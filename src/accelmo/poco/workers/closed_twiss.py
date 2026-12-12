@@ -44,7 +44,7 @@ class ObservableKind(StrEnum):
 #:
 #: ``betx``/``bety``/``alfx``/``alfy`` are the coupled Edwards-Teng/physical-plane
 #: projections, requested via ``coupling=true`` on the ``twiss{}`` call in
-#: ``run_closed_twiss_init.mad``. They are computed live as part of that twiss
+#: ``mad_scripts/closed_orbit``. They are computed live as part of that twiss
 #: (the beam is attached throughout), not read back off a bare saved map
 #: afterward -- only the orbit coordinates (``x``/``y``/``px``/``py``, via
 #: ``ORBIT_COORDS``) take that route, for their knob Jacobian. Never use the

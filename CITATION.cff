@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use AccELMO, please cite it using this metadata."
+type: software
+
+title: "AccELMO"
+abstract: >
+  Accelerator Effective Lattice Modelling and Optimisation: fits magnet errors,
+  alignment and BPM readout errors of an accelerator model to turn-by-turn and
+  closed-orbit measurements, with derivatives from MAD-NG.
+
+authors:
+- family-names: Gray
+  given-names: Joshua
+  orcid: "https://orcid.org/0009-0003-4396-6286"
+
+version: 0.0.3
+repository-code: "https://github.com/jgray-19/accelmo"
+license: MIT
+keywords:
+- accelerator physics
+- beam optics
+- lattice modelling
+- optimisation
+- MAD-NG

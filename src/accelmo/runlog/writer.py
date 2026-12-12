@@ -17,6 +17,7 @@ HISTORY_FILE = "history.jsonl"
 KNOBS_FILE = "knobs.f64"
 RESULT_FILE = "result.json"
 UNCERTAINTY_FILE = "uncertainty.json"
+COVARIANCE_FILE = "covariance.npz"
 
 #: The step under which :meth:`RunLog.begin` records the starting knobs.
 START_STEP = -1
@@ -148,6 +149,10 @@ class RunLog:
     def record_uncertainty(self, **state: Any) -> None:
         """Replace the uncertainty stage's state: the fitted knobs, progress, timing, the Hessian used."""
         write_json(self.directory / UNCERTAINTY_FILE, {"updated": time.time(), **state})
+
+    def record_covariance(self, names: list[str], covariance: np.ndarray) -> None:
+        """Save the full knob covariance (rows and columns in ``names`` order)."""
+        np.savez(self.directory / COVARIANCE_FILE, names=np.array(names), covariance=covariance)
 
     def close(self) -> None:
         """Close the history and knob files."""

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 @dataclass(frozen=True)
@@ -48,3 +52,7 @@ class FitResult:
     extra_uncertainties: dict[str, float] = field(default_factory=dict)
     #: ``None`` when the uncertainties were not computed or the stage failed.
     uncertainty: UncertaintyInfo | None = None
+    #: The fitted knobs under the accelerator's own (fit) names, before ``format_result_knobs``.
+    fit_knobs: dict[str, float] = field(default_factory=dict)
+    #: Posterior covariance over ``fit_knobs`` and ``extra`` (fit names), ``None`` when not computed.
+    covariance: pd.DataFrame | None = None

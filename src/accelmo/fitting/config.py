@@ -32,7 +32,7 @@ class OutputConfig:
         run_log_root: Directory under which each fit writes its run log.
         run_metadata: Free-form, JSON-serialisable description stored with the run
             log, e.g. what is needed to rebuild the model for replaying it.
-        mad_logfile: Optional MAD log file path.
+        engine_logfile: Optional engine (backend process) log file path.
         python_logfile: Optional Python worker log file path.
     """
 
@@ -40,5 +40,5 @@ class OutputConfig:
     include_uncertainty: bool = True
     run_log_root: Path = field(default_factory=lambda: Path("runs"))
     run_metadata: dict[str, Any] = field(default_factory=dict)
-    mad_logfile: Path | None = None
+    engine_logfile: Path | None = None
     python_logfile: Path | None = None
