@@ -149,5 +149,4 @@ coordinates.
 dp/p and pt are related by ``pymadng_utils.physics`` (or ``accelerator.dp2pt``).
 Momentum offsets are carried through MAD-NG ``pt``.
 
-Quadrupole tilts are fitted through ``<element>.tilt`` knobs, seeded at 1e-9 rad because
-a zero-angle rotation does not carry a differentiable parameter in MAD-NG.
+Quadrupole tilts are fitted through ``<element>.tilt`` knobs.

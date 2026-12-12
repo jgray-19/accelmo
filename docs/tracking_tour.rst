@@ -242,7 +242,7 @@ From ``fitter = ArcByArcFitter(...)`` to ``fitter.run()``. Paths are relative to
      - ``tracking/sgd/loop.py``
      - Sends ``Evaluate(knobs, batch)`` to every worker.
    * - Track
-     - ``backend/madng/scripts.py``
+     - ``backend/madng/mad_scripts/tracking.mad``
      - MAD-NG tracks the batch and stores x, y and their knob derivatives at each BPM.
    * - Loss and gradient
      - ``tracking/worker.py``

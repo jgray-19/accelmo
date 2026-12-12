@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from accelmo.backend.madng.interface import MAD_MALLOC_ENV, MadInterface
+from accelmo.backend.madng.session import MAD_MALLOC_ENV, MadInterface
 from accelmo.machine.accelerators import PSB
 
 pytestmark = pytest.mark.serial

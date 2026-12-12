@@ -1,0 +1,32 @@
+-- Orbit-only results: BPM names, then per coordinate its values and Jacobian.
+function send_orbit_only()
+    python:send(orbit_names, true)
+    for _, coord in ipairs(orbit_coords) do
+        python:send(orbit_val[coord], true)
+        python:send(orbit_jac[coord], true)
+    end
+end
+
+-- After knobs_to_plain(): sends success, then each orbit coordinate's values in BPM order.
+function compute_orbit_plain_core()
+    reset_orbit()
+    local start = plain_cofind(save_orbit)
+    -- orbit_n must be exactly nbpms: fewer means one of the passes stopped early
+    if start.status ~= 'stable' or orbit_n ~= nbpms then
+        python:send(false, true)
+        return
+    end
+    python:send(true, true)
+    for _, coord in ipairs(orbit_coords) do python:send(orbit_val[coord], true) end
+end
+
+function compute_orbit_plain()
+    local ok = pcall(compute_orbit_plain_core)
+    if not ok then python:send(false, true) end
+end
+
+-- Send d(orbit coordinate)/d(knob) as one (nbpm x nknob) matrix per coordinate, as recorded by ``save_orbit_jac`` during
+-- the twiss track (no per-BPM maps are saved). The scalar orbit is already a plain twiss column.
+function send_orbit_jacobian()
+    for _, coord in ipairs(orbit_coords) do python:send(orbit_jac[coord], true) end
+end

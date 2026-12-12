@@ -248,6 +248,9 @@ class ClosedOrbitEngine(Protocol):
     def set_warm_start(self, key: str) -> None:
         """Start the next closed-orbit search from the last orbit solved under ``key``."""
 
+    def scale_globals(self, scaled: Sequence[tuple[str, float, float, str]]) -> None:
+        """Calibration fits: set each global ``name`` to ``kick * (gain + knob)``, following the knob."""
+
     def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
         """``None`` when the closed orbit is lost.
 
@@ -287,6 +290,8 @@ class Backend(Protocol):
 
     TrackingEngine: type[TrackingEngine]
     ClosedOrbitEngine: type[ClosedOrbitEngine]
+    #: ``TrackingEngine.second_order`` exists (the true uncertainty Hessian).
+    SECOND_DERIVATIVES: bool
 
     def open_model(
         self,
@@ -297,11 +302,16 @@ class Backend(Protocol):
         b2_errors: Path | None = None,
         bad_bpms: list[str] | None = None,
         debug: bool = False,
-        mad_logfile: Path | None = None,
+        engine_logfile: Path | None = None,
         anchor_mode: str | None = None,
         anchor_markers: Sequence[str] = (),
     ) -> Model:
-        """Load ``accelerator``, create its knobs over ``magnet_range`` and return the model."""
+        """Load ``accelerator``, create its knobs over ``magnet_range`` and return the model.
+
+        ``debug`` is the one debugging switch of every backend: a backend with a process of its
+        own (MAD-NG) puts it in debug mode, one without (xtrack) does nothing extra; the Python
+        diagnostics follow the log level. ``engine_logfile`` is that process's output file.
+        """
 
     def closed_orbit_table(
         self,

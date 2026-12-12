@@ -7,7 +7,6 @@ import pytest
 from accelmo.machine.accelerators.magnet_grouping import (
     collapse_psb_grouped_quadrupole_knobs,
     expand_psb_grouped_quadrupole_knobs,
-    normalise_lhcbend_magnets,
 )
 
 
@@ -69,42 +68,6 @@ def test_psb_grouped_qfo_value_can_expand_from_the_native_knob_name() -> None:
         "br.qfo22.tilt": -3e-3,
         "BR.QDE11.dk1l": 1e-4,
     }
-
-
-def test_lhc_sbends_are_grouped_with_length_weighted_average() -> None:
-    strengths = {
-        "MB.A12L1.B1.dk0l": 1.0,
-        "MB.B12L1.B1.dk0l": 3.0,
-    }
-    lengths = {
-        "MB.A12L1.B1.dk0l": 1.0,
-        "MB.B12L1.B1.dk0l": 3.0,
-    }
-
-    assert normalise_lhcbend_magnets(strengths, lengths) == {"MB.12L1.B1.dk0l": pytest.approx(2.5)}
-
-
-def test_lhc_rbends_are_separated_by_strength_sign() -> None:
-    strengths = {
-        "MBR.A12L1.TRIM.dk0l": 1.0,
-        "MBR.B12L1.TRIM.dk0l": -2.0,
-        "MBR.C12L1.TRIM.dk0l": 3.0,
-    }
-    lengths = dict.fromkeys(strengths, 1.0)
-
-    assert normalise_lhcbend_magnets(strengths, lengths) == {
-        "MBR.12L1.TRIM_p.dk0l": pytest.approx(2.0),
-        "MBR.12L1.TRIM_n.dk0l": pytest.approx(-2.0),
-    }
-
-
-def test_lhc_unmatched_magnet_strengths_are_preserved() -> None:
-    strengths = {
-        "MQ.12L1.dk1l": 0.25,
-        "UNMATCHED.BEND.dk0l": -0.5,
-    }
-
-    assert normalise_lhcbend_magnets(strengths, {}) == strengths
 
 
 def test_psb_differential_cell_tilt_expands_with_opposite_qde_sign() -> None:

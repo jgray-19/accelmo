@@ -70,14 +70,17 @@ The engine protocols are specified in :doc:`backends`.
    accelmo.backend
    accelmo.backend.protocol
    accelmo.backend.madng
-   accelmo.backend.madng.interface
+   accelmo.backend.madng.session
+   accelmo.backend.madng.sequence_edits
    accelmo.backend.madng.engines
-   accelmo.backend.madng.accelerator_hooks
    accelmo.backend.madng.machine_state
    accelmo.backend.madng.scripts
    accelmo.backend.xtrack
    accelmo.backend.xtrack.engines
    accelmo.backend.xtrack.model
+   accelmo.backend.xtrack.sequence
+   accelmo.backend.xtrack.ac_kickers
+   accelmo.backend.xtrack.zero_field
 
 
 Closed-Orbit Fitting (POCO)

@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
     import xtrack as xt
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 
 def _load_mad_twiss_for_tracking(
@@ -439,7 +439,7 @@ def _build_energy_optimisation_case(
 
     accel = loaded_interface.accelerator.copy_with(optimise_energy=True)
     output_config = OutputConfig(
-        mad_logfile=tmp_path / mad_log_name,
+        engine_logfile=tmp_path / mad_log_name,
         write_run_log=False,
     )
     ctrl = ArcByArcFitter(

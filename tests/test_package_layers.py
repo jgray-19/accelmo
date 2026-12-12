@@ -62,6 +62,9 @@ BACKEND_LIBRARIES = {
 #: Name-table imports of backend libraries allowed anywhere (constants, no model code).
 SHARED_NAME_TABLES = {
     ("pymadng_utils.mad.accelerator_mad_interface", "MAGNET_STRENGTH_SUFFIXES"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MAX_MULTIPOLE"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MULTIPOLE_ATTRS"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MultipoleInfo"),
     ("pymadng_utils.mad.ac_kickers", "AC_KICKERS"),
     ("pymadng_utils.mad.ac_kickers", "KICKER_SPECS"),
 }

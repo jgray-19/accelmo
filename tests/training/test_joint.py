@@ -25,7 +25,7 @@ from .test_closed_orbit_machine_state import STATES, _orbit, _quad_globals, _tru
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
 

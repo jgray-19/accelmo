@@ -9,6 +9,7 @@ from pymadng_utils.accelerators.psb import PSB as BasePSB  # noqa: N811
 from accelmo.machine.accelerators.base import (
     MISALIGNMENT_ATTRS,
     Accelerator,
+    KnobGroupRule,
     MagnetFamily,
 )
 from accelmo.machine.accelerators.magnet_grouping import (
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 
 PSB_FLAT_BOTTOM_KINETIC_ENERGY_GEV = 0.160
+#: Quadrupole attributes shared by the two QFO of a cell under ``group_quadrupoles_by_cell``.
+CELL_GROUPED_QUAD_ATTRS = frozenset({"k1", "k0s", "k1s", "dx", "dy", "dz", "tilt"})
 
 
 class PSB(BasePSB, Accelerator):
@@ -87,6 +90,8 @@ class PSB(BasePSB, Accelerator):
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
         acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
+        quadrupole_fringe: bool = True,
+        dipole_fshift: bool = True,
     ):
         """Initialise PSB accelerator for a specific ring.
 
@@ -112,12 +117,16 @@ class PSB(BasePSB, Accelerator):
             kinetic_energy=kinetic_energy,
             bpm_pattern=bpm_pattern or self.BPM_PATTERN_TEMPLATE.format(ring=ring),
             particle=particle,
+        )
+        self.configure_fit(
             errors=errors,
             misalignments=misalignments,
             optimise_energy=optimise_energy,
             custom_knobs_to_optimise=custom_knobs_to_optimise,
             backend=backend,
             acd_drive_tunes=acd_drive_tunes,
+            quadrupole_fringe=quadrupole_fringe,
+            dipole_fshift=dipole_fshift,
         )
         self.group_quadrupoles_by_cell = bool(group_quadrupoles_by_cell)
         self.differential_cell_tilt = bool(differential_cell_tilt)
@@ -141,9 +150,39 @@ class PSB(BasePSB, Accelerator):
             "differential_cell_dy": self.differential_cell_dy,
             "group_bends_by_cell": self.group_bends_by_cell,
             "acd_drive_tunes": self.acd_drive_tunes,
+            "quadrupole_fringe": self.quadrupole_fringe,
+            "dipole_fshift": self.dipole_fshift,
             **self.selection_kwargs(),
         }
         return PSB(**{**kwargs, **overrides})
+
+    def knob_group_rules(self) -> tuple[KnobGroupRule, ...]:
+        """Cell grouping: QFO<c>1/2 share a knob; differential knobs move QDE<c> by -v."""
+        rules = []
+        if self.group_bends_by_cell:
+            rules.append(
+                KnobGroupRule("sbend", frozenset({"k0"}), r"^(BR%.BHZ)(%d+)%d$", "%1CELL%2")
+            )
+        if self.group_quadrupoles_by_cell:
+            differential = frozenset(
+                attr
+                for attr, on in (
+                    ("tilt", self.differential_cell_tilt),
+                    ("dy", self.differential_cell_dy),
+                )
+                if on
+            )
+            rules += [
+                KnobGroupRule("quadrupole", differential, r"^BR%.QFO(%d+)%d$", "BR.QCELL%1"),
+                KnobGroupRule("quadrupole", differential, r"^BR%.QDE(%d+)$", "BR.QCELL%1", -1.0),
+                KnobGroupRule(
+                    "quadrupole",
+                    CELL_GROUPED_QUAD_ATTRS - differential,
+                    r"^(BR%.QFO)(%d+)(%d)$",
+                    "%1CELL%2",
+                ),
+            ]
+        return tuple(rule for rule in rules if rule.attributes)
 
     def format_result_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
         """Return physical PSB knob values, expanding cell-grouped QFO knobs."""

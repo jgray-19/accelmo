@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import tfs
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC
 from tests.mad.helpers import (
     check_interface_basic_init,

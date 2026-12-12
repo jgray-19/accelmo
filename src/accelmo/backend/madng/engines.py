@@ -16,35 +16,20 @@ from pymadng_utils.mad.ac_kickers import (
     shift_ac_kicker_phase,
 )
 
-from accelmo.backend.madng.accelerator_hooks import track_methods
-from accelmo.backend.madng.interface import MadInterface
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
-    CLOSED_TWISS_INIT,
-    CLOSURE_SEND,
-    HESSIAN_TRACK_METHOD,
-    KNOBS_TO_PLAIN,
-    KNOBS_TO_TPSA,
+    CLOSED_ORBIT_SCRIPT,
     PARTICLE_MAPS,
-    PLAIN_DAMAP,
     PYTHON_IN_MAD,
+    REMOVE_ZERO_FIELD,
     SCALE_GLOBALS,
     SECOND_ORDER,
     SECOND_ORDER_REBUILD,
-    SET_KNOBS_PLAIN,
-    SET_KNOBS_TPSA,
-    TRACK_BATCH,
-    build_plain_init_script,
-    build_plain_track_script,
-    build_track_speedup_script,
-    build_tracking_init_script,
-    build_tracking_preflight_script,
-    build_tracking_script,
-    build_validation_init_script,
-    build_validation_script,
-    build_zero_field_removal_script,
-    dump_debug_script,
+    TRACK_METHOD,
+    TRACKING,
+    TRACKING_OBSERVABLES,
 )
+from accelmo.backend.madng.session import MadInterface
 from accelmo.backend.protocol import ClosedSolution, SecondOrderBlocks, TrackResult
 
 if TYPE_CHECKING:
@@ -53,7 +38,7 @@ if TYPE_CHECKING:
 
     from pymadng import MAD
 
-    from accelmo.backend.protocol import TrackGeometry, TrackRequest
+    from accelmo.backend.protocol import TrackRequest
     from accelmo.fitting.worker import WorkerConfig
     from accelmo.machine.accelerators import Accelerator
     from accelmo.machine.machine_state import MachineState
@@ -64,82 +49,8 @@ LOGGER = logging.getLogger(__name__)
 END_MARKER = "$end"
 #: MAD-NG turn counter at the first AC-kicker pass, forward and backward.
 FIRST_AC_TURN = 1
-
-
-class _MadngSession:
-    """The worker's MAD-NG model: sequence, observed BPMs, knobs, cycled start."""
-
-    def __init__(
-        self,
-        config: WorkerConfig,
-        init_knobs: Mapping[str, float],
-        logfile: Path | None,
-        geometry: TrackGeometry | None = None,
-    ) -> None:
-        """``geometry`` is the tracked segment; without it the whole ring is observed, uncycled."""
-        iface = MadInterface(
-            accelerator=config.accelerator,
-            magnet_range=config.magnet_range,
-            bpm_range="$start/$end" if geometry is None else geometry.bpm_range,
-            machine_state=config.machine_state,
-            b2_errors=config.b2_errors,
-            initial_model_values=dict(init_knobs),
-            bad_bpms=config.bad_bpms,
-            debug=config.debug,
-            mad_logfile=logfile,
-            py_name=PYTHON_IN_MAD,
-            tracking_anchor_mode=None if geometry is None else geometry.anchor_mode,
-            tracking_anchor_markers=None if geometry is None else list(geometry.anchor_sources),
-            # Tracking workers read the anchor markers from the data; they never observe them.
-            observe_anchor_markers=geometry is None,
-            create_knobs=True,
-        )
-        # One contiguous segment from this worker's start.
-        if geometry is not None:
-            iface.cycle_to_start(geometry.cycle_target)
-        self.iface = iface
-        self.mad: MAD = iface.mad
-        #: Every knob this process created, ``pt`` last when the energy is fitted.
-        self.knob_names: list[str] = list(iface.knob_names)
-        self._settable = set(self.knob_names)
-        missing = self._settable - set(init_knobs)
-        if missing:
-            raise ValueError(
-                f"{len(missing)} MAD knobs have no initial value, e.g. {sorted(missing)[:5]}"
-            )
-        mad = self.mad
-        mad["knob_names"] = self.knob_names
-        # Without a tracking range (kicker mode) MAD tracks the full cycled ring and
-        # observes every monitor, including the one wrapping past the start marker.
-        full_ring = geometry is not None and geometry.tracking_range is None
-        self.nbpms = len(iface.all_bpms) if full_ring else iface.nbpms
-        mad["nbpms"] = self.nbpms
-        mad["sdir"] = 1 if geometry is None else geometry.sdir
-        mad.import_module("MAD", "damap", "matrix", "vector")
-        mad.import_module("MAD.utility", "tblcat")
-
-    def set_knobs(self, knobs: Mapping[str, float], *, plain: bool) -> None:
-        """Set this process's knobs; ``plain`` assigns numbers instead of the TPSA constant part."""
-        names = [name for name in knobs if name != "pt" and name in self._settable]
-        if names:
-            self.mad["set_names"] = names
-            self.mad.send(SET_KNOBS_PLAIN if plain else SET_KNOBS_TPSA)
-            self.mad.send(np.array([[knobs[name]] for name in names], dtype=np.float64))
-
-    def fitted_knobs_without_pt(self) -> list[str]:
-        """``pt`` is applied per particle or pinned on the map, never a sequence knob."""
-        names = [name for name in self.mad["knob_names"] if name != "pt"]
-        self.mad["knob_names"] = names
-        return names
-
-    def create_base_damap(self, knob_order: int = 1) -> None:
-        self.mad.send(
-            f"da_x0_base = damap{{nv=6, np=#knob_names, "
-            f"mo={knob_order}, po={knob_order}, to={knob_order}, pn=knob_names}}"
-        )
-
-    def close(self) -> None:
-        self.mad.send("shush()")
+#: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
+SECOND_DERIVATIVES = True
 
 
 class TrackingEngine:
@@ -156,33 +67,37 @@ class TrackingEngine:
     ) -> None:
         self.plan = plan
         self.worker_id = worker_id
-        self.session = _MadngSession(config, init_knobs, logfile, plan.geometry)
+        self.session = MadInterface.for_worker(config, init_knobs, logfile, plan.geometry)
         self.knob_names = self.session.knob_names
-        self.nbpms = self.session.nbpms
+        self.nbpms = self.session.worker_nbpms
         mad = self.session.mad
         accelerator = config.accelerator
         mad["batch_size"] = plan.batch_size
         mad["num_batches"] = plan.num_batches
         mad["optimise_energy"] = accelerator.optimise_energy
-        mad["tracking_range"] = plan.geometry.tracking_range
+        mad["tracking_range"] = (
+            False if plan.geometry.tracking_range is None else plan.geometry.tracking_range
+        )
+        mad["track_method"] = TRACK_METHOD
+        if set(plan.observables) - set(TRACKING_OBSERVABLES) or not plan.observables:
+            raise ValueError(f"Unsupported tracking observables: {plan.observables}")
+        mad["observables"] = list(plan.observables)
         mad["n_run_turns"] = plan.geometry.n_turns
-        mad["closure_marker"] = plan.geometry.closure_marker or False
+        mad["closure_marker"] = (
+            False if plan.geometry.closure_marker is None else plan.geometry.closure_marker
+        )
         if accelerator.has_ac_kickers:
             freqs = accelerator.ac_kicker_freqs(plan.file_index)
-            assert freqs is not None
             volt_knobs = accelerator.ac_kicker_volt_knobs(plan.file_index)
             if volt_knobs is not None:
-                bind_ac_kicker_volts(mad, volt_knobs)  # ty: ignore[invalid-argument-type]
+                bind_ac_kicker_volts(mad, volt_knobs)
             # Backward MAD turn t acts as forward turn 2 FIRST_AC_TURN - t (phase reversed).
             sdir = plan.geometry.sdir
             set_ac_kicker_freqs(mad, (sdir * freqs[0], sdir * freqs[1]))
             self.set_turn_offset(plan.turn_offset)
-        self._install_knob_parameters(accelerator)
-        self._build_scripts(config)
-        self._save_start = False
+        self._install_knob_parameters()
         #: Knobs are plain numbers (after :meth:`track_plain`) until the next TPSA call.
         self._plain = False
-        self._plain_ready = False
 
     def set_turn_offset(self, turn_offset: int) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_turn_offset`."""
@@ -190,61 +105,26 @@ class TrackingEngine:
         shift = -(turn_offset + 2 * FIRST_AC_TURN) if backward else turn_offset
         shift_ac_kicker_phase(self.session.mad, shift)
 
-    def _install_knob_parameters(self, accelerator: Accelerator) -> None:
+    def _install_knob_parameters(self) -> None:
         """Knobs as TPSA parameters; a validation engine tracks numbers only."""
         mad = self.session.mad
+        mad["derivatives"] = not self.plan.validation
         if self.plan.validation:
-            mad.send(f"da_x0_base = {PLAIN_DAMAP}")
+            mad.send("da_x0_base = damap{nv=6, np=0, mo=1, po=1}")
             return
         self.session.fitted_knobs_without_pt()
         self.session.create_base_damap(knob_order=1)
-        mad.send("""
-knob_monomials = {}
-for i,param in ipairs(knob_names) do
-    loaded_sequence[param] = loaded_sequence[param] + da_x0_base[param]
-    knob_monomials[param] = string.rep("0", 6 + i - 1) .. "1"
-end
-""")
-        mad.send(build_track_speedup_script(track_methods(accelerator)))
-
-    def _build_scripts(self, config: WorkerConfig) -> None:
-        observables = self.plan.observables
-        if self.plan.validation:
-            self._init_script = build_validation_init_script(observables)
-            self._track_script = build_validation_script(observables)
-            self._start_track_script = self._track_script
-            return
-        self._init_script = build_tracking_init_script(
-            observables,
-            start_on_first_turn=self.plan.geometry.initial_condition_marker is not None,
-        )
-        self._track_script = build_tracking_script(observables)
-        self._start_track_script = build_tracking_script(
-            observables, include_start_derivatives=True
-        )
-        self._plain_init_script = build_plain_init_script(observables)
-        self._plain_track_script = build_plain_track_script(observables)
-        for name, text in (
-            ("run_track_init", self._init_script),
-            ("run_track", self._track_script),
-            ("run_track_uncertainty", self._start_track_script),
-        ):
-            dump_debug_script(
-                name,
-                text,
-                debug=config.debug,
-                mad_logfile=config.mad_logfile,
-                worker_id=self.worker_id,
-            )
+        mad.send("knob_map = da_x0_base\nknobs_to_param()")
+        mad.send(REMOVE_ZERO_FIELD.read_text())
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_knobs`."""
         self._ensure_tpsa()
-        self.session.set_knobs(knobs, plain=self.plan.validation)
+        self.session.set_worker_knobs(knobs, plain=self.plan.validation)
 
     def _ensure_tpsa(self) -> None:
         if self._plain:
-            self.session.mad.send(KNOBS_TO_TPSA)
+            self.session.mad.send("knobs_to_param()")
             self._plain = False
 
     def load_particles(
@@ -258,10 +138,7 @@ init_pts = python:recv()
 """)
         mad.send(init_coords).send(init_pts)
         mad.send(PARTICLE_MAPS.read_text())
-        mad.send(TRACK_BATCH.read_text())
-        mad.send(self._init_script)
-        if self.plan.geometry.closure_marker:
-            mad.send(CLOSURE_SEND)
+        mad.send(TRACKING.read_text())
 
     def set_pts(self, pt: float, first_batch: int, last_batch: int) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_pts`."""
@@ -304,13 +181,8 @@ end
         """See :meth:`accelmo.backend.protocol.TrackingEngine.preflight`."""
         self._ensure_tpsa()
         mad = self.session.mad
-        mad.send(build_tracking_preflight_script())
+        mad.send("preflight()")
         return mad.recv()
-
-    def _set_save_start(self, enabled: bool) -> None:
-        if enabled != self._save_start:
-            self.session.mad.send(f"save_start_derivatives = {'true' if enabled else 'false'}")
-            self._save_start = enabled
 
     def track(self, batch: int, *, start_derivatives: bool) -> TrackResult:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.track`."""
@@ -319,10 +191,9 @@ end
         observables = self.plan.observables
         mad.send(f"batch = {batch + 1}")
         if self.plan.validation:
-            mad.send(self._track_script)
+            mad.send("track_validation()")
             return TrackResult(self._recv_observables())
-        self._set_save_start(start_derivatives)
-        mad.send(self._start_track_script if start_derivatives else self._track_script)
+        mad.send(f"track_derivatives({'true' if start_derivatives else 'false'})")
         loss_info: dict = mad.recv()
         obs = self._recv_observables()
         # MAD stores (points, knobs) rows; the result is (particles, knobs, points).
@@ -349,13 +220,10 @@ end
         """See :meth:`accelmo.backend.protocol.TrackingEngine.track_plain`."""
         mad = self.session.mad
         if not self._plain:
-            if not self._plain_ready:
-                mad.send(self._plain_init_script)
-                self._plain_ready = True
-            mad.send(KNOBS_TO_PLAIN)
+            mad.send("knobs_to_plain()")
             self._plain = True
         mad.send(f"batch = {batch + 1}")
-        mad.send(self._plain_track_script)
+        mad.send("track_plain()")
         loss_info: dict = mad.recv()
         obs = self._recv_observables()
         result = TrackResult(
@@ -377,9 +245,7 @@ end
         self._ensure_tpsa()
         mad = self.session.mad
         observables = self.plan.observables
-        mad["observables"] = list(observables)
         mad.send(f"batch = {batch + 1}")
-        mad["hessian_method"] = HESSIAN_TRACK_METHOD
         mad.send(SECOND_ORDER.read_text())
         for observable in observables:
             mad.send(np.ascontiguousarray(weighted_residuals[observable], dtype=np.float64))
@@ -390,7 +256,7 @@ end
 
     def close(self) -> None:
         """Close the MAD-NG process."""
-        self.session.close()
+        self.session.silence()
 
 
 def read_orbit_only(mad: MAD, n_coords: int, n_knobs: int):
@@ -419,7 +285,7 @@ class ClosedOrbitEngine:
     """Parametric closed orbit (``cofind`` + one ``track``) or closed twiss in MAD-NG.
 
     Optical functions and their knob derivatives come from twiss's ``trkopt`` columns; the
-    orbit coordinates from the saved map (``run_closed_twiss_init.mad``). With ``extra_knobs``
+    orbit coordinates from the saved map (``mad_scripts/closed_orbit``). With ``extra_knobs``
     (calibration fits) those zero-valued knobs follow the magnet knobs and ``pt`` is never fitted.
     """
 
@@ -436,10 +302,10 @@ class ClosedOrbitEngine:
         observe_end: bool = False,
     ) -> None:
         del worker_id
-        self.session = _MadngSession(config, init_knobs, logfile)
+        self.session = MadInterface.for_worker(config, init_knobs, logfile)
         mad = self.session.mad
         if observe_end:
-            self.session.iface.observe_element(END_MARKER, unobserve_first=False)
+            self.session.observe_element(END_MARKER, unobserve_first=False)
         self.optics_names = list(optics_names)
         self.orbit_coords = list(orbit_coords)
         #: ``pt`` is fitted (as a parameter after the knobs) when MAD created it as a knob.
@@ -459,9 +325,9 @@ class ClosedOrbitEngine:
         ]
         mad["optics_columns"] = self._value_columns + self._derivative_columns
         mad["orbit_coords"] = self.orbit_coords
-        mad.send(CLOSED_TWISS_INIT.read_text())
+        mad.send(CLOSED_ORBIT_SCRIPT)
         mad["orbit_method"] = config.accelerator.CLOSED_ORBIT_METHOD
-        mad.send(build_zero_field_removal_script())
+        mad.send(REMOVE_ZERO_FIELD.read_text())
         self._solver = "compute_closed_twiss()" if self.optics_names else "compute_closed_orbit()"
         #: Knobs are plain numbers (after a ``jacobian=False`` solve) until the next full solve.
         self._plain = False
@@ -469,7 +335,7 @@ class ClosedOrbitEngine:
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_knobs`."""
-        self.session.set_knobs(knobs, plain=self._plain)
+        self.session.set_worker_knobs(knobs, plain=self._plain)
 
     def get_vars(self, names: Sequence[str]) -> dict[str, float]:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.get_vars`."""
@@ -556,7 +422,7 @@ class ClosedOrbitEngine:
 
     def close(self) -> None:
         """Close the MAD-NG process."""
-        self.session.close()
+        self.session.silence()
 
     def scale_globals(self, scaled: Sequence[tuple[str, float, float, str]]) -> None:
         """Set each global ``name`` to the deferred ``kick * (gain + knob)``, so it follows the knob."""
@@ -577,7 +443,7 @@ def open_model(
     b2_errors: Path | None = None,
     bad_bpms: list[str] | None = None,
     debug: bool = False,
-    mad_logfile: Path | None = None,
+    engine_logfile: Path | None = None,
     anchor_mode: str | None = None,
     anchor_markers: Sequence[str] = (),
 ) -> MadInterface:
@@ -589,7 +455,7 @@ def open_model(
         b2_errors=b2_errors,
         bad_bpms=bad_bpms,
         debug=debug,
-        mad_logfile=mad_logfile,
+        engine_logfile=engine_logfile,
         tracking_anchor_mode=anchor_mode,
         tracking_anchor_markers=list(anchor_markers),
         create_knobs=True,

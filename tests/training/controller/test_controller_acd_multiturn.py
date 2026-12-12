@@ -30,7 +30,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
     from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 
 pytest.importorskip("xtrack_tools")
@@ -139,7 +139,7 @@ def _build(
             ),
             initial_knob_strengths={**strengths, **start},
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad.log",
+                engine_logfile=tmp_path / "mad.log",
                 write_run_log=False,
                 include_uncertainty=not track_backward,
             ),
@@ -382,7 +382,8 @@ def test_acd_multiturn_windows_sharing_a_worker_match_one_worker_each(
     knobs = {name: 0.9 * value for name, value in _truth_acd_knobs().items()}
     points, workers = [], []
     track = _generate(loaded_psb_interface, tmp_path / "acd_multiturn.parquet")
-    for cpus in (64, 2):
+    available = len(os.sched_getaffinity(0))
+    for cpus in (available, 2):
         with _cpus(cpus):
             ctrl, _ = _build(
                 tmp_path,
@@ -407,7 +408,7 @@ def test_acd_multiturn_windows_sharing_a_worker_match_one_worker_each(
         k = len(knobs)
         index = np.r_[np.arange(k), (k + 4 * order[:, None] + np.arange(4)).ravel()]
         points.append((point.loss, trial, point.grad[index], point.hessian[np.ix_(index, index)]))
-    assert workers == [10, 2]
+    assert workers == [min(available, 10), 2]
     (loss, trial, grad, hessian), (loss2, trial2, grad2, hessian2) = points
     assert loss2 == pytest.approx(loss, rel=1e-12)
     assert trial2 == pytest.approx(trial, rel=1e-12)

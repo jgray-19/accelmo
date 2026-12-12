@@ -1,0 +1,30 @@
+-- Compute the parametric closed twiss. cofind can fail (lose the particle) when
+-- the knobs are driven into an unstable region; report success so the worker can
+-- flag the step as recoverable instead of using a stale/NaN table.
+--
+-- coupling=true is required for betx/bety/alfx/alfy: without it those columns
+-- are unavailable, and the uncoupled Ripken beta11/beta22/alfa11/alfa22 are
+-- blind to skew/roll knobs by construction (a coupling error does not move them
+-- at first order), so they carry no leverage on those knobs regardless of any
+-- fit weight. There is no equivalent physical-plane column for phase advance --
+-- MAD-NG's optical-function names only offer mu/dmu with a mode-index suffix
+-- (mu1/mu2/mu3), no mux/muy -- so mu1/mu2 stay mode-indexed and the same
+-- blind-to-roll limitation applies to the phase-advance observable.
+function compute_closed_twiss()
+    -- Capture into a local first: when twiss fails it returns nil, and reading
+    -- an undeclared/nil global closed_tbl would trip MAD-NG's strict-mode warning.
+    reset_orbit()
+    orbit_names = {}
+    local tws = twiss{
+        sequence = loaded_sequence,
+        observe  = 1,
+        X0       = x0map,
+        trkopt   = optics_columns,
+        method   = orbit_method,
+        coupling = true,
+        atexit   = #orbit_coords > 0 and save_orbit_jac or nil,
+    }
+    closed_tbl = tws
+    local ok = tws ~= nil and (tws.lost == nil or tws.lost == 0) and (#orbit_coords == 0 or orbit_n == nbpms)
+    python:send(ok and true or false, true)
+end

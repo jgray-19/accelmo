@@ -9,8 +9,9 @@ import numpy as np
 import xtrack as xt
 
 from accelmo.backend.protocol import TrackResult
+from accelmo.backend.xtrack.ac_kickers import AC_FIRST_TURN
 from accelmo.backend.xtrack.closed_orbit import COORD_INDEX
-from accelmo.backend.xtrack.model import AC_FIRST_TURN, XtrackModel
+from accelmo.backend.xtrack.model import XtrackModel
 from accelmo.backend.xtrack.starts import ParticleStarts
 
 if TYPE_CHECKING:
@@ -61,7 +62,6 @@ class PlainTrackingEngine(ParticleStarts):
         accelerator = config.accelerator
         if accelerator.has_ac_kickers:
             self.freqs = accelerator.ac_kicker_freqs(plan.file_index)
-            assert self.freqs is not None
             self.set_turn_offset(plan.turn_offset)
         missing = set(self.model.knob_names) - set(init_knobs)
         if missing:

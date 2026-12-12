@@ -72,7 +72,7 @@ class WorkerRuntime:
     num_workers: int
 
     # Level of each worker's own log file; WARNING and above also reach the main process.
-    logging_level: int = field(default=logging.DEBUG)
+    logging_level: int = field(default=logging.INFO)
 
     # BLAS/LAPACK threads per worker process. Every worker does dense linear algebra
     # (e.g. the Gauss-Newton Hessian) while the other workers do the same, so the

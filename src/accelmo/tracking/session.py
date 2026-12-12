@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from accelmo.backend import get_backend
 from accelmo.config import UNCERTAINTY_HESSIANS
 from accelmo.fitting.bpm_readout import NO_READOUT, ReadoutLayout, without_bpm_readout
 from accelmo.fitting.pool import WorkerPool
@@ -355,8 +356,8 @@ class TrackingSession:
     def _true_hessian_blocker(self) -> str | None:
         """Why the true Hessian cannot run on these workers, or ``None``."""
         backend = self.payload_builder.accelerator.backend
-        if backend == "xtrack":
-            return "the xtrack backend has no second derivatives"
+        if not get_backend(backend).SECOND_DERIVATIVES:
+            return f"the {backend} backend has no second derivatives"
         return second_order_blocker(self.training, self.n_mad_knobs, self.tracking_data.num_batches)
 
     def terminate(self) -> None:

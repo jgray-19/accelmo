@@ -1,0 +1,182 @@
+-- Tracking of one batch of maps (one per particle) with the observables in ``observables``.
+-- Globals from Python: batch_size, num_batches, batch (1-based), nbpms, n_run_turns, sdir,
+-- tracking_range (false = whole ring), track_method, optimise_energy, closure_marker (false = none), observables,
+-- derivatives (allocate knob derivatives), da_x0_c (per-batch maps), knob_names.
+-- Results: res[o][i] (points), res_dk[o][i] (points x knobs[, pt]), res_dc0[o][i] (4 x points).
+local _C in MAD
+local matrix, vector in MAD
+
+num_knobs = #knob_names
+local width = optimise_energy and (num_knobs + 1) or num_knobs
+local npoints = nbpms * n_run_turns
+save_start_derivatives = false  -- start-coordinate derivatives are only needed for the uncertainty
+da_plain_base = damap{nv=6, np=0, mo=1, po=1}
+
+res, res_dk, res_dc0 = {}, {}, {}
+for _, o in ipairs(observables) do
+    res[o], res_dk[o], res_dc0[o] = table.new(batch_size, 0), table.new(batch_size, 0), table.new(batch_size, 0)
+    for i=1,batch_size do
+        res[o][i] = vector(npoints)
+        if derivatives then
+            res_dk[o][i] = matrix(npoints, width)
+            res_dc0[o][i] = matrix(4, npoints)
+        end
+    end
+end
+
+-- An element is an observation point on its exit slice when it is flagged observed. Every
+-- callback (saving, preflight, second order) uses this gate, so their counts cannot drift apart.
+function is_observation_point(elm, slc)
+    return slc == -4 and elm:is_observed()
+end
+
+function track_batch(atexit_fn, x0, method)
+    local _, mflw = track {
+        sequence=loaded_sequence,
+        X0=x0,
+        nturn=n_run_turns,
+        save=false,
+        atexit=atexit_fn,
+        range=tracking_range or nil,
+        dir=sdir,
+        aperture={kind='circle', 100},
+        method=method,
+    }
+    return mflw
+end
+
+-- Copy every particle's map at the first pass of closure_marker.
+local function capture_closure(elm, mflw, slc)
+    if closure_marker and slc == -4 and not closure_early and elm.name == closure_marker then
+        closure_early = table.new(batch_size, 0)
+        for i=1,batch_size do closure_early[i] = mflw[i]:copy() end
+    end
+end
+
+store_derivatives = false
+observe_count = 1
+function save_data(elm, mflw, _, slc)
+    capture_closure(elm, mflw, slc)
+    if not is_observation_point(elm, slc) then return end
+    local row = (observe_count - 1) * width
+    for i=1,batch_size do
+        for _, o in ipairs(observables) do
+            local m = mflw[i][o]
+            res[o][i]:seti(observe_count, m:get0())
+            if store_derivatives then
+                if num_knobs > 0 then
+                    _C.mad_tpsa_getv(m, 7, num_knobs, res_dk[o][i]._dat + row)
+                end
+                if optimise_energy then res_dk[o][i]._dat[row + num_knobs] = m:get(7) end
+                if save_start_derivatives then
+                    for c=1,4 do res_dc0[o][i]:set(c, observe_count, m:get(c + 1)) end
+                end
+            end
+        end
+    end
+    observe_count = observe_count + 1
+end
+
+local function reset()
+    observe_count = 1
+    closure_early = nil
+    for i=1,batch_size do
+        for _, o in ipairs(observables) do res[o][i]:zeros() end
+    end
+end
+
+-- {n_lost, n_total} of the flow mflw just tracked.
+local function send_lost(mflw)
+    local n_lost = 0
+    for i=1,batch_size do
+        if mflw[i] and mflw[i].status == 'lost' then n_lost = n_lost + 1 end
+    end
+    python:send({n_lost=n_lost, n_total=batch_size}, true)
+end
+
+-- x, px, y, py at the captured pass and at the end of the track, (particles, 8); with
+-- ``with_derivatives`` also their knob (and pt) and start derivatives.
+local function send_closure(mflw, with_derivatives)
+    local vals = matrix(batch_size, 8)
+    local dk = with_derivatives and matrix(8 * batch_size, width) or nil
+    local dc0 = with_derivatives and matrix(8 * batch_size, 4) or nil
+    for i=1,batch_size do
+        for s, m in ipairs {closure_early[i], mflw[i]} do
+            for c, o in ipairs {'x', 'px', 'y', 'py'} do
+                local col = 4 * (s - 1) + c
+                vals:set(i, col, m[o]:get0())
+                if with_derivatives then
+                    local row = 8 * (i - 1) + col
+                    if num_knobs > 0 then
+                        _C.mad_tpsa_getv(m[o], 7, num_knobs, dk._dat + (row - 1) * width)
+                    end
+                    if optimise_energy then dk._dat[(row - 1) * width + num_knobs] = m[o]:get(7) end
+                    for d=1,4 do dc0:set(row, d, m[o]:get(d + 1)) end
+                end
+            end
+        end
+    end
+    closure_early = nil
+    python:send(vals, true)
+    if with_derivatives then
+        python:send(dk, true)
+        python:send(dc0, true)
+    end
+end
+
+local function send_results(mflw, with_derivatives, start_derivatives)
+    for _, o in ipairs(observables) do python:send(res[o], true) end
+    if with_derivatives then
+        for _, o in ipairs(observables) do python:send(res_dk[o], true) end
+        if start_derivatives then
+            for _, o in ipairs(observables) do python:send(res_dc0[o], true) end
+        end
+    end
+    if closure_marker and mflw then send_closure(mflw, with_derivatives) end
+end
+
+-- Track batch ``batch`` with TPSA maps; sends lost counts, observables, knob (and start) derivatives.
+function track_derivatives(start_derivatives)
+    store_derivatives, save_start_derivatives = true, start_derivatives
+    reset()
+    local mflw = track_batch(save_data, da_x0_c[batch], track_method)
+    send_lost(mflw)
+    send_results(mflw, true, start_derivatives)
+end
+
+-- Track batch ``batch`` without knob parameters (plain numbers); sends the observables only.
+function track_validation()
+    store_derivatives = false
+    reset()
+    track_batch(save_data, da_x0_c[batch], track_method)
+    send_results(nil, false, false)
+end
+
+-- Loss-only: parameter-free maps at the current starts of the batch's TPSA maps.
+function track_plain()
+    store_derivatives = false
+    local da_plain_c = table.new(batch_size, 0)
+    for i=1,batch_size do
+        local m = da_x0_c[batch][i]
+        da_plain_c[i] = da_plain_base:copy()
+        da_plain_c[i]:set0({m.x:get0(), m.px:get0(), m.y:get0(), m.py:get0(), m.t:get0(), m.pt:get0()})
+    end
+    reset()
+    local mflw = track_batch(save_data, da_plain_c, track_method)
+    send_lost(mflw)
+    send_results(mflw, false, false)
+end
+
+-- One-particle dry run: points observed against the expected nbpms * n_run_turns.
+function preflight()
+    local observed = 0
+    local function count(elm, mflw, _, slc)
+        if is_observation_point(elm, slc) then observed = observed + 1 end
+    end
+    local mflw = track_batch(count, da_x0_c[1][1], track_method)
+    python:send({
+        observed=observed,
+        expected=nbpms * n_run_turns,
+        lost=(mflw[1] and mflw[1].status == 'lost') or false,
+    }, true)
+end

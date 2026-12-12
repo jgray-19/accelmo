@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import PSB
 
 if TYPE_CHECKING:

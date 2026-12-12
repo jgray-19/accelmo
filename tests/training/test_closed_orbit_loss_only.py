@@ -43,7 +43,9 @@ MAX_ITERATIONS = 8
 
 
 def _accelerator(seq_psb: Path, backend: str) -> PSB:
-    return PSB(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}, backend=backend)
+    return PSB(
+        ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}, backend=backend, dipole_fshift=False
+    )  # xtrack has no fshift
 
 
 def _series(seq_psb: Path, backend: str) -> list[ClosedOrbitSeries]:

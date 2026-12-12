@@ -57,6 +57,8 @@ class FCC(BaseFCC, Accelerator):
             bpm_pattern=bpm_pattern,
             particle=particle,
             mode=mode,
+        )
+        self.configure_fit(
             errors=errors,
             misalignments=misalignments,
             optimise_energy=optimise_energy,

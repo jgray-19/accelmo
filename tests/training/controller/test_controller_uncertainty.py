@@ -221,7 +221,7 @@ def _lhc_subset_hessians(
         bpm_end_points,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "controller_hessian.log",
+                engine_logfile=tmp_path / "controller_hessian.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -402,7 +402,7 @@ def _make_psb_fitter(
         bpm_end_points,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "controller_psb_hessian.log", write_run_log=False
+                engine_logfile=tmp_path / "controller_psb_hessian.log", write_run_log=False
             ),
             true_strengths=magnet_strengths.copy(),
             parameters=TrackingParameters(uncertainty_hessian=hessian),

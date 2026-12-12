@@ -26,7 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from accelmo.backend.madng.interface import MadInterface  # noqa: E402
+from accelmo.backend.madng.session import MadInterface  # noqa: E402
 from accelmo.machine.accelerators import LHC, SPS  # noqa: E402
 from tests.training.controller_test_utils import _run_track_with_model  # noqa: E402
 from tests.training.helpers import generate_xsuite_env_with_errors  # noqa: E402

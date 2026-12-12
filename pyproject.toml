@@ -17,7 +17,7 @@ dependencies = [
     "threadpoolctl",
     "pandas",
     "tfs-pandas",
-    "pymadng-utils>=0.0.3",
+    "pymadng-utils>=0.0.5",
     "matplotlib",
     "uncertainties",
     "scipy>=1.17.1",
@@ -74,7 +74,7 @@ where = ["src"]
 include = ["accelmo*"]
 
 [tool.setuptools.package-data]
-"accelmo.backend.madng" = ["mad_scripts/*.mad"]
+"accelmo.backend.madng" = ["mad_scripts/*.mad", "mad_scripts/*/*.mad"]
 
 [tool.coverage.run]
 # Use the importable package name so coverage can map executed files correctly

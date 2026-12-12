@@ -48,6 +48,8 @@ class SPS(Accelerator):
             sequence_file=sequence_file,
             kinetic_energy=kinetic_energy,
             bpm_pattern=bpm_pattern,
+        )
+        self.configure_fit(
             errors=errors,
             misalignments=misalignments,
             optimise_energy=optimise_energy,

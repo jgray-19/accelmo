@@ -119,7 +119,7 @@ class FitterOptions:
             ``deltap`` becomes ``pt``). Knobs left out keep the model value; fixed
             strengths outside the fitted knobs are set in every model.
         true_strengths: Known answer, as a dict or knob file, for diagnostics.
-        debug: Run MAD-NG in debug mode.
+        debug: Debug every backend: worker logs at DEBUG and, for MAD-NG, its debug mode.
         output_config: Logging, TensorBoard and uncertainty settings.
         checkpoint_config: Periodic checkpointing and restore.
         initial_conditions_callback: Epoch-end hook that returns refreshed start
@@ -785,7 +785,7 @@ class TrackingFitter:
                     b2_errors=self.details[idx].b2_errors,
                     bad_bpms=machine.sequence_config.bad_bpms,
                     debug=self.options.debug,
-                    mad_logfile=output_config.mad_logfile,
+                    engine_logfile=output_config.engine_logfile,
                     python_logfile=output_config.python_logfile,
                 ),
                 self.ranges,

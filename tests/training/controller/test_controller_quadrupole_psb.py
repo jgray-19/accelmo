@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import psutil
 import pytest
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.config import OptimiserConfig, WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
@@ -95,7 +95,7 @@ def _build_psb_arc_quad_controller(
         bpm_end_points=PSB_BPM_END_POINTS,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "controller_quad_opt_psb.log",
+                engine_logfile=tmp_path / "controller_quad_opt_psb.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths,

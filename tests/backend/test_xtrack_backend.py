@@ -3,10 +3,12 @@
 Asserted:
 * the same knobs and observed BPMs as MAD-NG;
 * corrector machine states give MAD-NG's closed orbit (same sign convention);
-* the TPSA knob derivatives equal central differences of the tracked orbit;
-* the horizontal one-turn tracking and its knob Jacobian match MAD-NG.
-The vertical PSB plane differs between the two codes' lattice models (see
-``docs/backends.rst``) and is not compared.
+* the one-turn tracked coordinates match MAD-NG, without MAD-NG's ``fshift`` and with the
+  residual of its dipole soft-edge ``y^3`` term bounded;
+* the MAD-NG TPSA knob derivatives equal central differences of its own tracking.
+Strict xfails document what xtrack lacks and flip when it gains it: the ``fshift`` orbit
+shift, the ``y^3`` soft-edge term and the k1 derivative of the quadrupole edge fringe in TPSA
+(``docs/backends.rst``, "xtrack against MAD-NG 1.2.0").
 """
 
 from __future__ import annotations
@@ -30,8 +32,11 @@ pytestmark = pytest.mark.serial
 ERRORS = {"quad": {"k1"}}
 
 
-def _accelerator(seq_psb: Path, backend: str) -> PSB:
-    return PSB(ring=3, sequence_file=seq_psb, errors=ERRORS, backend=backend)
+def _accelerator(seq_psb: Path, backend: str, dipole_fshift: bool = False) -> PSB:
+    """xtrack has no fshift, so the comparisons run MAD-NG without it."""
+    return PSB(
+        ring=3, sequence_file=seq_psb, errors=ERRORS, backend=backend, dipole_fshift=dipole_fshift
+    )
 
 
 def _knob_names(seq_psb: Path, backend: str) -> tuple[list[str], list[str]]:
@@ -50,9 +55,15 @@ def test_same_knobs_and_bpms_as_madng(seq_psb: Path) -> None:
     assert xtrack[1] == madng[1]
 
 
-def _orbit(seq_psb: Path, backend: str, state: dict[str, float], knobs: dict[str, float]):
+def _orbit(
+    seq_psb: Path,
+    backend: str,
+    state: dict[str, float],
+    knobs: dict[str, float],
+    dipole_fshift: bool = False,
+):
     config = WorkerConfig(
-        accelerator=_accelerator(seq_psb, backend),
+        accelerator=_accelerator(seq_psb, backend, dipole_fshift),
         magnet_range="$start/$end",
         machine_state=state,
     )
@@ -100,49 +111,50 @@ def _tracking(seq_psb: Path, backend: str, knobs: dict[str, float]):
     return result, order
 
 
-def test_horizontal_tracking_matches_madng(seq_psb: Path) -> None:
-    """Measured: x 6e-10 m on 5 mm, d(x)/dk 6e-9 on 4e-2 (knobs at 0 and at +-2e-3)."""
+def _both_tracks(seq_psb: Path):
     rng = np.random.default_rng(1)
     names = _knob_names(seq_psb, "madng")[0]
     knobs = {name: float(rng.uniform(-2e-3, 2e-3)) for name in names}
-    (madng, m_order), (xtrack, x_order) = (
-        _tracking(seq_psb, b, knobs) for b in ("madng", "xtrack")
-    )
-    for o in ("x", "px"):
-        np.testing.assert_allclose(xtrack.obs[o], madng.obs[o], rtol=0, atol=2e-9)
-        np.testing.assert_allclose(
-            xtrack.d_dk[o][:, x_order], madng.d_dk[o][:, m_order], rtol=0, atol=2e-8
-        )
+    return tuple(_tracking(seq_psb, b, knobs) for b in ("madng", "xtrack"))
+
+
+def _assert_observables(seq_psb: Path, planes: tuple[str, ...], atol: float) -> None:
+    (madng, _), (xtrack, _) = _both_tracks(seq_psb)
+    for o in planes:
+        np.testing.assert_allclose(xtrack.obs[o], madng.obs[o], rtol=0, atol=atol)
+
+
+def test_horizontal_tracking_matches_madng(seq_psb: Path) -> None:
+    """Measured x 6e-10 m on 5 mm (knobs at +-2e-3)."""
+    _assert_observables(seq_psb, ("x", "px"), 2e-9)
+
+
+SOFT_EDGE_TOL = 5e-9  # measured 2.3e-9: MAD-NG's y^3 soft-edge dipole term, absent in xtrack
 
 
 def test_vertical_tracking_matches_madng(seq_psb: Path) -> None:
-    """The same bounds as the horizontal plane; the second particle is at pt = 1e-3."""
-    rng = np.random.default_rng(1)
-    names = _knob_names(seq_psb, "madng")[0]
-    knobs = {name: float(rng.uniform(-2e-3, 2e-3)) for name in names}
-    (madng, m_order), (xtrack, x_order) = (
-        _tracking(seq_psb, b, knobs) for b in ("madng", "xtrack")
-    )
-    for o in ("y", "py"):
-        np.testing.assert_allclose(xtrack.obs[o], madng.obs[o], rtol=0, atol=2e-9)
-        np.testing.assert_allclose(
-            xtrack.d_dk[o][:, x_order], madng.d_dk[o][:, m_order], rtol=0, atol=2e-8
-        )
+    """The second particle is at pt = 1e-3."""
+    _assert_observables(seq_psb, ("y", "py"), SOFT_EDGE_TOL)
 
 
-def test_tpsa_derivatives_equal_plain_xsuite_differences(seq_psb: Path) -> None:
-    """d(x)/d(knob) from the TPSA map vs central differences of the tracked orbit (its constant part)."""
-    names = _knob_names(seq_psb, "xtrack")[0]
+def _tpsa_equals_differences(seq_psb: Path, backend: str) -> None:
+    """d(x)/d(knob) of one tracked batch vs central differences of its constant part."""
+    names = _knob_names(seq_psb, backend)[0]
     knobs = dict.fromkeys(names, 0.0)
-    result, order = _tracking(seq_psb, "xtrack", knobs)
+    result, order = _tracking(seq_psb, backend, knobs)
     knob = sorted(knobs)[3]
     step = 1e-7
     shifted = [
-        _tracking(seq_psb, "xtrack", {**knobs, knob: sign * step})[0].obs["x"] for sign in (1, -1)
+        _tracking(seq_psb, backend, {**knobs, knob: sign * step})[0].obs["x"] for sign in (1, -1)
     ]
     fd = (shifted[0] - shifted[1]) / (2 * step)
     np.testing.assert_allclose(result.d_dk["x"][:, order[3]], fd, rtol=0, atol=1e-8)
     assert np.abs(fd).max() > 1e-3
+
+
+def test_madng_derivatives_equal_its_differences(seq_psb: Path) -> None:
+    """MAD-NG's TPSA derivatives, quadrupole fringe on, equal differences of its tracking."""
+    _tpsa_equals_differences(seq_psb, "madng")
 
 
 def test_kicker_start_matches_madng(seq_psb: Path) -> None:

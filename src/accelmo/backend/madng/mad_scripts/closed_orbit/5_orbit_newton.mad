@@ -1,0 +1,116 @@
+-- Closed orbit and its knob derivatives without ``twiss``, which also normalises the parametric one-turn map and tracks
+-- the normal form to fill every optical-function column, none of which an orbit observable reads. One parametric track:
+--
+--   1. ``cofind`` with the knobs as plain numbers finds the closed orbit X0.
+--   2. ``track`` of the parametric map from X0, with a hook recording at each BPM s the value, R_s = dM_s/dz (transverse
+--      4 columns) and P_s = dM_s/dk. After the turn the map itself is the one-turn map (R, P).
+--   3. The closed orbit moves with the knobs: X*(k) = M(X*(k), k) gives dX*/dk = S = (I - R)^-1 P on the transverse block
+--      (pt is pinned, so t/pt do not enter). By the chain rule d(orbit_s)/dk = R_s S + P_s. No ``normal`` and no second track.
+local tcoords = { 'x', 'px', 'y', 'py' }
+
+local function save_orbit_chain(elm, mflw, _, slc)
+    if slc ~= -4 or not elm:is_observed() then return end
+    orbit_n = orbit_n + 1
+    orbit_names[orbit_n] = elm.name
+    for _, coord in ipairs(orbit_coords) do
+        local tpsa = mflw[1][coord]
+        orbit_val[coord]:seti(orbit_n, tpsa:get0())
+        orbit_R[coord]:setrow(orbit_n, tpsa:getvec(2, orbit_row4))
+        orbit_jac[coord]:setrow(orbit_n, knob_row(tpsa))
+    end
+end
+
+-- S = (I - R)^-1 P and the Newton step dx = (I - R)^-1 (M(X0) - X0) from the one-turn map ``turn`` tracked from the start ``x0``;
+-- S is a 4 x num_knobs matrix, dx a 4 x 1 matrix.
+local function fixed_point_shift(turn, x0)
+    local IR, P, res = matrix(4, 4), matrix(4, jac_cols), matrix(4, 1)
+    for r, coord in ipairs(tcoords) do
+        local tpsa = turn[coord]
+        tpsa:getvec(2, orbit_row4)
+        for c = 1, 4 do IR:seti((r - 1) * 4 + c, (r == c and 1 or 0) - orbit_row4[c]) end
+        P:setrow(r, knob_row(tpsa))
+        res:seti(r, tpsa:get0() - x0[r])
+    end
+    return IR:solve(P), IR:solve(res)
+end
+
+-- A predicted start is Newton-iterated with parametric passes until the step is below this, so the Jacobian is taken at the
+-- closed orbit (one accepted larger step leaves the Jacobian first-order wrong).
+local newton_tol = 1e-10
+
+-- One parametric track of the one-turn map from the start ``x0`` (6 coordinates). Fills the orbit buffers with the values and
+-- Jacobian at the Newton-corrected closed orbit; returns S, the largest Newton step and the corrected start, or nil if the particle is lost.
+local function parametric_pass(x0)
+    reset_orbit()
+    orbit_names = {}
+    -- Fresh copy each call: ``nocopy`` makes the tracked map the one-turn map, which must not leak into x0map.
+    local start = x0map:copy()
+    start.nocopy = true
+    start:set0(x0)
+    local _, mflw = track{
+        sequence = loaded_sequence,
+        observe  = 1,
+        X0       = start,
+        method   = orbit_method,
+        save     = false,
+        atexit   = save_orbit_chain,
+    }
+    if mflw[1].status == 'lost' or orbit_n ~= nbpms then
+        log_failure('final_track', mflw[1].status .. ' n=' .. orbit_n)
+        return nil
+    end
+    local sok, S, dx = pcall(fixed_point_shift, start, x0)
+    if not sok then log_failure('solve_error', S) return nil end
+    local step = 0
+    for r = 1, 4 do step = math.max(step, math.abs(dx[r])) end
+    for _, coord in ipairs(orbit_coords) do
+        local val, R = orbit_val[coord], orbit_R[coord]
+        for i = 1, nbpms do
+            local shift, row = 0, (i - 1) * 4
+            for c = 1, 4 do shift = shift + R[row + c] * dx[c] end
+            val:seti(i, val[i] + shift)
+        end
+        orbit_jac[coord] = R * S + orbit_jac[coord]
+    end
+    local corrected = vector(6)
+    for i = 1, 6 do corrected:seti(i, x0[i] + (i <= 4 and dx[i] or 0)) end
+    return S, step, corrected
+end
+
+function compute_closed_orbit()
+    knobs_to_plain()
+    local x0, found, last_step = predicted_start(), false, math.huge
+    for attempt = 1, 5 do
+        if not x0 then
+            local ok, plain = pcall(plain_cofind)
+            if not ok or plain.status ~= 'stable' then
+                knobs_to_param()
+                log_failure('cofind_error', ok and plain.status or plain)
+                python:send(false, true)
+                return
+            end
+            x0, found = plain:get0(), true
+        end
+        knobs_to_param()  -- whatever happened: the worker's knob updates need the parameters
+        local S, step, corrected = parametric_pass(x0)
+        if S and (found or step <= newton_tol) then
+            knobs_to_plain()
+            remember(corrected, S)
+            co_by_key[co_key] = corrected
+            knobs_to_param()
+            python:send(true, true)
+            return
+        end
+        if found then python:send(false, true) return end
+        knobs_to_plain()
+        if S and step < 0.5 * last_step then
+            x0, last_step = corrected, step  -- Newton step from the prediction
+        else
+            -- Lost, or Newton not converging: cofind from the last start that was not lost.
+            if S then co_by_key[co_key] = corrected end
+            co_base[co_key] = nil
+            x0 = nil
+        end
+    end
+    python:send(false, true)
+end

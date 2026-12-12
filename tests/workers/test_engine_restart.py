@@ -23,7 +23,7 @@ pytestmark = pytest.mark.serial
 KNOB_SCALE = 2e-3
 N_PARTICLES = 2
 START_SHIFT = 1e-4
-#: A start px this large is no momentum: MAD-NG reports an invsqrt domain error.
+#: A start px this large is no momentum: MAD-NG hits an invsqrt domain error.
 UNPHYSICAL_PX = 1.0
 
 
@@ -142,7 +142,7 @@ def test_full_evaluation_with_a_failed_engine_fails(seq_psb: Path, failure: str)
     if failure == "dies":
         _die(worker)
     else:
-        _start_coords(worker, UNPHYSICAL_PX)
+        worker.engine.session.mad.send("error('injected failure')")
     expected = BrokenPipeError if failure == "dies" else RuntimeError
     with pytest.raises(expected):
         worker.evaluate_or_reject(Evaluate(knobs, 0, curvature=True))

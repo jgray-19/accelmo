@@ -121,7 +121,8 @@ FitterOptions
 ``true_strengths``
     Reference values (file or dictionary) used to report the error of the fit.
 ``debug``
-    Run MAD-NG in debug mode.
+    Debug every backend: the worker log files are written at DEBUG and, for MAD-NG, the
+    process runs in its debug mode. ``engine_logfile`` is the MAD-NG output file; xtrack has none.
 ``output_config``
     :class:`~accelmo.fitting.config.OutputConfig`: run log, TensorBoard logging,
     uncertainty estimation and log files.
@@ -213,8 +214,8 @@ and above to the terminal and, with ``file=``, write INFO and above to a file. T
 dashboard hides the console handler while it is on screen and shows warnings in its own
 strip.
 
-Each worker process writes every record at ``WorkerRuntime.logging_level`` (default
-DEBUG) to ``workers/python_worker_<id>.log`` in the run log directory. Only WARNING
+Each worker process writes every record at ``WorkerRuntime.logging_level`` (default INFO;
+the fitter option ``debug`` raises it to DEBUG) to ``workers/python_worker_<id>.log`` in the run log directory. Only WARNING
 and above are relayed to the main process, tagged with the worker name, so they reach the
 dashboard and the main log. A worker with its own ``python_logfile`` keeps it.
 

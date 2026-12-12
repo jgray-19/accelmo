@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 #: ``betx``/``bety``/``alfx``/``alfy`` are the physical-plane projections, never
 #: ``beta11``/``beta22``/``alfa11``/``alfa22`` (MAD-NG's generalised-mode
 #: columns, only meaningful with ``coupling=true`` -- see
-#: ``run_closed_twiss_init.mad``). Phase advance has no such projected name in
+#: ``mad_scripts/closed_orbit``). Phase advance has no such projected name in
 #: MAD-NG (confirmed against its own optical-function name list: only
 #: ``mu``/``dmu`` with a mode-index suffix exist, no ``mux``/``muy``), so
 #: ``mu1``/``mu2`` remain mode-indexed on both sides here.
@@ -317,7 +317,7 @@ class LMFitter:
             b2_errors=self.b2_errors,
             bad_bpms=unmeasured + list(self.sequence_config.bad_bpms or []),
             debug=self.debug,
-            mad_logfile=self.machine.output_config.mad_logfile,
+            engine_logfile=self.machine.output_config.engine_logfile,
             python_logfile=self.machine.output_config.python_logfile,
         )
 

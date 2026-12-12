@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -29,7 +29,6 @@ dependencies = [
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
     { name = "psutil" },
-    { name = "pymadng" },
     { name = "pymadng-utils" },
     { name = "rich" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -106,8 +105,7 @@ requires-dist = [
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "psutil" },
     { name = "pyarrow", marker = "extra == 'tracking'" },
-    { name = "pymadng", specifier = ">=0.10.0" },
-    { name = "pymadng-utils", specifier = ">=0.0.2" },
+    { name = "pymadng-utils", specifier = ">=0.0.5" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pytest-cov", marker = "extra == 'test'" },
     { name = "pytest-xdist", marker = "extra == 'test'" },
@@ -2829,20 +2827,20 @@ wheels = [
 
 [[package]]
 name = "pymadng"
-version = "0.10.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b4/27/79b7d6e47264cc7ddbcd85b33b6d7b16d5268aa548ed6a5d8b92f74e7cd4/pymadng-0.10.0.tar.gz", hash = "sha256:b03931057b43fe9f2d3a8f5fbb7ab682b569124118a6094ad6126b6a7e86a0b9", size = 10612201, upload-time = "2026-11-21T20:55:52.883Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/aa/19bcbecacc58b8c88943738a7f4ab1099b83a12fd2d6bee6ba1a5adde83c/pymadng-1.0.0.tar.gz", hash = "sha256:75a873a00ab62a871af041de7eebd5d6c4a2280ce32381944237429ee6546d21", size = 13436791, upload-time = "2026-12-10T20:56:56.118Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e2/37/f74c4b0c686445c246946c09744eae6448f0ea41486d159a36889f47d431/pymadng-0.10.0-py3-none-any.whl", hash = "sha256:a2e0ff69004ba5d45c4bf734a3a25aabe5ffe7a67347cdea9059b2481c2b42ae", size = 9868676, upload-time = "2026-11-21T20:55:50.342Z" },
+    { url = "https://files.pythonhosted.org/packages/15/89/0687fa3924fb352ba6057d0a5ff4b3332bad80c042aeef4feb61d4dd6192/pymadng-1.0.0-py3-none-any.whl", hash = "sha256:1d2b715eeddd69624180f9f74036190d932ce729c590467fd2fd6a8e8c7c01a8", size = 12699181, upload-time = "2026-12-10T20:56:53.068Z" },
 ]
 
 [[package]]
 name = "pymadng-utils"
-version = "0.0.2"
+version = "0.0.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -2851,9 +2849,9 @@ dependencies = [
     { name = "pymadng" },
     { name = "tfs-pandas" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/63/2c/0f773d8567d41d1fb363baebda045ce5813c223bcac291f364c57f031221/pymadng_utils-0.0.2.tar.gz", hash = "sha256:3bb5d74a488206d2d5c2c1f8550059b4c608bebd6bc47dc49cdc05269d327cc0", size = 43380, upload-time = "2026-11-22T22:52:26.49Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/e7/ac13673a7e30cd9afe2982e3500edd8e82f626f66c655af7f6773637b46e/pymadng_utils-0.0.5.tar.gz", hash = "sha256:fb830e404e9e41f9a580a2428113dbfed416091fca92f3c1ee80df2464244df6", size = 43596, upload-time = "2026-12-12T09:00:32.738Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/4c/30b235defb6d066d5b16466c6e5c469523e484646ba0a713eb5c7bcc1290/pymadng_utils-0.0.2-py3-none-any.whl", hash = "sha256:72e736bef9e1fda8397602927e4f78c0060be8576a84059780fe3f2ebb3b0396", size = 49266, upload-time = "2026-11-22T22:52:25.446Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/7c/b8db843767805963f825e3ddec9d9dda624ce6922c229752680c94c7f3bb/pymadng_utils-0.0.5-py3-none-any.whl", hash = "sha256:b8963be04edd08bd6cd52d4daa8c1b9467b56cf48b928053caf04ed3267509e0", size = 49521, upload-time = "2026-12-12T09:00:31.627Z" },
 ]
 
 [[package]]

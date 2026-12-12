@@ -12,6 +12,7 @@ import tfs
 from xtrack_tools.env import initialise_env
 
 from accelmo.backend.madng import MadInterface
+from accelmo.backend.xtrack.model import enable_quadrupole_fringe
 from accelmo.machine.accelerators import LHC
 from accelmo.machine.machine_state import merge_machine_states
 
@@ -208,6 +209,8 @@ def generate_xsuite_env_with_errors(
         kinetic_energy=accel.kinetic_energy,
         strict_set=False,
     )
+    if accel.quadrupole_fringe:
+        enable_quadrupole_fringe(env[accel.seq_name])
     return env, magnet_strengths, matched_tunes, corrector_table
 
 

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import numpy as np
 
 if TYPE_CHECKING:
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 
 def _recv_n(mad: Any, n: int) -> list[Any]:

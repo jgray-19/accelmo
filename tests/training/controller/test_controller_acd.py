@@ -32,7 +32,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 from pymadng_utils.io.utils import save_knobs
 from xtrack_tools.monitors import get_monitor_names_at_pattern, process_tracking_data
@@ -243,7 +243,7 @@ def _build_acd_controller(
         ),
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad_logfile_acd.log",
+                engine_logfile=tmp_path / "engine_logfile_acd.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -267,7 +267,7 @@ def test_controller_quad_opt_with_acd(
     )
     logger.info(
         "Starting ACD controller with logfile at %s",
-        tmp_path / "mad_logfile_acd.log",
+        tmp_path / "engine_logfile_acd.log",
     )
 
     initial_loss = evaluate_controller_worker_loss(ctrl, ctrl.machine.initial_knobs)
@@ -328,7 +328,9 @@ def test_lm_gain_prior_does_not_depend_on_particles_per_worker(
             options=FitterOptions(
                 parameters=TrackingParameters(bpm_gain_sigma=0.01),
                 initial_knob_strengths=strengths,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
         return ctrl.run().extra
@@ -375,7 +377,7 @@ def test_lm_logs_held_out_validation_loss_on_the_training_scale(
             parameters=TrackingParameters(bpm_gain_sigma=1.0),
             initial_knob_strengths=strengths,
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad.log", run_log_root=tmp_path / "runs"
+                engine_logfile=tmp_path / "mad.log", run_log_root=tmp_path / "runs"
             ),
         ),
     )
@@ -435,7 +437,9 @@ def test_zero_mean_y_gain_holds_the_fitted_y_gain_mean_at_zero(
             options=FitterOptions(
                 parameters=TrackingParameters(bpm_gain_sigma=0.1, zero_mean_gain_planes=planes),
                 initial_knob_strengths=strengths,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
         extra = ctrl.run().extra
@@ -489,7 +493,9 @@ def test_lm_knob_prior_shifts_a_knob_by_the_gaussian_posterior_mean(
             options=FitterOptions(
                 parameters=TrackingParameters(knob_sigmas=prior),
                 initial_knob_strengths=strengths,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
 
@@ -544,7 +550,9 @@ def test_sgd_and_lm_give_the_same_gain_uncertainties(
             options=FitterOptions(
                 parameters=TrackingParameters(bpm_gain_sigma=1e-4),
                 initial_knob_strengths=strengths,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
         widths = ctrl.run().extra_uncertainties

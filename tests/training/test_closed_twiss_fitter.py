@@ -57,7 +57,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_TWISS_INIT, PYTHON_IN_MAD
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, PYTHON_IN_MAD
 from accelmo.fitting.config import SequenceConfig
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import Start
@@ -360,7 +360,7 @@ def test_observables_are_consistent_with_an_independent_twiss(seq_psb: Path) -> 
     mad.send(
         "\n".join(
             line
-            for line in CLOSED_TWISS_INIT.read_text().splitlines()
+            for line in CLOSED_ORBIT_SCRIPT.splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         )
     )
@@ -551,7 +551,7 @@ def _analytic_orbit_jacobian(
     mad.send(
         "\n".join(
             line
-            for line in CLOSED_TWISS_INIT.read_text().splitlines()
+            for line in CLOSED_ORBIT_SCRIPT.splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         )
     )
@@ -671,5 +671,5 @@ def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> N
 
 def test_closed_twiss_worker_pins_the_method():
     """The worker bypasses ``run_twiss`` and must pin the integrator itself."""
-    script = CLOSED_TWISS_INIT.read_text()
+    script = CLOSED_ORBIT_SCRIPT
     assert "method   = orbit_method" in script

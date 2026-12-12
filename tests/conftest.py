@@ -16,7 +16,7 @@ import tfs
 from omc3.model_creator import create_instance_and_model
 from pymadng_utils.madx.make_sequence import make_madx_sequence
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC, PSB
 
 if TYPE_CHECKING:

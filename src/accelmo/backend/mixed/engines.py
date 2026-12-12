@@ -9,7 +9,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from accelmo.backend.madng import engines as madng
-from accelmo.backend.madng.engines import ClosedOrbitEngine, closed_orbit_table, open_model
+from accelmo.backend.madng.engines import (
+    SECOND_DERIVATIVES,
+    ClosedOrbitEngine,
+    closed_orbit_table,
+    open_model,
+)
 from accelmo.backend.xtrack.plain import PlainTrackingEngine
 
 if TYPE_CHECKING:
@@ -21,7 +26,13 @@ if TYPE_CHECKING:
     from accelmo.backend.protocol import SecondOrderBlocks, TrackRequest, TrackResult
     from accelmo.fitting.worker import WorkerConfig
 
-__all__ = ["ClosedOrbitEngine", "TrackingEngine", "closed_orbit_table", "open_model"]
+__all__ = [
+    "SECOND_DERIVATIVES",
+    "ClosedOrbitEngine",
+    "TrackingEngine",
+    "closed_orbit_table",
+    "open_model",
+]
 
 
 class TrackingEngine:

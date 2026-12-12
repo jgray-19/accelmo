@@ -52,7 +52,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-BACKEND = "madng"
 MAGNET_RANGE = "$start/$end"
 PLANES = ("x", "y")
 #: Closed-twiss observables per plane (x, y).
@@ -148,7 +147,7 @@ def _solve_closed_twiss(
     ``complex_values`` keeps the imaginary part of complex observables (RDTs), which the engine's
     float solution drops.
     """
-    backend = get_backend(BACKEND)
+    backend = get_backend(accelerator.backend)
     probe = backend.open_model(accelerator, magnet_range=magnet_range)
     knob_names = list(probe.knob_names)
     probe.close()

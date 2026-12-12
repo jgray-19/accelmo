@@ -94,7 +94,7 @@ class MachineSetup:
             b2_errors=b2_errors,
             bad_bpms=sequence_config.bad_bpms,
             debug=debug,
-            mad_logfile=self.output_config.mad_logfile,
+            engine_logfile=self.output_config.engine_logfile,
             anchor_mode=anchor_mode,
             anchor_markers=anchor_markers,
         )
@@ -175,10 +175,12 @@ class MachineSetup:
             "full cycled sequence ($start/$end)" if magnet_range == "$start/$end" else magnet_range
         )
         LOGGER.debug(
-            "Total BPMs in model: %d, BPMs in configured observation range %s: %d",
+            "%s model: %d knobs, %d BPMs, %d in observation range %s",
+            self.accelerator.backend,
+            len(self.knob_names),
             len(self.all_bpms),
-            range_label,
             len(self.bpms_in_range),
+            range_label,
         )
 
     def _initialise_knobs(self, provided: dict[str, float] | None) -> dict[str, float]:

@@ -58,7 +58,7 @@ class WorkerConfig:
     b2_errors: Path | None = None
     bad_bpms: list[str] | None = None
     debug: bool = False
-    mad_logfile: Path | None = None
+    engine_logfile: Path | None = None
     python_logfile: Path | None = None
 
 
@@ -174,7 +174,7 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
     @property
     def engine_logfile(self) -> Path | None:
         """This worker's backend log file."""
-        return self._resolve_per_worker_logfile(self.config.mad_logfile)
+        return self._resolve_per_worker_logfile(self.config.engine_logfile)
 
     def send_reply(self, reply: object) -> None:
         """Send one reply to the parent."""
@@ -260,5 +260,5 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
         """Log this worker to its own file; WARNING and above also reach the parent."""
         attach_in_worker(
             self._resolve_per_worker_logfile(self.config.python_logfile),
-            self.runtime.logging_level,
+            logging.DEBUG if self.config.debug else self.runtime.logging_level,
         )

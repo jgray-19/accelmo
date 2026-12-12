@@ -37,7 +37,7 @@ from tests.training.controller_test_utils import UNIT_LOSS
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytest.importorskip("xtrack_tools")
 pytestmark = pytest.mark.serial
@@ -58,6 +58,7 @@ def _setup(
     rolls: dict[str, float] | None = None,
     roll_sigma: float | None = None,
     group_qfo: bool = False,
+    optimise_momenta: bool = False,
 ):
     """xtrack truth with offset measured start; returns factory, truth strengths, truth start.
 
@@ -107,7 +108,7 @@ def _setup(
             accelerator,
             tracking_lm_config(200),
             WorkerRuntime(num_workers=1),
-            TrackingDataConfig(num_batches=1),
+            TrackingDataConfig(num_batches=1, optimise_momenta=optimise_momenta),
             SequenceConfig(),
             measurement,
             min(step.n_turns or FLATTOP_TURNS, FLATTOP_TURNS - 1),
@@ -119,7 +120,9 @@ def _setup(
                 ),
                 initial_knob_strengths=step.knobs,
                 initial_starts=step.starts,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
 

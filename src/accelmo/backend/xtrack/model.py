@@ -7,19 +7,26 @@ convention: ``dk1l`` adds ``dk1l / L`` to the quadrupole ``k1``.
 
 from __future__ import annotations
 
-import fcntl
-import logging
-import re
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import xtrack as xt
-from pymadng_utils.mad.ac_kickers import AC_KICKERS, KICKER_SPECS
+from pymadng_utils.mad.ac_kickers import AC_KICKERS
 from pymadng_utils.physics import particle_mass
 
-from accelmo.backend.madng.interface import read_b2_error_table
+from accelmo.backend.xtrack.ac_kickers import (
+    AC_KIND,
+    AC_KINDS,
+    bind_ac_voltage,
+    insert_ac_kickers,
+    set_ac_drive,
+)
+from accelmo.backend.xtrack.sequence import load_environment, madx_element_kinds, range_indices
+from accelmo.backend.xtrack.zero_field import zero_field_magnets
+from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors
+from accelmo.machine.knobs import Element, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
 from accelmo.machine.patterns import lua_to_regex
 
@@ -28,7 +35,6 @@ if TYPE_CHECKING:
 
     from accelmo.machine.accelerators import Accelerator
 
-LOGGER = logging.getLogger(__name__)
 
 # Worker output (progress bars, xtrack's own deprecated names) would print over the dashboard.
 xt.settings.progress_indicator = "suppress"
@@ -40,55 +46,13 @@ warnings.filterwarnings(
 
 QUAD_MODEL = "mat-kick-mat-exact"
 QUAD_INTEGRATOR = "yoshida-6"
-QUAD_KICKS = 1  # yoshida-6 rounds up to a full 7-kick slice
+QUAD_KICKS = 28  # four yoshida-6 slices: converged to 1e-14 m per PSB quadrupole
 BEND_CORE = "bend-kick-bend"
 BEND_INTEGRATOR = "yoshida-6"
+BEND_KICKS = 1  # yoshida-6 rounds up to a full 7-kick slice
 THICK_TYPES = ("Sextupole", "Octupole", "Multipole")
 THICK_MODEL = "drift-kick-drift-exact"
 THICK_KICKS = 32  # equals the MAD-NG nslice
-#: Thick magnets that are exact drifts when every strength is zero, and their strength attributes.
-_ZERO_FIELD_STRENGTHS = {
-    "Quadrupole": ("k1", "k1s"),
-    "Sextupole": ("k2", "k2s"),
-    "Octupole": ("k3", "k3s"),
-}
-_ZERO_FIELD_ATTRIBUTES = (
-    "knl",
-    "ksl",
-    "knl_rel",
-    "ksl_rel",
-    "shift_x",
-    "shift_y",
-    "shift_s",
-    "rot_s_rad",
-)
-
-#: MAD-X base element kinds the knob families select.
-_KINDS = {
-    "quadrupole",
-    "sbend",
-    "rbend",
-    "hkicker",
-    "vkicker",
-    "kicker",
-    "multipole",
-    "sextupole",
-    "monitor",
-    "marker",
-}
-#: PSB cell grouping: the two QFO of a cell share one knob.
-_QFO_CELL = re.compile(r"^(BR\.QFO)(\d+)\d$")
-_CELL_TILT = re.compile(r"^BR\.(?:QFO(\d+)\d|QDE(\d+))$")
-#: AC-dipole ramp (turns) that keeps the kick constant.
-_FLAT_RAMP = [0, 0, 2**31, 2**31]
-#: MAD-NG counts the first tracked turn as turn 1 in the AC-kicker phase; xtrack counts from 0.
-AC_FIRST_TURN = 1
-#: Fixed (non-fitted) per-magnet strength suffixes: attribute and the kinds that carry it.
-_FIXED_STRENGTHS = {"dk1l": "k1", "dk0l": "k0"}
-_FIXED_KINDS = {"k1": ("quadrupole",), "k0": ("sbend", "rbend")}
-_AC_KINDS = ("hackicker", "vackicker")
-_AC_KIND = {name: _AC_KINDS[plane] for name, plane, _ in KICKER_SPECS}
-_DECLARATION = re.compile(r"^\s*([A-Za-z_][\w.$]*)\s*:\s*([A-Za-z_][\w.$]*)", re.MULTILINE)
 #: (kind, attribute) -> knob suffix; the only knob types this backend builds. xsuite thin
 #: ``Multipole`` correctors have no TPSA fields, so corrector kicks are machine state only.
 _SUPPORTED = {
@@ -97,41 +61,6 @@ _SUPPORTED = {
     ("sbend", "k0"): "dk0l",
     ("rbend", "k0"): "dk0l",
 }
-
-
-def madx_element_kinds(sequence_file: Path) -> dict[str, str]:
-    """Base MAD-X kind of every element declared in a sequence file (upper-case names)."""
-    parents = {
-        name.upper(): parent.lower()
-        for name, parent in _DECLARATION.findall(sequence_file.read_text())
-    }
-    kinds = {}
-    for name, first in parents.items():
-        parent, seen = first, {name}
-        while parent not in _KINDS and parent.upper() in parents and parent.upper() not in seen:
-            seen.add(parent.upper())
-            parent = parents[parent.upper()]
-        kinds[name] = parent
-    return kinds
-
-
-def _range_indices(names: Sequence[str], span: str) -> tuple[int, int]:
-    """``first/last`` (``$start``/``$end`` allowed) as inclusive indices into ``names``."""
-    first, last = span.split("/")
-    upper = [name.upper() for name in names]
-    start = 0 if first == "$start" else upper.index(first.upper())
-    stop = len(names) - 1 if last == "$end" else upper.index(last.upper())
-    return start, stop
-
-
-def _load_environment(sequence_file: Path) -> xt.Environment:
-    """The sequence as an xsuite environment, through a JSON cache shared by the workers."""
-    cache = sequence_file.with_suffix(".json")
-    with sequence_file.with_suffix(".json.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not cache.exists() or sequence_file.stat().st_mtime > cache.stat().st_mtime:
-            xt.load(file=sequence_file, format="madx", _rbend_correct_k0=True).to_json(cache)
-        return xt.Environment.from_json(cache)
 
 
 def _check_pure_dipoles(env: xt.Environment, names: Sequence[str]) -> None:
@@ -145,6 +74,15 @@ def _check_pure_dipoles(env: xt.Environment, names: Sequence[str]) -> None:
             or np.any(element.ksl)
         ):
             raise ValueError(f"Bend {name!r} has non-zero multipole components")
+
+
+def enable_quadrupole_fringe(line: xt.Line) -> None:
+    """Give every quadrupole its hard-edge fringe, as MAD-NG's ``fringe`` flag does."""
+    table = line.get_table()
+    names = table.rows[table.element_type == "Quadrupole"].name
+    for name in names:
+        line.element_dict[name].edge_entry_active = True
+        line.element_dict[name].edge_exit_active = True
 
 
 class XtrackModel:
@@ -175,7 +113,7 @@ class XtrackModel:
         self.bad_bpms = {name.upper() for name in bad_bpms or ()}
         sequence_file = Path(accelerator.sequence_file)
         self.kinds = madx_element_kinds(sequence_file)
-        self.env = _load_environment(sequence_file)
+        self.env = load_environment(sequence_file)
         full = self.env[accelerator.seq_name.lower()]
         self.particle_ref = xt.Particles(
             mass0=particle_mass(accelerator.particle) * 1e9, energy0=accelerator.energy * 1e9
@@ -190,10 +128,10 @@ class XtrackModel:
         ]
         self._replace_idle_cavities()
         if accelerator.has_ac_kickers:
-            self._insert_ac_kickers()
+            insert_ac_kickers(self.env, self.names, accelerator)
         self.line = self._make_line(self.names)
         if b2_errors is not None:
-            self._apply_b2_errors(b2_errors)
+            self._apply_b2_errors(b2_errors, machine_state)
         if machine_state is not None:
             self.set_vars(resolve_machine_state(machine_state))
         self.knob_names: list[str] = []
@@ -212,13 +150,11 @@ class XtrackModel:
             self.env.new(drift, "Drift", length=float(element.length), model="exact")
             self.names[i] = drift
 
-    def _apply_b2_errors(self, b2_errors: Path) -> None:
-        """Add each tabulated K1L to ``knl[1]`` of its element (MAD-NG ``dknl[2]``)."""
+    def _apply_b2_errors(self, b2_errors: Path, machine_state: MachineState | None) -> None:
+        """Add each tabulated K1L to ``knl[1]`` of its element (MAD-NG ``knl[2]``)."""
         by_upper = {name.upper(): name for name in self.names}
-        table = read_b2_error_table(b2_errors)
-        missing = [name for name in table if name.upper() not in by_upper]
-        if missing:
-            raise ValueError(f"B2 error table contains elements not in the sequence: {missing[:8]}")
+        table = read_b2_errors(b2_errors, machine_state)
+        check_b2_elements([name for name in table if name.upper() not in by_upper], b2_errors)
         for name, k1l in table.items():
             if k1l != 0:
                 self.line[by_upper[name.upper()]].knl[1] += k1l
@@ -238,91 +174,55 @@ class XtrackModel:
                     integrator=QUAD_INTEGRATOR,
                     num_multipole_kicks=THICK_KICKS,
                 )
-        line.configure_quadrupole_model(
-            model=QUAD_MODEL, integrator=QUAD_INTEGRATOR, num_multipole_kicks=QUAD_KICKS
-        )
+        # configure_bend_model sets the kicks of every element, so the quadrupoles come after
         line.configure_bend_model(
             core=BEND_CORE,
             edge="full",
             integrator=BEND_INTEGRATOR,
-            num_multipole_kicks=QUAD_KICKS,
+            num_multipole_kicks=BEND_KICKS,
         )
+        line.configure_quadrupole_model(
+            model=QUAD_MODEL, integrator=QUAD_INTEGRATOR, num_multipole_kicks=QUAD_KICKS
+        )
+        if self.accelerator.quadrupole_fringe:
+            enable_quadrupole_fringe(line)
         line.config.XTRACK_MULTIPOLE_NO_SYNRAD = True
         line.build_tracker()
         return line
 
     # ------------------------------------------------------------------ knobs
 
+    def _elements(self) -> list[Element]:
+        """The elements of ``magnet_range`` that can carry a fit knob, with MAD-NG names and kinds."""
+        start, stop = range_indices(self.names, self.magnet_range)
+        wanted = {spec.nonzero_attr for spec in self.accelerator.get_knob_specs()} - {None}
+        elements = []
+        for name in self.names[start : stop + 1]:
+            if name in AC_KICKERS:
+                elements.append(Element(name, AC_KIND[name], frozenset()))
+                continue
+            kind = self.kinds.get(name.upper())
+            if kind is None:
+                continue
+            nonzero = frozenset(a for a in wanted if self._strength(self.line[name], a) != 0)
+            elements.append(Element(name.upper(), kind, nonzero))
+        return elements
+
     def _create_knobs(self) -> None:
-        accelerator = self.accelerator
-        if getattr(accelerator, "normalise_bends", False) and accelerator.optimises("bend", "k0"):
-            raise NotImplementedError("xtrack backend: normalised bend knobs are not supported")
-        start, stop = _range_indices(self.names, self.magnet_range)
-        selected = self.names[start : stop + 1]
-        installed: set[tuple[str, str]] = set()
-        for spec in accelerator.get_knob_specs():
-            if spec.kind in _AC_KINDS:
-                self._create_ac_knobs(spec)
+        plan = plan_knobs(self.accelerator, self._elements())
+        for member in plan.members:
+            if member.kind in AC_KINDS:
+                bind_ac_voltage(
+                    self.env, self.line, self.accelerator, member.element, self.file_index
+                )
                 continue
-            suffix = _SUPPORTED.get((spec.kind, spec.attribute))
-            if suffix is None:
-                raise NotImplementedError(f"xtrack backend: no {spec.kind} {spec.attribute} knobs")
-            regex = lua_to_regex(spec.pattern)
-            for name in selected:
-                upper = name.upper()
-                if self.kinds.get(upper) != spec.kind or not regex.search(upper):
-                    continue
-                element = self.line[name]
-                if (
-                    spec.nonzero_attr is not None
-                    and self._strength(element, spec.nonzero_attr) == 0
-                ):
-                    continue
-                if (name, suffix) in installed:
-                    continue
-                installed.add((name, suffix))
-                knob = self._knob_name(upper, spec.kind, suffix)
-                sign = -1.0 if self._is_differential_cell(upper, suffix) and "QDE" in upper else 1.0
-                self._install_knob(name, spec.kind, spec.attribute, knob, sign)
-                if knob not in self.knob_names:
-                    self.knob_names.append(knob)
-        LOGGER.debug("xtrack backend: created %d knobs", len(self.knob_names))
-
-    def _knob_name(self, upper: str, kind: str, suffix: str) -> str:
-        """``<ELEMENT>.<suffix>``, the cell name for grouped PSB quadrupoles."""
-        if self._is_differential_cell(upper, suffix):
-            cell = _CELL_TILT.fullmatch(upper)
-            return f"BR.QCELL{cell.group(1) or cell.group(2)}.{suffix}"
-        if kind == "quadrupole" and getattr(self.accelerator, "group_quadrupoles_by_cell", False):
-            upper = _QFO_CELL.sub(r"\1CELL\2", upper)
-        return f"{upper}.{suffix}"
-
-    def _is_differential_cell(self, upper: str, suffix: str) -> bool:
-        """``BR.QCELL<c>.tilt`` / ``.dy`` move QFO<c>1 and QFO<c>2 by +v and QDE<c> by -v."""
-        flag = {"tilt": "differential_cell_tilt", "dy": "differential_cell_dy"}.get(suffix)
-        return (
-            flag is not None
-            and getattr(self.accelerator, flag, False)
-            and _CELL_TILT.fullmatch(upper) is not None
-        )
-
-    def _create_ac_knobs(self, spec) -> None:
-        """Volt knobs of the AC kickers (one set per file with several files); each kicker follows its file's."""
-        regex = lua_to_regex(spec.pattern)
-        files = self.accelerator.acd_files
-        for kicker in AC_KICKERS:
-            if _AC_KIND[kicker] != spec.kind or not regex.search(kicker):
-                continue
-            knobs = (
-                [f"{kicker}.volt"] if files == 1 else [f"{kicker}.volt_f{i}" for i in range(files)]
-            )
-            for knob in knobs:
-                self.env.vars[knob] = 0.0
-                if knob not in self.knob_names:
-                    self.knob_names.append(knob)
-            self.line.element_refs[kicker].volt = self.env.vars[
-                knobs[0 if files == 1 else self.file_index]
-            ]
+            name = member.element.lower()
+            if (member.kind, member.attribute) not in _SUPPORTED:
+                raise NotImplementedError(
+                    f"xtrack backend: no {member.kind} {member.attribute} knobs"
+                )
+            self._install_knob(name, member.kind, member.attribute, member.knob, member.sign)
+        self.knob_names = list(plan.knob_names)
 
     @staticmethod
     def _strength(element, attribute: str) -> float:
@@ -336,7 +236,7 @@ class XtrackModel:
     ) -> None:
         env, element, refs = self.env, self.line[name], self.line.element_refs[name]
         if knob not in env.vars:
-            env.vars[knob] = 0.0
+            env.vars[knob] = sign * float(element.rot_s_rad) if attribute == "tilt" else 0.0
         if attribute == "tilt":
             refs.rot_s_rad = sign * env.vars[knob]
         elif kind == "quadrupole":
@@ -344,46 +244,11 @@ class XtrackModel:
         elif kind in ("sbend", "rbend"):
             refs.k0 = self._strength(element, "k0") + env.vars[knob] / float(element.length)
 
-    def _insert_ac_kickers(self) -> None:
-        """Before-marker, AC kickers and after-marker at the thin AC-dipole element (as MAD-NG)."""
-        accelerator = self.accelerator
-        acd = accelerator.ac_dipole_name.lower()
-        if acd not in self.names:
-            raise ValueError(f"AC-dipole element {acd!r} is not in the sequence")
-        before = accelerator.acd_marker_name("before").lower()
-        after = accelerator.acd_marker_name("after").lower()
-        for marker in (before, after):
-            self.env.new(marker, "Marker")
-        for kicker, plane, _ in KICKER_SPECS:
-            self.env.elements[kicker] = xt.ACDipole(
-                plane="h" if plane == 0 else "v", volt=0.0, freq=0.0, lag=0.0, ramp=_FLAT_RAMP
-            )
-        index = self.names.index(acd)
-        length = float(getattr(self.env.element_dict[acd], "length", 0.0))
-        if length == 0.0:
-            core = [acd]
-            first = last = []
-        else:  # MAD-NG thins a thick AC dipole to its centre
-            first, last = (f"{acd}_{side}" for side in ("entry", "exit"))
-            for half in (first, last):
-                self.env.new(half, "Drift", length=length / 2, model="exact")
-            core = [f"{acd}_thin"]
-            self.env.new(core[0], "Marker")
-            first, last = [first], [last]
-        self.names[index : index + 1] = [*first, before, *core, *AC_KICKERS, after, *last]
-
     def set_ac_drive(
         self, freqs: tuple[float, float], turn_offset: int, *, reverse: bool = False
     ) -> None:
-        """Drive tunes ``(h, v)``; xtrack turn ``t`` acts as MAD-NG turn ``t + AC_FIRST_TURN + turn_offset``.
-
-        The xtrack ``lag`` is in turns, as MAD-NG's. ``reverse`` flips the kick (half a period
-        of lag): a forced backtrack applies the ``ACDipole`` kick unchanged.
-        """
-        for kicker, plane, lag in KICKER_SPECS:
-            element = self.line.element_dict[kicker]
-            element.freq = float(freqs[plane])
-            element.lag = lag + (AC_FIRST_TURN + turn_offset) * float(freqs[plane]) + 0.5 * reverse
+        """Drive tunes ``(h, v)``; see :func:`accelmo.backend.xtrack.ac_kickers.set_ac_drive`."""
+        set_ac_drive(self.line, freqs, turn_offset, reverse=reverse)
 
     def set_knob_values(self, values: Mapping[str, float]) -> None:
         """Set knob variables of the environment by name."""
@@ -406,13 +271,12 @@ class XtrackModel:
     def _install_fixed_strength(self, name: str) -> None:
         """A strength variable on one magnet that is not a fitted knob."""
         element, _, suffix = name.rpartition(".")
-        attribute = _FIXED_STRENGTHS.get(suffix)
         kind = self.kinds.get(element.upper())
-        if (
-            attribute is None
-            or kind not in _FIXED_KINDS[attribute]
-            or element.lower() not in self.names
-        ):
+        attribute = next(
+            (a for (k, a), s in _SUPPORTED.items() if k == kind and s == suffix and a != "tilt"),
+            None,
+        )
+        if attribute is None or element.lower() not in self.names:
             raise NotImplementedError(
                 f"xtrack backend: fixed model value {name!r} is not supported"
             )
@@ -482,7 +346,7 @@ class XtrackModel:
             and name.upper() not in self.bad_bpms
         ]
         self.all_bpms = observed
-        start, stop = _range_indices(names, self.bpm_range)
+        start, stop = range_indices(names, self.bpm_range)
         in_range = {name.upper() for name in names[start : stop + 1]}
         self.bpms_in_range = [name for name in observed if name in in_range]
         self.nbpms = len(self.bpms_in_range)
@@ -512,18 +376,7 @@ class XtrackModel:
         """
         line = self.line
         knobbed = {knob.rpartition(".")[0] for knob in self.knob_names}
-        off: set[str] = set()
-        for name in dict.fromkeys(line.element_names):
-            element = line.element_dict[name]
-            strengths = _ZERO_FIELD_STRENGTHS.get(type(element).__name__)
-            if strengths is None or not float(element.length) > 0.0:
-                continue
-            attributes = (*strengths, *_ZERO_FIELD_ATTRIBUTES)
-            if any(np.any(np.asarray(getattr(element, a)) != 0.0) for a in attributes):
-                continue
-            if name.upper() in knobbed:
-                continue
-            off.add(name)
+        off = zero_field_magnets(line, knobbed)
         for name in off:
             self.env.new(f"{name}_off", "Drift", length=float(line[name].length), model="exact")
         names = [f"{name}_off" if name in off else name for name in line.element_names]

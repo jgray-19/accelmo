@@ -1,0 +1,31 @@
+-- Remove thick zero-field magnets (the gaps are tracked as implicit drifts). Run after machine state and
+-- TPSA knobs are installed: an element carrying a knob is never removed (its strength is TPSA), nor is one whose
+-- strength is a deferred expression, which a machine-state variable can still change.
+local KINDS = {quadrupole=true, sextupole=true, octupole=true, decapole=true, dodecapole=true}
+local ATTR = {"k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s",
+              "kick", "hkick", "vkick", "ks", "ksi", "volt", "angle", "knl", "ksl", "dknl", "dksl",
+              "dx", "dy", "dz", "dtheta", "dphi", "dpsi", "tilt"}
+local function zero(v)
+    local t = type(v)
+    if t == "nil" or t == "boolean" then return not v end
+    if t == "number" then return v == 0 end
+    if t == "table" then
+        for i = 1, #v do if not zero(v[i]) then return false end end
+        return true
+    end
+    return false
+end
+local function is_off(e, i)
+    if not (KINDS[e.kind] and e.is_thick and e.l > 0) or e.misalign or loaded_sequence:align(i) then
+        return false
+    end
+    for _, a in ipairs(ATTR) do
+        if type(rawget(e, a)) == "function" or not zero(e[a]) then return false end
+    end
+    return true
+end
+-- remove needs increasing indexes: drop the (by-name) cycle around it
+local cycle_ref = loaded_sequence.__cycle
+loaded_sequence:cycle(nil)
+loaded_sequence:remove {select=is_off}
+loaded_sequence:cycle(cycle_ref)

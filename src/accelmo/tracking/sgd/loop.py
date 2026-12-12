@@ -30,8 +30,6 @@ if TYPE_CHECKING:
     from accelmo.tracking.config.models import CheckpointConfig
 
 LOGGER = logging.getLogger(__name__)
-#: Starting value for a ``pt`` knob that starts at exactly zero.
-PT_SEED = 1e-6
 OPTIMISERS = {cls.OPTIMISER_NAME: cls for cls in (AdamOptimiser, LBFGSOptimiser)}
 
 
@@ -128,9 +126,6 @@ class SGDLoop:
         if self.gain_names:
             knobs = {**knobs, **{k: knobs.get(k, 0.0) for k in self.gain_names}}
         checkpointer = OptimisationCheckpointer(self, checkpoint_config)
-
-        if knobs.get("pt") == 0.0:
-            knobs = {**knobs, "pt": PT_SEED}
 
         prev_loss = None
         start_epoch = 0

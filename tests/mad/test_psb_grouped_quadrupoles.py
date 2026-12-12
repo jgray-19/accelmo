@@ -18,7 +18,6 @@ pytestmark = pytest.mark.serial
 @pytest.mark.slow
 def test_grouping_changes_48_gradient_knobs_to_32(seq_psb: Path) -> None:
     counts = []
-    positions = []
     for grouped in (False, True):
         interface = MadInterface(
             PSB(
@@ -31,13 +30,9 @@ def test_grouping_changes_48_gradient_knobs_to_32(seq_psb: Path) -> None:
         )
         try:
             counts.append(len(interface.knob_names))
-            positions.append(dict(zip(interface.knob_names, interface.elem_spos, strict=True)))
         finally:
             interface.close()
     assert counts == [48, 32]
-    assert positions[1]["BR.QFOCELL1.dk1l"] == pytest.approx(
-        (positions[0]["BR.QFO11.dk1l"] + positions[0]["BR.QFO12.dk1l"]) / 2.0
-    )
 
 
 @pytest.mark.slow

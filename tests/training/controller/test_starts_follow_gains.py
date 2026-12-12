@@ -17,7 +17,7 @@ from tests.training.controller_test_utils import UNIT_LOSS
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytest.importorskip("xtrack_tools")
 pytestmark = pytest.mark.serial
@@ -38,7 +38,12 @@ def test_follow_gains_recovers_gains_when_the_map_passes_through_truth(
     reaches loss 0 at the true gains if the start follows them through the callback.
     """
     make_fitter, strengths, truth_start = _setup(
-        tmp_path, seq_psb, loaded_psb_interface, gains=GAINS, gain_sigma=10.0
+        tmp_path,
+        seq_psb,
+        loaded_psb_interface,
+        gains=GAINS,
+        gain_sigma=10.0,
+        optimise_momenta=True,  # positions alone stall at 5e-6 gain error
     )
     knobs = {**strengths, **_truth_acd_knobs()}
     fitter = make_fitter(Step(IC_ERRORS, fit_start_coords=False, knobs=knobs, starts=None))

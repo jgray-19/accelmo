@@ -16,7 +16,6 @@ _INDEXED_RESULT_MULTIPOLE_RE = re.compile(r"\.(knl|ksl)\[(\d+)\]$")
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
-    from pathlib import Path
 
 
 class KnobSpec(NamedTuple):
@@ -27,6 +26,19 @@ class KnobSpec(NamedTuple):
     pattern: str
     nonzero_attr: str | None
     label: str
+
+
+class KnobGroupRule(NamedTuple):
+    """Elements of ``kind`` matching the Lua ``pattern`` share knob ``gsub(name, pattern, replacement)``.
+
+    The knob keeps the attribute suffix (``.dk1l``, ``.tilt``, ...); each element gets ``sign * knob``.
+    """
+
+    kind: str
+    attributes: frozenset[str]
+    pattern: str
+    replacement: str
+    sign: float = 1.0
 
 
 MISALIGNMENT_ATTRS = frozenset({"dx", "dy", "dz", "tilt"})
@@ -93,26 +105,23 @@ class Accelerator(BaseAccelerator, ABC):
     #: MAD-NG ``method`` of the closed-orbit and closed-twiss solves.
     CLOSED_ORBIT_METHOD: ClassVar[int] = 6
 
-    def __init__(
+    def configure_fit(
         self,
-        sequence_file: Path | str,
-        kinetic_energy: float,
-        bpm_pattern: str,
-        particle: str = "proton",
-        errors: Mapping[str, Iterable[str]] | None = None,
-        misalignments: Mapping[str, Iterable[str]] | None = None,
-        optimise_energy: bool = False,
-        custom_knobs_to_optimise: list[str] | None = None,
-        backend: str = "madng",
+        *,
+        errors: Mapping[str, Iterable[str]] | None,
+        misalignments: Mapping[str, Iterable[str]] | None,
+        optimise_energy: bool,
+        custom_knobs_to_optimise: list[str] | None,
+        backend: str,
         acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
-        **kwargs,
-    ):
-        """Initialise base accelerator.
+        quadrupole_fringe: bool = False,
+        dipole_fshift: bool = True,
+    ) -> None:
+        """Set what is fitted and how the model is built; each subclass calls it after its machine base.
+
+        The machine (sequence, energy, BPM pattern) is the pymadng-utils base constructor's.
 
         Args:
-            sequence_file: Path to the sequence file
-            kinetic_energy: Particle kinetic energy in GeV
-            bpm_pattern: Pattern for identifying BPMs in the sequence
             errors: Field errors to fit, keyed by ``FAMILIES`` name,
                 e.g. ``{"quad": {"k1"}, "bend": {"k0"}}``
             misalignments: Alignment errors to fit, keyed by ``FAMILIES`` name,
@@ -124,20 +133,17 @@ class Accelerator(BaseAccelerator, ABC):
                 tune pair per measurement file. Each plane is kicked by a sin(phi) + b cos(phi)
                 (``AC_KICKERS``, knobs ``hackicker_a.volt`` etc., start at 0). With more than
                 one file each file gets its own (a, b) knobs (``hackicker_a.volt_f<i>``).
+            quadrupole_fringe: Hard-edge quadrupole fringe in both codes
+            dipole_fshift: MAD-NG 1.2.0 dipole soft-edge orbit shift (xtrack has none)
         """
-        super().__init__(
-            sequence_file=sequence_file,
-            kinetic_energy=kinetic_energy,
-            bpm_pattern=bpm_pattern,
-            particle=particle,
-            **kwargs,
-        )
         self.errors = _normalise_selection(errors, self.FAMILIES, "errors")
         self.misalignments = _normalise_selection(misalignments, self.FAMILIES, "misalignments")
         self.optimise_energy = optimise_energy
         self.custom_knobs_to_optimise = custom_knobs_to_optimise
         self.backend = backend
         self.acd_drive_tunes = acd_drive_tunes
+        self.quadrupole_fringe = quadrupole_fringe
+        self.dipole_fshift = dipole_fshift
         if "acd" in self.errors and acd_drive_tunes is None:
             raise ValueError("Fitting the acd family needs acd_drive_tunes")
         self.acd_files = len(acd_drive_tunes or ((),))
@@ -216,27 +222,9 @@ class Accelerator(BaseAccelerator, ABC):
     def copy_with(self, **overrides) -> Accelerator:
         """Return a new instance of the same type with selected parameters overridden."""
 
-    def get_bend_lengths(self) -> dict[str, float] | None:
-        """Return bend lengths required for accelerator-specific normalisation."""
-        return None
-
-    def normalise_true_strengths(
-        self,
-        true_strengths: dict[str, float],
-        bend_lengths: dict[str, float] | None = None,
-    ) -> dict[str, float]:
-        """Apply accelerator-specific normalisation to true strengths.
-
-        Args:
-            true_strengths: Dictionary of true magnet strengths
-            bend_lengths: Bend lengths for normalisation (optional). If None, uses
-                accelerator-owned ``self.bend_lengths``.
-
-        Returns:
-            Normalised strengths dictionary (default: unchanged)
-        """
-        _ = bend_lengths
-        return true_strengths
+    def knob_group_rules(self) -> tuple[KnobGroupRule, ...]:
+        """Rules for elements that share one knob; the first matching rule applies."""
+        return ()
 
     def normalise_initial_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
         """Map user-facing initial values into optimisation-space knob names."""
@@ -276,15 +264,18 @@ class Accelerator(BaseAccelerator, ABC):
         """True when ``acd_drive_tunes`` is set (the kicks' phase depends on the start turn)."""
         return self.acd_drive_tunes is not None
 
-    def ac_kicker_freqs(self, file_index: int) -> tuple[float, float] | None:
-        """Drive tunes of the AC kickers for file ``file_index``."""
-        return None if self.acd_drive_tunes is None else self.acd_drive_tunes[file_index]
+    def ac_kicker_freqs(self, file_index: int) -> tuple[float, float]:
+        """Drive tunes of the AC kickers for file ``file_index`` (needs ``acd_drive_tunes``)."""
+        if self.acd_drive_tunes is None:
+            raise ValueError("ac_kicker_freqs needs acd_drive_tunes")
+        return self.acd_drive_tunes[file_index]
 
-    def ac_kicker_volt_knobs(self, file_index: int) -> tuple[str, ...] | None:
+    def ac_kicker_volt_knobs(self, file_index: int) -> tuple[str, str, str, str] | None:
         """Per-file AC-kicker voltage knobs, or None with one ACD file."""
         if self.acd_files == 1:
             return None
-        return tuple(f"{name}.volt_f{file_index}" for name in AC_KICKERS)
+        h_a, h_b, v_a, v_b = (f"{name}.volt_f{file_index}" for name in AC_KICKERS)
+        return h_a, h_b, v_a, v_b
 
     def get_perturbation_families(self) -> dict[str, dict[str, str | float | dict]]:
         """Return per-family override metadata keyed by family code d/q/s."""

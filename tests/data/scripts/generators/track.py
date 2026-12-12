@@ -29,7 +29,7 @@ from xtrack_tools import (
     run_tracking,
 )
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC
 
 # Setup logging

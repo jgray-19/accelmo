@@ -28,7 +28,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.serial
@@ -73,7 +73,7 @@ def _build_kicker_controller(
         flattop_turns,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad_logfile_kicker.log",
+                engine_logfile=tmp_path / "engine_logfile_kicker.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -250,7 +250,7 @@ def test_controller_quad_opt_with_kicker(
     )
     logger.info(
         "Starting kicker controller with logfile at %s",
-        tmp_path / "mad_logfile_kicker.log",
+        tmp_path / "engine_logfile_kicker.log",
     )
 
     initial_loss = evaluate_controller_worker_loss(ctrl, ctrl.machine.initial_knobs)
