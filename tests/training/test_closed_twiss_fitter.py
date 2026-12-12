@@ -57,7 +57,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, PYTHON_IN_MAD
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD
 from accelmo.fitting.config import SequenceConfig
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import Start
@@ -548,6 +548,7 @@ def _analytic_orbit_jacobian(
     mad["optics_columns"] = []
     mad["orbit_coords"] = ["x", "y"]
     mad["nbpms"] = len(iface.all_bpms)
+    mad.send(KNOBS.read_text())
     mad.send(
         "\n".join(
             line

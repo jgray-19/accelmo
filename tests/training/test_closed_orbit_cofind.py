@@ -40,7 +40,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, PYTHON_IN_MAD
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD
 from accelmo.config import WorkerRuntime
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
@@ -78,6 +78,7 @@ def _send_init(
     mad["knob_names"] = knobs
     mad["optics_columns"] = optics_columns
     mad["orbit_coords"] = COORDS
+    mad.send(KNOBS.read_text())
     mad.send(
         "\n".join(
             line

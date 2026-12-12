@@ -390,6 +390,7 @@ def _make_psb_fitter(
             kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
             sequence_file=seq_psb,
             errors={"quad": {"k1"}},
+            dipole_fshift=False,
         ),
         optimiser_config,
         WorkerRuntime(num_workers=num_workers),

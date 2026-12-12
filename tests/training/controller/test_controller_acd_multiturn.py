@@ -421,6 +421,7 @@ def test_acd_multiturn_windows_sharing_a_worker_match_true_hessian_uncertainties
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
     """The second-order pass sets each window's kicker phase too."""
+    available = len(os.sched_getaffinity(0))
     results, workers = [], []
     # the first fit in a process has 1.5e-3 different uncertainties from every later one
     track = _generate(loaded_psb_interface, tmp_path / "acd_multiturn.parquet")
@@ -436,7 +437,7 @@ def test_acd_multiturn_windows_sharing_a_worker_match_true_hessian_uncertainties
             )
             workers.append(len(ctrl.data_manager.turn_batches))
             results.append(ctrl.run())
-    assert workers == [5, 5, 2]
+    assert workers == [min(available, 5), min(available, 5), 2]
     _, each, shared = results
     for result in (each, shared):
         assert result.uncertainty is not None
