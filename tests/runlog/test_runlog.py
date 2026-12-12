@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from accelmo.runlog import RunLog, StageLog, find_stages
-from accelmo.runlog.writer import KNOBS_FILE
+from accelmo.runlog.writer import COVARIANCE_FILE, KNOBS_FILE
 
 
 def _write_stage(directory, name="fit", steps=3) -> RunLog:
@@ -126,3 +126,13 @@ def test_uncertainty_state_is_replaced_atomically_and_read_back(tmp_path) -> Non
         7.5,
         {"a": 1.5},
     )
+
+
+def test_covariance_round_trips_with_knob_order(tmp_path) -> None:
+    run_log = _write_stage(tmp_path / "stage")
+    cov = np.array([[4.0, -1.5], [-1.5, 9.0]])
+    run_log.record_covariance(["a", "b"], cov)
+    run_log.close()
+    saved = np.load(tmp_path / "stage" / COVARIANCE_FILE)
+    assert list(saved["names"]) == ["a", "b"]
+    np.testing.assert_array_equal(saved["covariance"], cov)

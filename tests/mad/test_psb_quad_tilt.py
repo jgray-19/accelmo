@@ -2,8 +2,7 @@
 
 A tilted quadrupole is a skew source: it couples the horizontal orbit and
 dispersion into the vertical plane. The rotation is driven through the element's
-own ``tilt``, the only route MAD-NG differentiates - see ``TILT_SEED`` in
-``backend/madng/accelerator_hooks.py``. The failure mode these tests guard is silence: a tilt
+own ``tilt``, the only route MAD-NG differentiates. The failure mode these tests guard is silence: a tilt
 that never reaches the map raises nothing.
 """
 
@@ -15,8 +14,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.backend.madng.accelerator_hooks import TILT_SEED as _TILT_SEED
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend import get_backend
+from accelmo.backend.madng.session import MadInterface
+from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
 
 if TYPE_CHECKING:
@@ -30,6 +30,11 @@ pytestmark = pytest.mark.serial
 TILT = 3e-3
 
 TWISS_COLUMNS = ("name", "x", "y", "dx", "dy")
+
+CORRECTOR_STATE = {"kbr3dvt3l4": 1e-4, "kbr3dhz2l4": 1e-4}
+FD_STEP = 1e-6
+#: Relative Jacobian-vs-finite-difference tolerance (measured 4e-6 for the first knob).
+FD_TOLERANCE = 1e-4
 
 
 def _twiss(iface: MadInterface) -> pd.DataFrame:
@@ -115,26 +120,39 @@ def test_tilt_knob_is_equivalent_to_a_dpsi_misalignment(
         )
 
 
-def test_tilt_knobs_start_off_an_exactly_zero_angle(
-    tilt_iface: MadInterface,
-) -> None:
-    """Tilt knobs start at ``_TILT_SEED``, above ``minang``, and below measurability.
+def test_tilt_jacobian_at_zero_matches_finite_difference(seq_psb: Path) -> None:
+    """Every tilt knob at exactly zero still has a Jacobian column, equal to a finite difference.
 
-    A knob at exactly zero would have an identically zero Jacobian column; one
-    below ``minang`` (1e-10 rad) would be seen as zero by the scalar evaluation
-    but not the parametric one.
+    A rotation of zero angle that MAD-NG dropped would give an identically zero column.
     """
-    knobs = _tilt_knobs(tilt_iface)
-    values = tilt_iface.get_absolute_knob_values(knobs)
-
-    assert set(values) == set(knobs)
-    assert all(value == pytest.approx(_TILT_SEED) for value in values.values()), (
-        f"tilt knobs are not seeded at {_TILT_SEED}: {values}"
+    accelerator = PSB(ring=3, sequence_file=seq_psb, misalignments={"quad": {"tilt"}})
+    config = WorkerConfig(
+        accelerator=accelerator, magnet_range="$start/$end", machine_state=CORRECTOR_STATE
     )
-    assert _TILT_SEED > 1e-10, "the seed must clear MAD-NG's minang"
-
-    # The seeded machine is still the ideal one, well below anything measurable.
-    assert _rms(_twiss(tilt_iface)["dy"]) < 1e-6
+    backend = get_backend("madng")
+    model = backend.open_model(accelerator, magnet_range="$start/$end")
+    knobs = dict.fromkeys(model.knob_names, 0.0)
+    model.close()
+    engine = backend.ClosedOrbitEngine(
+        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0
+    )
+    engine.set_pt(0.0)
+    try:
+        engine.set_warm_start("base")
+        base = engine.solve(["y", "x"], jacobian=True)
+        jac = np.asarray(base.jacobian)
+        assert jac.shape[-1] == len(engine.knob_names) > 2
+        assert not (np.abs(jac).max(axis=(0, 1)) == 0).any(), "a tilt knob has a zero column"
+        for k in (0, len(engine.knob_names) // 2, len(engine.knob_names) - 1):
+            engine.set_knobs({**knobs, engine.knob_names[k]: FD_STEP})
+            engine.set_warm_start(f"shift{k}")
+            shifted = engine.solve(["y", "x"], jacobian=False)
+            fd = (np.asarray(shifted.values) - np.asarray(base.values)) / FD_STEP
+            column = jac[..., k]
+            assert np.abs(fd).max() > 1e-6, f"{engine.knob_names[k]} moves nothing"
+            assert np.abs(column - fd.reshape(column.shape)).max() < FD_TOLERANCE * np.abs(fd).max()
+    finally:
+        engine.close()
 
 
 def test_tilt_knobs_leave_vertical_offsets_working(seq_psb: Path) -> None:

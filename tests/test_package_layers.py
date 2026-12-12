@@ -1,7 +1,8 @@
 """Imports between the packages only point down the layers.
 
 ``tracking`` and ``poco`` are the two fitting engines and never import each other;
-both build on ``fitting``, which builds on ``machine``. Imports under
+both build on ``fitting``, which builds on ``machine``. ``joint`` sits on top of both
+and nothing imports it. Imports under
 ``TYPE_CHECKING`` count too: a layer should not need to know about the ones above.
 
 Only ``accelmo/backend/<name>/`` imports that backend's library, and nothing outside
@@ -22,18 +23,35 @@ PACKAGE_ROOT = Path(accelmo.__file__).parent
 
 #: Packages each package must never import.
 FORBIDDEN = {
-    "machine": {"backend", "fitting", "tracking", "poco", "analysis", "momentum_reference"},
-    "optimisers": {"backend", "machine", "fitting", "tracking", "poco"},
-    "fitting": {"tracking", "poco", "momentum_reference"},
-    "tracking": {"poco", "momentum_reference"},
-    "poco": {"tracking", "momentum_reference"},
+    "machine": {
+        "backend",
+        "fitting",
+        "tracking",
+        "poco",
+        "analysis",
+        "momentum_reference",
+        "joint",
+    },
+    "optimisers": {"backend", "machine", "fitting", "tracking", "poco", "joint"},
+    "fitting": {"tracking", "poco", "momentum_reference", "joint"},
+    "tracking": {"poco", "momentum_reference", "joint"},
+    "poco": {"tracking", "momentum_reference", "joint"},
     # Run logs and the monitor know nothing about machines or fitters: the machine
     # side plugs in through ``accelmo.monitor.OpticsSource``.
-    "runlog": {"backend", "machine", "fitting", "tracking", "poco", "monitor"},
-    "monitor": {"backend", "machine", "fitting", "tracking", "poco"},
-    "backend": {"tracking", "poco", "momentum_reference"},
+    "runlog": {"backend", "machine", "fitting", "tracking", "poco", "monitor", "joint"},
+    "monitor": {"backend", "machine", "fitting", "tracking", "poco", "joint"},
+    "backend": {"tracking", "poco", "momentum_reference", "joint"},
     # The dashboard draws plain numbers; the fitters feed it.
-    "dashboard": {"backend", "machine", "fitting", "tracking", "poco", "monitor", "runlog"},
+    "dashboard": {
+        "backend",
+        "machine",
+        "fitting",
+        "tracking",
+        "poco",
+        "monitor",
+        "runlog",
+        "joint",
+    },
 }
 
 #: Libraries owned by one backend subpackage.
@@ -44,7 +62,11 @@ BACKEND_LIBRARIES = {
 #: Name-table imports of backend libraries allowed anywhere (constants, no model code).
 SHARED_NAME_TABLES = {
     ("pymadng_utils.mad.accelerator_mad_interface", "MAGNET_STRENGTH_SUFFIXES"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MAX_MULTIPOLE"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MULTIPOLE_ATTRS"),
+    ("pymadng_utils.mad.accelerator_mad_interface", "MultipoleInfo"),
     ("pymadng_utils.mad.ac_kickers", "AC_KICKERS"),
+    ("pymadng_utils.mad.ac_kickers", "KICKER_SPECS"),
 }
 
 

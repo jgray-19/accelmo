@@ -35,7 +35,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytestmark = [pytest.mark.slow, pytest.mark.serial]
 
@@ -82,7 +82,7 @@ def _fitter(
         bpm_end_points=PSB_BPM_END_POINTS[:1],
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad.log",
+                engine_logfile=tmp_path / "mad.log",
                 write_run_log=False,
                 include_uncertainty=True,
             ),

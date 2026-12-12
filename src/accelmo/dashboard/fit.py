@@ -178,6 +178,7 @@ class FitDashboard:
         start_knobs: Mapping[str, float],
         knob_sigmas: Mapping[str, float],
         gain_names: Sequence[str] = (),
+        roll_names: Sequence[str] = (),
         stage_epochs: int | None = None,
         loss_is_total: bool = False,
         unit: str = "epoch",
@@ -187,7 +188,7 @@ class FitDashboard:
 
         ``n_points`` and ``n_params`` give the degrees of freedom of the reduced chi-square
         (``loss`` is chi-square per point); ``n_points=None`` shows the total chi-square. ``knob_sigmas`` are the prior widths of the
-        magnet knobs, ``start_knobs`` their starting values, ``gain_names`` the BPM gains.
+        magnet knobs, ``start_knobs`` their starting values, ``gain_names`` the BPM readout parameters, ``roll_names`` the rolls among them.
         With ``loss_is_total`` the loss given to :meth:`update` is the chi-square itself, not per
         point. ``unit`` names a step (``epoch``, ``iter``) and ``rate_name`` the step-size
         parameter shown beside the gradient (``lr``, ``λ``).
@@ -203,6 +204,7 @@ class FitDashboard:
         self.start_knobs = dict(start_knobs)
         self.sigmas = {k: s for k, s in knob_sigmas.items() if s > 0 and k not in gain_names}
         self.gain_names = list(gain_names)
+        self.roll_names = list(roll_names)
         self.stage_epochs = stage_epochs
         fit = self.phases["fit"]
         fit.status, fit.started = "running", time.monotonic()
@@ -480,9 +482,12 @@ class FitDashboard:
             table.add_row("", "")
             table.add_row("knobs", f"{moved}/{len(moves)} moved >{MOVED_SIGMAS:g}σ")
             table.add_row("", f"rms {np.sqrt(np.mean(moves**2)):.2f}σ")
-        if self.gain_names:
-            gains = np.array([knobs[g] for g in self.gain_names])
+        gains = [g for g in self.gain_names if g not in self.roll_names]
+        for label, names in (("gains", gains), ("rolls", self.roll_names)):
+            values = np.array([knobs[g] for g in names])
+            if not values.size:
+                continue
             table.add_row("", "")
-            table.add_row("gains", f"rms {np.sqrt(np.mean(gains**2)):.1e}")
-            table.add_row("", f"max {np.abs(gains).max():.1e}")
+            table.add_row(label, f"rms {np.sqrt(np.mean(values**2)):.1e}")
+            table.add_row("", f"max {np.abs(values).max():.1e}")
         return Panel(table, title=f"best · {self.unit} {best.epoch}", title_align="left")

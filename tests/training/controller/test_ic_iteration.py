@@ -1,4 +1,4 @@
-"""ACD sinusoid fit modes (ic_iteration) on xtrack truth."""
+"""ACD multi-turn fit modes (ic_iteration) on xtrack truth."""
 
 from __future__ import annotations
 
@@ -11,17 +11,18 @@ import pytest
 from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
+from accelmo.machine.accelerators.magnet_grouping import expand_psb_grouped_quadrupole_knobs
 from accelmo.machine.machine_state import merge_machine_states
 from accelmo.tracking.config import MeasurementConfig
 from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ACDSinusoidFitter, FitterOptions, tracking_lm_config
+from accelmo.tracking.fitter import ACDMultiTurnFitter, FitterOptions, tracking_lm_config
 from accelmo.tracking.ic_iteration import State, Step, cold_joint, fit_step, joint
 from tests.training.controller.test_controller_acd import (
     PSB_HORIZONTAL_ACD_VOLTAGE,
     PSB_VERTICAL_ACD_VOLTAGE,
     _generate_acd_track,
 )
-from tests.training.controller.test_controller_acd_sinusoid import (
+from tests.training.controller.test_controller_acd_multiturn import (
     ACD_BEFORE,
     DRIVE_TUNES,
     FLATTOP_TURNS,
@@ -36,7 +37,7 @@ from tests.training.controller_test_utils import UNIT_LOSS
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytest.importorskip("xtrack_tools")
 pytestmark = pytest.mark.serial
@@ -54,20 +55,34 @@ def _setup(
     drop_turns: int = 0,
     gains: dict[str, float] | None = None,
     gain_sigma: float | None = None,
+    rolls: dict[str, float] | None = None,
+    roll_sigma: float | None = None,
+    group_qfo: bool = False,
+    optimise_momenta: bool = False,
 ):
     """xtrack truth with offset measured start; returns factory, truth strengths, truth start.
 
     ``drop_turns`` > 0 adds a second file: the first without its first ``drop_turns`` turns.
     """
-    data = tmp_path / "acd_sinusoid.parquet"
+    data = tmp_path / "acd_multiturn.parquet"
     correctors, strengths, tune_knobs = _generate_acd_track(
-        iface, FLATTOP_TURNS, data, dpp_value=0.0, ramp_up_turns=RAMP_TURNS
+        iface,
+        FLATTOP_TURNS,
+        data,
+        dpp_value=0.0,
+        ramp_up_turns=RAMP_TURNS,
+        equal_qfo_pairs=group_qfo,
     )
     frame = pd.read_parquet(data)
     start_row = (frame["name"] == ACD_BEFORE) & (frame["turn"] == 1)
     truth_start = frame.loc[start_row, list(START_OFFSET)].to_numpy()[0]
     for column, offset in START_OFFSET.items():
         frame.loc[start_row, column] += offset
+    for bpm, theta in (rolls or {}).items():  # (x, y)_read = R(theta) (x, y), R = [[c, s], [-s, c]]
+        rows = frame["name"] == bpm
+        x, y = frame.loc[rows, "x"].copy(), frame.loc[rows, "y"].copy()
+        frame.loc[rows, "x"] = np.cos(theta) * x + np.sin(theta) * y
+        frame.loc[rows, "y"] = -np.sin(theta) * x + np.cos(theta) * y
     for bpm, gain in (gains or {}).items():  # the BPMs report (1 + g) x position
         frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
     frame.to_parquet(data, index=False)
@@ -75,34 +90,40 @@ def _setup(
         data, machine_state=merge_machine_states(correctors, tune_knobs)
     )
     if drop_turns:
-        later = tmp_path / "acd_sinusoid_later.parquet"
+        later = tmp_path / "acd_multiturn_later.parquet"
         frame[frame["turn"] > drop_turns].to_parquet(later, index=False)
         details = next(iter(measurement.measurements.values()))
         measurement = MeasurementConfig({data: details, later: details})
 
-    def make_fitter(step: Step) -> ACDSinusoidFitter:
+    def make_fitter(step: Step) -> ACDMultiTurnFitter:
         accelerator = PSB(
             ring=3,
             kinetic_energy=iface.accelerator.kinetic_energy,
             sequence_file=seq_psb,
             errors=step.errors,
+            group_quadrupoles_by_cell=group_qfo and "quad" in step.errors,
             acd_drive_tunes=(DRIVE_TUNES,) * (2 if drop_turns else 1),
+            dipole_fshift=False,
         )
-        return ACDSinusoidFitter(
+        return ACDMultiTurnFitter(
             accelerator,
             tracking_lm_config(200),
             WorkerRuntime(num_workers=1),
-            TrackingDataConfig(num_batches=1),
+            TrackingDataConfig(num_batches=1, optimise_momenta=optimise_momenta),
             SequenceConfig(),
             measurement,
             min(step.n_turns or FLATTOP_TURNS, FLATTOP_TURNS - 1),
             options=FitterOptions(
                 parameters=TrackingParameters(
-                    fit_start_coords=step.fit_start_coords, bpm_gain_sigma=gain_sigma
+                    fit_start_coords=step.fit_start_coords,
+                    bpm_gain_sigma=gain_sigma,
+                    bpm_roll_sigma=roll_sigma,
                 ),
                 initial_knob_strengths=step.knobs,
                 initial_starts=step.starts,
-                output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False),
+                output_config=OutputConfig(
+                    engine_logfile=tmp_path / "mad.log", write_run_log=False
+                ),
             ),
         )
 
@@ -223,20 +244,26 @@ def test_joint_recovers_quads(
 ) -> None:
     """IC + kick at design quads, then one joint fit (quads, kick, start), returns to truth.
 
+    QFO pairs share one dk1l per cell (truth and fit), as in production: from positions alone
+    the split between the two QFOs of a cell is barely constrained.
+
     A joint fit straight from design quads stalls (loss 4.6e-8): Qy moves 0.12 from the
     drive tune and the vertical kick grows 10x (tune / kick-amplitude degeneracy).
     """
-    make_fitter, strengths, truth_start = _setup(tmp_path, seq_psb, loaded_psb_interface)
+    make_fitter, strengths, truth_start = _setup(
+        tmp_path, seq_psb, loaded_psb_interface, group_qfo=True
+    )
     ic = fit_step(make_fitter, State(_kick_start(), None, np.inf), IC_ERRORS, fit_start_coords=True)
     final = joint(make_fitter, ic, IC_ERRORS, K_ERRORS)[-1]
-    quads = [n for n in strengths if n in final.knobs]
-    k_error = max(abs(final.knobs[n] - strengths[n]) / abs(strengths[n]) for n in quads)
+    fitted = expand_psb_grouped_quadrupole_knobs(final.knobs)
+    assert set(strengths) <= set(fitted)
+    k_error = max(abs(fitted[n] - strengths[n]) / abs(strengths[n]) for n in strengths)
     kick_err = kick_error(final.knobs)
     start_error = np.max(np.abs(final.starts[0] - truth_start) / np.abs(truth_start))
     print(
         f"joint loss {final.loss:.3e} k {k_error:.3e} kick {kick_err:.3e} start {start_error:.3e}"
     )
-    # measured 2026-11-23: chi²/point 6.5e-11, k 1.35e-5, kick 7.7e-7, start 3.0e-6
+    # measured 2026-12-02, x/y only, grouped QFOs: loss 7e-13, k 1.1e-5, kick 7.1e-7, start 2.9e-6
     assert final.loss < 1e-20 * UNIT_LOSS
     assert k_error < 2e-5
     assert kick_err < 2e-6
@@ -247,21 +274,23 @@ def test_cold_joint_recovers_quads(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
     """Turn continuation (10 turns, then all 29) from design quads returns to xtrack truth."""
-    make_fitter, strengths, truth_start = _setup(tmp_path, seq_psb, loaded_psb_interface)
+    make_fitter, strengths, truth_start = _setup(
+        tmp_path, seq_psb, loaded_psb_interface, group_qfo=True
+    )
     history = cold_joint(make_fitter, State(_kick_start(), None, np.inf), IC_ERRORS, K_ERRORS)
     final = history[-1]
-    quads = [n for n in strengths if n in final.knobs]
-    k_error = max(abs(final.knobs[n] - strengths[n]) / abs(strengths[n]) for n in quads)
+    fitted = expand_psb_grouped_quadrupole_knobs(final.knobs)
+    assert set(strengths) <= set(fitted)
+    k_error = max(abs(fitted[n] - strengths[n]) / abs(strengths[n]) for n in strengths)
     kick_err = kick_error(final.knobs)
     start_error = np.max(np.abs(final.starts[0] - truth_start) / np.abs(truth_start))
     print(
         f"cold losses {[f'{s.loss:.2e}' for s in history[1:]]} "
         f"k {k_error:.3e} kick {kick_err:.3e} start {start_error:.3e}"
     )
-    # measured 2026-11-23: chi²/point 6.5e-11, k 1.3e-5, kick 7.7e-7, start 3.0e-6; k is set by
-    # the floor along the weakest direction (normal-matrix cond 3e7 at 29 turns, BR.QFO dk1l)
+    # measured 2026-12-02, x/y only, grouped QFOs: loss 7e-13, k 1.1e-5, kick 7.1e-7, start 2.9e-6
     assert final.loss < 1e-20 * UNIT_LOSS
-    assert k_error < 1e-4
+    assert k_error < 2e-5
     assert kick_err < 2e-6
     assert start_error < 1e-5
 
@@ -274,7 +303,8 @@ def test_lm_recovers_bpm_gains(
 ) -> None:
     """Known gains on three BPMs, noise-free data, quads and kick at truth: LM returns them.
 
-    Measured 2026-11-13: errors <= 2e-7 with a loose prior (sigma 10; sigma 0.1 shrinks them 2%).
+    Positions alone fix the gains only up to a common scale (degenerate with kick and start),
+    so each plane's gains are compared relative to their mean over all BPMs.
     """
     make_fitter, strengths, _ = _setup(
         tmp_path, seq_psb, loaded_psb_interface, gains=GAINS, gain_sigma=10.0
@@ -283,7 +313,15 @@ def test_lm_recovers_bpm_gains(
     fitter = make_fitter(Step(IC_ERRORS, fit_start_coords=True, knobs=knobs, starts=None))
     result = fitter.run()
     for plane in ("x", "y"):
-        for bpm, gain in GAINS.items():
-            fitted = result.extra[f"bpmgain.{plane}.{bpm}"]
-            print(f"{plane} {bpm}: fitted {fitted:.6e} truth {gain:.6e}")
-            assert fitted == pytest.approx(gain, abs=1e-6)
+        prefix = f"bpmgain.{plane}."
+        fitted = {
+            k.removeprefix(prefix): v for k, v in result.extra.items() if k.startswith(prefix)
+        }
+        truth = {bpm: GAINS.get(bpm, 0.0) for bpm in fitted}
+        fitted_scale = 1.0 + np.mean(list(fitted.values()))
+        truth_scale = 1.0 + np.mean(list(truth.values()))
+        for bpm, value in fitted.items():
+            relative = (1.0 + value) / fitted_scale
+            expected = (1.0 + truth[bpm]) / truth_scale
+            print(f"{plane} {bpm}: relative gain {relative:.9f} truth {expected:.9f}")
+            assert relative == pytest.approx(expected, abs=1e-6)

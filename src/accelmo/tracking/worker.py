@@ -9,13 +9,21 @@ gradients, only the loss.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from accelmo.backend.protocol import TrackRequest
-from accelmo.fitting.bpm_gains import PLANES, bpm_gain_names, bpm_reading, without_bpm_gains
+from accelmo.backend.protocol import SecondOrderBlocks, TrackRequest, TrackResult
+from accelmo.fitting.bpm_readout import (
+    NO_READOUT,
+    PLANES,
+    ReadoutLayout,
+    is_bpm_readout,
+    readout_matrices,
+    without_bpm_readout,
+)
 from accelmo.fitting.protocol import (
     Ack,
     GradReply,
@@ -31,9 +39,10 @@ from accelmo.tracking.dispatch.setup import TrackingWorkerConfig
 from accelmo.tracking.uncertainty import UncertaintyPart, eliminate_fitted_starts
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from multiprocessing.connection import Connection
 
-    from accelmo.backend.protocol import SecondOrderBlocks, TrackingEngine, TrackResult
+    from accelmo.backend.protocol import TrackingEngine
     from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
     from accelmo.fitting.protocol import Command, Evaluate
 
@@ -75,10 +84,13 @@ class TrackingData:
     #: Start turn minus the file's first turn (AC-kicker phase). Shape: (n_particles,)
     start_turn_offsets: np.ndarray
     precomputed_weights: PrecomputedTrackingWeights | None
-    #: BPMs with a fitted gain, in gain-knob order; empty when no gains are fitted.
-    gain_bpms: tuple[str, ...] = ()
-    #: Index of each point's BPM in ``gain_bpms``, -1 for none. Shape: (n_data_points,)
-    point_gain_index: np.ndarray | None = None
+    #: The fitted BPM readout parameters; no BPMs when none are fitted.
+    readout: ReadoutLayout = NO_READOUT
+    #: Index of each point's BPM in ``readout.bpms``, -1 for none. Shape: (n_data_points,)
+    point_readout_index: np.ndarray | None = None
+    #: Variance of x, px, y, py at the closure marker in the start row (inf: none).
+    #: Shape: (n_particles, 4)
+    closure_variances: np.ndarray | None = None
 
 
 class ParticleLostError(Exception):
@@ -118,6 +130,22 @@ def _largest_divisor_at_most(value: int, limit: int) -> int:
         if value % candidate == 0:
             return candidate
     return 1
+
+
+def join_particles(results: list[TrackResult]) -> TrackResult:
+    """One result over the particles of ``results``; the lost counts add up."""
+    joined = {}
+    for field in fields(TrackResult):
+        values = [getattr(r, field.name) for r in results]
+        if field.name in ("n_lost", "n_total"):
+            joined[field.name] = sum(values)
+        elif values[0] is None:
+            joined[field.name] = None
+        elif isinstance(values[0], dict):
+            joined[field.name] = {k: np.concatenate([v[k] for v in values]) for k in values[0]}
+        else:
+            joined[field.name] = np.concatenate(values)
+    return TrackResult(**joined)
 
 
 class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
@@ -179,7 +207,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             weights = getattr(data.precomputed_weights, observable)[:n_init]
             self.comparisons[observable] = np.array_split(values, num_batches)
             self.weights[observable] = np.array_split(weights, num_batches)
-        self._prepare_gains(data)
+        self._prepare_readout(data)
 
         # Flat copy kept in sync with the engine by per-epoch start-coordinate updates.
         self._init_coords_np = np.ascontiguousarray(init_coords, dtype=np.float64)
@@ -187,7 +215,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         self.init_pts = [batch.tolist() for batch in np.array_split(data.init_pts, num_batches)]
         self.batch_size = len(self.init_coords[0])
         self.num_batches = num_batches
-        self.turn_offsets = np.unique(data.start_turn_offsets[:n_init])
+        self.turn_offsets = data.start_turn_offsets[:n_init].tolist()
         # Reading ids carry the file index in their high 32 bits; a worker holds one file.
         self.file_index = int(data.init_reading_ids[0] >> 32)
 
@@ -196,90 +224,125 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         if not self.validation:
             self._prepare_uncertainty_batches(data, n_init, num_batches)
 
-    def _prepare_gains(self, data: TrackingData) -> None:
-        """Gain bookkeeping: names in reply order, values, and each point's gain index."""
-        self.fit_gains = bool(data.gain_bpms)
-        self.gain_names = bpm_gain_names(data.gain_bpms)
-        self.n_gain_bpms = len(data.gain_bpms)
-        self.gain_values = np.zeros(len(self.gain_names))
-        if self.fit_gains:
-            self.point_gain_index = np.asarray(data.point_gain_index)
-            self.has_gain = self.point_gain_index >= 0
+    def _prepare_readout(self, data: TrackingData) -> None:
+        """Readout bookkeeping: names in reply order, parameters and each point's BPM."""
+        self.readout = data.readout
+        self.fit_readout = bool(self.readout.bpms)
+        self.readout_params = np.zeros((len(self.readout.bpms), self.readout.per_bpm))
+        #: What the engine tracks: a roll mixes the planes, so both are tracked.
+        self.tracked = tuple(self.observables)
+        if self.readout.rolls:
+            self.tracked += tuple(o for o in PLANES if o not in self.observables)
+        if self.fit_readout:
+            index = np.asarray(data.point_readout_index)
+            self.read_points = np.flatnonzero(index >= 0)
+            self.read_bpms = index[self.read_points]
+            self._readout_matrices()
 
-    def _update_gains(self, knobs: dict[str, float]) -> None:
-        for i, name in enumerate(self.gain_names):
-            if name in knobs:
-                self.gain_values[i] = knobs[name]
+    def _readout_matrices(self) -> None:
+        m, dm, d2m = readout_matrices(self.readout_params)
+        self.point_m, self.point_dm, self.point_d2m = (a[self.read_bpms] for a in (m, dm, d2m))
 
-    def _gain_factor(self, plane_idx: int) -> np.ndarray:
-        """``1 + g`` of each observation point for one plane."""
-        gains = self.gain_values[plane_idx * self.n_gain_bpms : (plane_idx + 1) * self.n_gain_bpms]
-        return bpm_reading(
-            1.0, np.where(self.has_gain, gains[np.maximum(self.point_gain_index, 0)], 0.0)
-        )
+    def _update_readout(self, knobs: dict[str, float]) -> None:
+        if not self.fit_readout or not any(is_bpm_readout(name) for name in knobs):
+            return
+        current = dict(zip(self.readout.names, self.readout_params.ravel(), strict=True))
+        self.readout_params = self.readout.params({**current, **knobs})
+        self._readout_matrices()
 
-    def _reading_factor(self, observable: str) -> np.ndarray | float:
-        """``1 + g`` of each observation point of ``observable``; momenta carry no gain."""
-        if not self.fit_gains or observable not in PLANES:
-            return 1.0
-        return self._gain_factor(PLANES.index(observable))
+    def _positions(self, results: dict[str, np.ndarray], key: str) -> np.ndarray | None:
+        """``key`` (``{o}``, ``d{o}_dk`` or ``d{o}_dc0``) of x and y at the read points, stacked last.
 
-    def _apply_gains(
-        self, results: dict[str, np.ndarray], *, gain_columns: bool = False
-    ) -> dict[str, np.ndarray]:
-        """Turn tracked positions into BPM readings.
-
-        Positions become ``(1 + g) m`` (``m`` is kept as ``<o>_tracked`` for
-        :meth:`_gain_sums`); their knob and start derivatives scale by ``1 + g``.
-        ``gain_columns`` also appends the gain derivatives, ``m`` at each BPM's points,
-        to the Jacobian (knobs first, then gains), for the uncertainty and the LM fit.
+        A plane that is not tracked is zero; ``None`` when neither plane has ``key``.
         """
-        if not self.fit_gains:
+        names = [key.format(o=o) for o in PLANES]
+        present = [results[n] for n in names if n in results]
+        if not present:
+            return None
+        zeros = np.zeros_like(present[0])
+        return np.stack([results.get(n, zeros)[..., self.read_points] for n in names], -1)
+
+    def _apply_readout(
+        self, results: dict[str, np.ndarray], *, readout_columns: bool = False
+    ) -> dict[str, np.ndarray]:
+        """Turn tracked positions into BPM readings ``M m`` (:mod:`accelmo.fitting.bpm_readout`).
+
+        The knob and start derivatives map through ``M`` too. The tracked ``m`` and its
+        derivatives at the read points are kept under ``tracked*`` keys for the readout sums
+        and the second-order blocks. ``readout_columns`` appends ``∂M/∂p m`` to the knob
+        Jacobian (knobs first, then the readout), for the uncertainty and the LM fit.
+        """
+        if not self.fit_readout:
             return results
+        compared = [o for o in PLANES if o in self.observables]
+        m = self._positions(results, "{o}")
+        results["tracked"] = m
+        for key, name in (("d{o}_dk", "tracked_dk"), ("d{o}_dc0", "tracked_dc0")):
+            jac = self._positions(results, key)
+            if jac is None:
+                continue
+            results[name] = jac
+            mapped = np.einsum("nab,pknb->pkna", self.point_m, jac)
+            for a, o in enumerate(PLANES):
+                if o in compared:
+                    out = results[key.format(o=o)].copy()
+                    out[..., self.read_points] = mapped[..., a]
+                    results[key.format(o=o)] = out
+        reading = np.einsum("nab,pnb->pna", self.point_m, m)
+        for a, o in enumerate(PLANES):
+            if o in compared:
+                out = results[o].copy()
+                out[:, self.read_points] = reading[..., a]
+                results[o] = out
+        if not readout_columns or "tracked_dk" not in results:
+            return results
+        columns = self._readout_derivatives(m)  # (particles, read points, k, 2)
+        rows = self.read_bpms[:, None] * self.readout.per_bpm + np.arange(self.readout.per_bpm)
         for observable in self.observables:
-            plane_idx = PLANES.index(observable) if observable in PLANES else None
-            tracked = results[observable]
-            factor = self._reading_factor(observable)
-            results[observable] = tracked * factor
-            results[f"{observable}_tracked"] = tracked
             key = self._gradient_key(observable)
-            if key not in results:
-                continue
-            if not gain_columns:
-                results[key] = results[key] * factor
-                continue
-            gain_jac = np.zeros((tracked.shape[0], len(self.gain_names), tracked.shape[1]))
-            if plane_idx is not None:
-                points = np.flatnonzero(self.has_gain)
-                rows = plane_idx * self.n_gain_bpms + self.point_gain_index[points]
-                gain_jac[:, rows, points] = tracked[:, points]
-            results[key] = np.concatenate([results[key] * factor, gain_jac], axis=1)
-            start_key = f"d{observable}_dc0"
-            if start_key in results:
-                results[start_key] = results[start_key] * factor
+            n_particles, _, n_points = results[key].shape
+            extra = np.zeros((n_particles, self.readout.size, n_points))
+            if observable in PLANES:
+                a = PLANES.index(observable)
+                extra[:, rows, self.read_points[:, None]] = columns[..., a]
+            results[key] = np.concatenate([results[key], extra], axis=1)
         return results
 
-    def _gain_sums(self, results: dict[str, np.ndarray], batch: int) -> np.ndarray:
-        """Per-gain ``Σ w m (y - m)`` and ``Σ w m²`` over this batch, with ``m`` the tracked position.
+    def _readout_derivatives(self, m: np.ndarray) -> np.ndarray:
+        """``∂(M m)/∂p`` at each read point: ``(particles, read points, k, 2)``."""
+        return np.einsum("njab,pnb->pnja", self.point_dm, m)
 
-        The loss is quadratic in each gain, ``∂L/∂g = 2 (g Σ w m² - Σ w m (y - m))``,
-        so these sums, added over every worker, give the best gains in closed form.
+    def _read_residuals(
+        self, results: dict[str, np.ndarray], batch: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Weights and residuals of x and y at the read points, ``(particles, read points, 2)``.
+
+        A plane this worker does not compare has zero weight.
         """
         weights = self._batch_weights(batch)
-        sums = np.zeros((2, len(self.gain_names)))
-        points = np.flatnonzero(self.has_gain)
-        for plane_idx, observable in enumerate(PLANES):
-            if observable not in self.observables:
-                continue
-            tracked = results[f"{observable}_tracked"][:, points]
-            weight = weights[observable][:, points]
-            measured = self.comparisons[observable][batch][:, points]
-            columns = plane_idx * self.n_gain_bpms + self.point_gain_index[points]
-            n = len(self.gain_names)
-            sums[0] += np.bincount(
-                columns, (weight * tracked * (measured - tracked)).sum(axis=0), n
-            )
-            sums[1] += np.bincount(columns, (weight * tracked**2).sum(axis=0), n)
+        residuals = self._residuals(results, batch)
+        shape = results["tracked"].shape
+        w, r = np.zeros(shape), np.zeros(shape)
+        for a, o in enumerate(PLANES):
+            if o in self.observables:
+                w[..., a] = weights[o][:, self.read_points]
+                r[..., a] = residuals[o][:, self.read_points]
+        return w, r
+
+    def _readout_sums(self, results: dict[str, np.ndarray], batch: int) -> np.ndarray:
+        """Per BPM ``Jᵀ W r`` and ``Jᵀ W J`` of the readout parameters over this batch.
+
+        Shape ``(n_bpms, k, 1 + k)``: column 0 the gradient half, the rest the normal block.
+        Summed over every worker they give a Gauss-Newton step of each BPM's parameters
+        at the current magnets (exact for the gains, which enter linearly).
+        """
+        w, r = self._read_residuals(results, batch)
+        c = self._readout_derivatives(results["tracked"])  # (p, n, k, 2)
+        grad = np.einsum("pna,pna,pnja->nj", w, r, c)
+        normal = np.einsum("pna,pnja,pnla->njl", w, c, c)
+        k = self.readout.per_bpm
+        sums = np.zeros((len(self.readout.bpms), k, 1 + k))
+        np.add.at(sums, self.read_bpms, np.concatenate([grad[..., None], normal], -1))
         return sums
 
     def _prepare_uncertainty_batches(
@@ -299,21 +362,26 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
 
     def on_start(self, knobs: dict[str, float]) -> None:
         """Build the tracking engine, load the particles and check the observation geometry."""
-        self._update_gains(knobs)
-        init_knobs = without_bpm_gains(knobs)
+        self._update_readout(knobs)
+        init_knobs = without_bpm_readout(knobs)
+        #: AC-kicker phase of every window, when each needs its own track; else empty.
+        self.windows: list[int] = []
         turn_offset = 0
         if self.config.accelerator.has_ac_kickers:
-            if len(self.turn_offsets) > 1:
-                raise ValueError(
-                    f"Worker {self.worker_id}: particles start {self.turn_offsets.tolist()} turns "
-                    "after their file's first turn; one track shares one AC-kicker phase"
-                )
-            turn_offset = int(self.turn_offsets[0])
+            turn_offset = self.turn_offsets[0]
+            if len(set(self.turn_offsets)) > 1:
+                if self.num_batches != 1:
+                    raise ValueError(f"Worker {self.worker_id}: several windows need num_batches=1")
+                self.windows = self.turn_offsets
+        coords, pts = self.init_coords, self.init_pts
+        if self.windows:
+            coords, pts = [[c] for c in coords[0]], [[p] for p in pts[0]]
+        self.engine_batches = len(coords)
         plan = TrackRequest(
             geometry=self.config.geometry,
-            observables=self.observables,
-            batch_size=self.batch_size,
-            num_batches=self.num_batches,
+            observables=self.tracked,
+            batch_size=len(coords[0]),
+            num_batches=self.engine_batches,
             validation=self.validation,
             file_index=self.file_index,
             turn_offset=turn_offset,
@@ -326,7 +394,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         self.fixed_pt = float(init_knobs.get("pt", 0.0)) if "pt" not in knob_names else 0.0
         # Replies carry one gradient entry per fitted knob (not the fixed model values).
         self.n_reply_knobs = len(knob_names)
-        self.engine.load_particles(self.init_coords, self.init_pts)
+        self.engine.load_particles(coords, pts)
         self.run_preflight_check()
         LOGGER.debug(
             f"Worker {self.worker_id}: Ready for computation with {self.engine.nbpms} BPMs"
@@ -375,44 +443,85 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
     # ------------------------------------------------------------------
 
     def _run_tracking_batch(
-        self, knob_updates: dict[str, float], batch: int, *, gain_columns: bool = False
+        self,
+        knob_updates: dict[str, float],
+        batch: int,
+        *,
+        readout_columns: bool = False,
+        plain: bool = False,
     ) -> dict[str, np.ndarray]:
         """Track one batch at ``knob_updates`` and return all outputs.
 
-        ``gain_columns`` appends the gain derivatives to the knob Jacobian (see :meth:`_apply_gains`).
+        ``readout_columns`` appends the readout derivatives to the knob Jacobian
+        (see :meth:`_apply_readout`). ``plain`` tracks without derivatives (the loss alone).
         """
         machine_pt = knob_updates.get("pt", self.fixed_pt)
-        self._update_gains(knob_updates)
+        self._update_readout(knob_updates)
         self.engine.set_knobs(knob_updates)
-        self.engine.set_pts(machine_pt, batch, batch)
+        first, last = (0, self.engine_batches - 1) if self.windows else (batch, batch)
+        self.engine.set_pts(machine_pt, first, last)
+        if plain:
+            return self._results(self._track(self.engine.track_plain, batch), plain=True)
         start_derivatives = self.parameters.start_derivatives and not self.validation
-        return self._results(
-            self.engine.track(batch, start_derivatives=start_derivatives), gain_columns=gain_columns
+        track = partial(self.engine.track, start_derivatives=start_derivatives)
+        return self._results(self._track(track, batch), readout_columns=readout_columns)
+
+    def _track(self, track: Callable[[int], TrackResult], batch: int) -> TrackResult:
+        """``track`` of one batch; several windows are tracked one by one and joined."""
+        if not self.windows:
+            return track(batch)
+        results = []
+        for window, turn_offset in enumerate(self.windows):
+            self.engine.set_turn_offset(turn_offset)
+            results.append(track(window))
+        return join_particles(results)
+
+    def _second_order(self, batch: int, weighted: dict[str, np.ndarray]) -> SecondOrderBlocks:
+        """``second_order`` of one batch, summed and joined over its windows."""
+        if not self.windows:
+            return self.engine.second_order(batch, weighted)
+        blocks = []
+        for window, turn_offset in enumerate(self.windows):
+            self.engine.set_turn_offset(turn_offset)
+            terms = {o: values[window : window + 1] for o, values in weighted.items()}
+            blocks.append(self.engine.second_order(window, terms))
+        return SecondOrderBlocks(
+            sum(b.knob_knob for b in blocks),
+            np.concatenate([b.knob_start for b in blocks]),
+            np.concatenate([b.start_start for b in blocks]),
         )
 
-    def _results(self, result: TrackResult, *, gain_columns: bool = False) -> dict[str, np.ndarray]:
-        """Flatten a :class:`TrackResult` into ``{o, d{o}_dk, d{o}_dc0}`` and apply the gains.
+    def _results(
+        self, result: TrackResult, *, readout_columns: bool = False, plain: bool = False
+    ) -> dict[str, np.ndarray]:
+        """Flatten a :class:`TrackResult` into ``{o, d{o}_dk, d{o}_dc0}`` and apply the readout.
 
         A validation worker gets the observables alone. Lost particles raise
         :class:`ParticleLostError`.
         """
         results: dict[str, np.ndarray] = dict(result.obs)
         if self.validation:
-            return self._apply_gains(results)
-        if result.d_dk is None:
-            raise ValueError(f"Worker {self.worker_id}: the engine returned no knob derivatives")
-        for observable in self.observables:
-            results[self._gradient_key(observable)] = result.d_dk[observable]
-        if result.d_dc0 is not None:
-            for observable in self.observables:
-                results[f"d{observable}_dc0"] = result.d_dc0[observable]
+            return self._apply_readout(results)
+        for key in ("closure", "closure_dk", "closure_dc0"):
+            if (value := getattr(result, key)) is not None:
+                results[key] = value
+        if not plain:
+            if result.d_dk is None:
+                raise ValueError(
+                    f"Worker {self.worker_id}: the engine returned no knob derivatives"
+                )
+            for observable in self.tracked:
+                results[self._gradient_key(observable)] = result.d_dk[observable]
+            if result.d_dc0 is not None:
+                for observable in self.tracked:
+                    results[f"d{observable}_dc0"] = result.d_dc0[observable]
         if result.n_lost > 0:
             pct = 100.0 * result.n_lost / result.n_total
             raise ParticleLostError(
                 f"Worker {self.worker_id}: {result.n_lost}/{result.n_total} particles lost "
                 f"({pct:.1f}%) during tracking"
             )
-        return self._apply_gains(results, gain_columns=gain_columns)
+        return self._apply_readout(results, readout_columns=readout_columns)
 
     @staticmethod
     def _gradient_key(observable: str) -> str:
@@ -503,14 +612,25 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             raise ValueError(
                 f"Worker {self.worker_id}: validation workers do not evaluate gradients"
             )
-        n_cols = self.n_uncertainty_params if message.curvature else self.n_reply_knobs
+        full = message.curvature or message.loss_only
+        n_cols = self.n_uncertainty_params if full else self.n_reply_knobs
         zeros = np.zeros(n_cols)
         zero_curvature = np.zeros((n_cols, n_cols)) if message.curvature else None
         batch = int(message.batch)
         try:
             results = self._run_tracking_batch(
-                message.knobs, batch, gain_columns=bool(message.curvature)
+                message.knobs,
+                batch,
+                readout_columns=bool(message.curvature),
+                plain=message.loss_only,
             )
+            if message.loss_only:
+                return GradReply(
+                    self.worker_id,
+                    self._compute_loss(results, batch),
+                    zeros,
+                    extra=self._closure_extra(results, n_cols, derivatives=False),
+                )
         except ParticleLostError as exc:
             LOGGER.warning(
                 "Worker %d: %s — sending zero contribution; epoch update will be rejected",
@@ -525,13 +645,30 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             extra = (
                 self._start_blocks(results, batch) if self.parameters.start_derivatives else None
             )
+            if closure := self._closure_extra(results, n_cols, derivatives=True):
+                extra = {**(extra or {}), **closure}
             return GradReply(self.worker_id, loss, grad, normal, extra)
         return GradReply(
             self.worker_id,
             loss,
             grad,
-            extra=self._gain_sums(results, batch) if self.fit_gains else None,
+            extra=self._readout_sums(results, batch) if self.fit_readout else None,
         )
+
+    @staticmethod
+    def _closure_extra(
+        results: dict[str, np.ndarray], n_cols: int, *, derivatives: bool
+    ) -> dict[str, np.ndarray] | None:
+        """The closure states (and derivatives, knob columns padded to ``n_cols``); none without."""
+        if "closure" not in results:
+            return None
+        extra = {"closure": results["closure"]}
+        if derivatives:
+            dk = results["closure_dk"]
+            padded = np.zeros((*dk.shape[:-1], n_cols))
+            padded[..., : dk.shape[-1]] = dk
+            extra |= {"closure_dk": padded, "closure_dc0": results["closure_dc0"]}
+        return extra
 
     def total_chi2(self, knobs: dict[str, float]) -> float:
         """Chi-square of every batch at ``knobs``."""
@@ -550,9 +687,9 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             case TotalChi2(knobs):
                 return LossReply(self.worker_id, self.total_chi2(knobs))
             case SetKnobs(knobs):
-                self._update_gains(knobs)
+                self._update_readout(knobs)
                 self.engine.set_knobs(knobs)
-                self.engine.set_pts(knobs.get("pt", self.fixed_pt), 0, self.num_batches - 1)
+                self.engine.set_pts(knobs.get("pt", self.fixed_pt), 0, self.engine_batches - 1)
             case UpdateInitCoords(coords):
                 self._send_init_condition_update(
                     *(np.asarray(coords[:, [i]], dtype=np.float64) for i in range(4))
@@ -562,6 +699,10 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             case _:
                 return super().handle_command(command)
         return Ack(self.worker_id)
+
+    def replay_state(self) -> None:
+        """Push the current start coordinates to a rebuilt engine."""
+        self.engine.set_start_coords(*(self._init_coords_np[:, [i]] for i in range(4)))
 
     def _send_init_condition_update(
         self,
@@ -605,72 +746,78 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
 
     @property
     def n_uncertainty_params(self) -> int:
-        """The magnet knobs, then every gain: the uncertainty covers both."""
-        return self.n_reply_knobs + len(self.gain_names)
+        """The magnet knobs, then every readout parameter: the uncertainty covers both."""
+        return self.n_reply_knobs + self.readout.size
 
     def _second_order_blocks(self) -> list[SecondOrderBlocks]:
         """Per batch ``Σ w r ∂²m`` at the loaded knobs, from MAD-NG's second-order TPSA.
 
         ``r`` comes from a first-order track; the engine then switches to second order for good,
-        and its ``track`` keeps returning the first derivatives.
+        and its ``track`` keeps returning the first derivatives. A reading is ``M m``, so the
+        engine gets ``Mᵀ (w r)`` for every tracked plane.
         """
         weighted = []
         for batch in range(self.num_batches):
-            results = self._results(self.engine.track(batch, start_derivatives=False))
+            track = partial(self.engine.track, start_derivatives=False)
+            results = self._results(self._track(track, batch))
             weights, residuals = self._batch_weights(batch), self._residuals(results, batch)
-            weighted.append(
-                {o: weights[o] * residuals[o] * self._reading_factor(o) for o in self.observables}
-            )
+            terms = {o: weights[o] * residuals[o] for o in self.observables}
+            terms.update({o: np.zeros_like(results[o]) for o in self.tracked if o not in terms})
+            if self.fit_readout:
+                w, r = self._read_residuals(results, batch)
+                back = np.einsum("nab,pna->pnb", self.point_m, w * r)
+                for b, o in enumerate(PLANES):
+                    if o in terms:
+                        terms[o][:, self.read_points] = back[..., b]
+            weighted.append(terms)
         self.engine.begin_second_order()
         blocks = []
         for batch in range(self.num_batches):
-            blocks.append(self.engine.second_order(batch, weighted[batch]))
+            blocks.append(self._second_order(batch, weighted[batch]))
             self.send_reply(UncertaintyProgress(self.worker_id))
         return blocks
 
     def _residual_blocks(
-        self, blocks: SecondOrderBlocks, terms: list[tuple], n_knobs: int
+        self, blocks: SecondOrderBlocks, results: dict[str, np.ndarray], batch: int, n_knobs: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """``Σ w r ∂²m_obs`` of one batch over (knobs, gains): ``(kk, start, start_start)``.
+        """``Σ w r ∂²(M m)`` of one batch over (knobs, readout): ``(kk, start, start_start)``.
 
-        ``m_obs = (1 + g) m``: the knob and start blocks are MAD-NG's (it was sent ``w r (1 + g)``);
-        a gain only multiplies, so its mixed derivatives are ``∂m/∂k`` and ``∂m/∂c0`` of the tracked
-        position, and the gain-gain block is zero.
+        The knob and start blocks are MAD-NG's (it was sent ``Mᵀ w r``). The readout's mixed
+        derivatives are ``∂M/∂p ∂m/∂k`` and ``∂M/∂p ∂m/∂c0``; its own block is ``∂²M/∂p∂q m``.
         """
         k = self.n_reply_knobs
         kk = np.zeros((n_knobs, n_knobs))
         kk[:k, :k] = blocks.knob_knob
         start = np.zeros((len(blocks.start_start), 4, n_knobs))
         start[:, :, :k] = blocks.knob_start.transpose(0, 2, 1)
-        if self.fit_gains:
-            points = np.flatnonzero(self.has_gain)
-            for observable, jacobian, d_dc0, weight, residual in terms:
-                if observable not in PLANES:
-                    continue
-                plane_idx = PLANES.index(observable)
-                columns = k + plane_idx * self.n_gain_bpms + self.point_gain_index[points]
-                tracked_wr = (weight * residual)[:, points] / self._gain_factor(plane_idx)[points]
-                cross = np.einsum("pkn,pn->kn", jacobian[:, :k][:, :, points], tracked_wr)
-                knobs = np.arange(k)
-                np.add.at(kk, (knobs[:, None], columns[None, :]), cross)
-                np.add.at(kk, (columns[:, None], knobs[None, :]), cross.T)
-                np.add.at(
-                    start,
-                    (slice(None), slice(None), columns),
-                    d_dc0[:, :, points] * tracked_wr[:, None, :],
-                )
+        if not self.fit_readout:
+            return kk, start, blocks.start_start
+        w, r = self._read_residuals(results, batch)
+        wr = w * r  # (p, n, 2)
+        per_bpm = self.readout.per_bpm
+        columns = k + self.read_bpms[:, None] * per_bpm + np.arange(per_bpm)  # (n, k)
+        # v[p, n, j, b] = Σ_a w r_a ∂M_ab/∂p_j
+        v = np.einsum("pna,njab->pnjb", wr, self.point_dm)
+        cross = np.einsum("pknb,pnjb->knj", results["tracked_dk"][:, :k], v)
+        knobs = np.arange(k)
+        np.add.at(kk, (knobs[:, None, None], columns[None]), cross)
+        np.add.at(kk, (columns[None], knobs[:, None, None]), cross)
+        own = np.einsum("pna,njlab,pnb->njl", wr, self.point_d2m, results["tracked"])
+        np.add.at(kk, (columns[:, :, None], columns[:, None, :]), own)
+        start_cross = np.einsum("pcnb,pnjb->pcnj", results["tracked_dc0"], v)
+        np.add.at(start, (slice(None), slice(None), columns), start_cross)
         return kk, start, blocks.start_start
 
     def _compute_uncertainty_parts(self, n_knobs: int) -> dict[str, UncertaintyPart]:
         """This worker's uncertainty part for each requested Hessian; one second-order pass serves all."""
         hessians = self.uncertainty_hessians
-        second_order = self._second_order_blocks() if "true" in hessians else None
-        return {
-            hessian: self._compute_uncertainty_part(
-                n_knobs, second_order if hessian == "true" else None
-            )
-            for hessian in hessians
-        }
+        # Gauss-Newton first: the second-order pass switches the engine to order-2 maps for good.
+        parts = {}
+        if "gauss_newton" in hessians:
+            parts["gauss_newton"] = self._compute_uncertainty_part(n_knobs, None)
+        if "true" in hessians:
+            parts["true"] = self._compute_uncertainty_part(n_knobs, self._second_order_blocks())
+        return {hessian: parts[hessian] for hessian in hessians}
 
     def _compute_uncertainty_part(
         self, n_knobs: int, second_order: list[SecondOrderBlocks] | None
@@ -693,9 +840,8 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         normal = np.zeros((n_knobs, n_knobs))
         ids, sensitivities, variances = [], [], []
         for batch in range(self.num_batches):
-            results = self._results(
-                self.engine.track(batch, start_derivatives=True), gain_columns=True
-            )
+            track = partial(self.engine.track, start_derivatives=True)
+            results = self._results(self._track(track, batch), readout_columns=True)
             weights = self._batch_weights(batch)
             residuals = self._residuals(results, batch)
             n_particles = len(self.init_reading_ids[batch])
@@ -711,7 +857,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
                 terms.append((observable, jacobian, d_dc0, weight, residuals[observable]))
             if second_order is not None:
                 extra_knobs, extra_start, extra_start_start = self._residual_blocks(
-                    second_order[batch], terms, n_knobs
+                    second_order[batch], results, batch, n_knobs
                 )
                 normal += extra_knobs
                 start += extra_start

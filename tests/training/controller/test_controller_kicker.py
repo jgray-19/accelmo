@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -27,7 +28,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.serial
@@ -39,6 +40,7 @@ def _build_kicker_controller(
     seq_psb: Path,
     loaded_psb_interface: MadInterface,
     flattop_turns: int = 10,
+    optimise_momenta: bool = False,
     **parameters: object,
 ) -> tuple[KickerFitter, dict[str, float]]:
     magnet_range = "$start/$end"
@@ -59,10 +61,11 @@ def _build_kicker_controller(
             kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
             sequence_file=seq_psb,
             errors={"quad": {"k1"}},
+            dipole_fshift=False,
         ),
         optimiser_config,
         QUAD_RUNTIME,
-        QUAD_TRACKING_DATA,
+        replace(QUAD_TRACKING_DATA, optimise_momenta=optimise_momenta),
         SequenceConfig(magnet_range=magnet_range),
         single_measurement_config(
             off_magnet_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
@@ -71,7 +74,7 @@ def _build_kicker_controller(
         flattop_turns,
         options=FitterOptions(
             output_config=OutputConfig(
-                mad_logfile=tmp_path / "mad_logfile_kicker.log",
+                engine_logfile=tmp_path / "engine_logfile_kicker.log",
                 write_run_log=False,
             ),
             true_strengths=magnet_strengths.copy(),
@@ -121,6 +124,7 @@ def test_check_degeneracy_finds_the_quad_behind_the_last_bpm(
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
         flattop_turns=1,
+        optimise_momenta=True,
     )
     report = one_turn.check_degeneracy()
     assert len(report.knob_names) == 48
@@ -136,6 +140,7 @@ def test_check_degeneracy_finds_the_quad_behind_the_last_bpm(
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
         flattop_turns=4,
+        optimise_momenta=True,
     )
     report = four_turns.check_degeneracy()
     assert not report.is_degenerate
@@ -160,6 +165,7 @@ def test_fitted_start_uncertainty_is_the_marginal_of_the_joint_fit(
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
         flattop_turns=4,
+        optimise_momenta=True,
         fit_start_coords=True,
         uncertainty_hessian="gauss_newton",
     )
@@ -197,6 +203,7 @@ def test_knob_prior_bounds_the_reported_uncertainty(
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
         flattop_turns=4,
+        optimise_momenta=True,
         fit_start_coords=True,
         uncertainty_hessian="gauss_newton",
     )
@@ -211,6 +218,7 @@ def test_knob_prior_bounds_the_reported_uncertainty(
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
         flattop_turns=4,
+        optimise_momenta=True,
         fit_start_coords=True,
         uncertainty_hessian="gauss_newton",
         knob_sigmas={"dk1l": width},
@@ -243,7 +251,7 @@ def test_controller_quad_opt_with_kicker(
     )
     logger.info(
         "Starting kicker controller with logfile at %s",
-        tmp_path / "mad_logfile_kicker.log",
+        tmp_path / "engine_logfile_kicker.log",
     )
 
     initial_loss = evaluate_controller_worker_loss(ctrl, ctrl.machine.initial_knobs)

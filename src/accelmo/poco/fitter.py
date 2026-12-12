@@ -7,17 +7,23 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 
 from accelmo.dashboard import FitDashboard
+from accelmo.fitting.bpm_readout import roll_names
 from accelmo.fitting.lifecycle import run_with_workers
 from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
 from accelmo.fitting.pool import WorkerPool
-from accelmo.fitting.priors import add_quadratic_prior, inverse_variances, knob_sigma_array
+from accelmo.fitting.priors import (
+    Priors,
+    knob_sigma_array,
+    ridge_prior,
+)
 from accelmo.fitting.protocol import Evaluate, GradReply, Start
 from accelmo.fitting.reduction import reduce_replies
 from accelmo.fitting.results import FitDiagnostics, FitResult
 from accelmo.fitting.setup import MachineSetup
-from accelmo.fitting.uncertainty import hessian_uncertainties, warn_if_singular
+from accelmo.fitting.uncertainty import covariance, hessian_uncertainties, warn_if_singular
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.fitting.worker_logging import WORKER_LOG_PATH
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
@@ -26,8 +32,6 @@ from accelmo.poco.workers.closed_twiss import Observable, ObservableKind
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
-
-    import pandas as pd
 
     from accelmo.config import WorkerRuntime
     from accelmo.fitting.config import OutputConfig, SequenceConfig
@@ -48,7 +52,7 @@ logger = logging.getLogger(__name__)
 #: ``betx``/``bety``/``alfx``/``alfy`` are the physical-plane projections, never
 #: ``beta11``/``beta22``/``alfa11``/``alfa22`` (MAD-NG's generalised-mode
 #: columns, only meaningful with ``coupling=true`` -- see
-#: ``run_closed_twiss_init.mad``). Phase advance has no such projected name in
+#: ``mad_scripts/closed_orbit``). Phase advance has no such projected name in
 #: MAD-NG (confirmed against its own optical-function name list: only
 #: ``mu``/``dmu`` with a mode-index suffix exist, no ``mux``/``muy``), so
 #: ``mu1``/``mu2`` remain mode-indexed on both sides here.
@@ -101,22 +105,22 @@ DEFAULT_OBSERVABLES: tuple[str, ...] = (
 class _KnobProblem(LMProblem):
     """The closed-orbit objective over the shared knobs, summed over the workers.
 
-    The workers return the physical chi²; ``prior`` is ``diag(1/sigma²)``, centred on the ideal
-    zero-error lattice (not on the optimisation start).
+    The workers return the physical chi²; ``priors`` are centred on the ideal zero-error lattice
+    (not on the optimisation start).
     """
 
     def __init__(
         self,
         knob_names: list[str],
         evaluate_workers: Callable[..., list[GradReply]],
-        prior: np.ndarray,
+        priors: Priors,
         history: list,
         *,
         loss_only_trials: bool,
     ) -> None:
         self.knob_names = knob_names
         self.evaluate_workers = evaluate_workers
-        self.prior = prior
+        self.priors = priors
         self.history = history
         self.loss_only_trials = loss_only_trials
 
@@ -129,7 +133,7 @@ class _KnobProblem(LMProblem):
         )
         if reduced.particle_lost:
             return None
-        return reduced.loss + float(params @ self.prior @ params)
+        return reduced.loss + self.priors.loss(params)
 
     def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
         reduced = reduce_replies(self.evaluate_workers(self.knobs(params)), len(self.knob_names))
@@ -139,10 +143,10 @@ class _KnobProblem(LMProblem):
             return LMPoint(reduced.loss, reduced.grad, 2.0 * reduced.normal, failed=True)
         if iteration == 0:
             warn_if_singular(reduced.normal, self.knob_names)  # before the prior is added
-        loss, grad, hessian = add_quadratic_prior(
-            reduced.loss, reduced.grad, 2.0 * reduced.normal, params, self.prior
+        loss, grad, hessian = self.priors.terms(params)
+        return LMPoint(
+            reduced.loss + loss, reduced.grad + grad, 2.0 * reduced.normal + hessian, failed=False
         )
-        return LMPoint(loss, grad, hessian, failed=False)
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
         self.history.append((self.knobs(params), float(point.loss)))
@@ -192,6 +196,8 @@ class LMFitter:
         self.history: list[tuple[dict[str, float], float]] = []
         #: Posterior inverse covariance (data + prior) at the best knobs of the last run, in knob order.
         self.posterior_normal: np.ndarray | None = None
+        #: Posterior covariance over the knobs and extra parameters, set by solvers that have it.
+        self.posterior_covariance: pd.DataFrame | None = None
         self.dashboard = FitDashboard(self.fit_label)
         self.dashboard.skip("data")
         self.dashboard.skip("uncertainty")
@@ -243,10 +249,7 @@ class LMFitter:
 
         def body() -> tuple[dict[str, float], np.ndarray | None]:
             with self.dashboard.phase("workers"):
-                for worker_id, (config, data) in enumerate(self.worker_payloads):
-                    pool.spawn(self.worker_class, worker_id, data, config, self.runtime).send(
-                        Start(dict(initial_knobs))
-                    )
+                self.start_workers(pool)
             self.dashboard.fact("workers", len(self.worker_payloads))
             self.dashboard.fact("knobs", len(knob_names))
             return self._solve(pool.channels, run_log)
@@ -268,15 +271,32 @@ class LMFitter:
             sigmas = np.full(len(knob_names), np.nan)
         else:
             sigmas = hessian_uncertainties(normal_matrix)
+        posterior = self.posterior_covariance
+        if (
+            posterior is None
+            and normal_matrix is not None
+            and self.machine.output_config.include_uncertainty
+            and sigmas.size == len(knob_names)
+        ):
+            posterior = pd.DataFrame(covariance(normal_matrix), knob_names, knob_names)
         return FitResult(
             knobs=self.machine.accelerator.format_result_knobs(knobs),
-            uncertainties=self.machine.accelerator.format_result_knobs(
+            uncertainties=self.machine.accelerator.format_result_uncertainties(
                 dict(zip(knob_names, sigmas.tolist(), strict=False))
             ),
             diagnostics=self.diagnostics,
             extra=self._extra_result(),
             extra_uncertainties=self._extra_uncertainties(),
+            fit_knobs=dict(knobs),
+            covariance=posterior,
         )
+
+    def start_workers(self, pool: WorkerPool) -> None:
+        """Spawn one worker per payload in ``pool``, each at the initial knobs."""
+        for worker_id, (config, data) in enumerate(self.worker_payloads):
+            pool.spawn(self.worker_class, worker_id, data, config, self.runtime).send(
+                Start(dict(self.machine.initial_knobs))
+            )
 
     def _extra_result(self) -> dict[str, float]:
         """Fitted parameters that are not model knobs."""
@@ -297,7 +317,7 @@ class LMFitter:
             b2_errors=self.b2_errors,
             bad_bpms=unmeasured + list(self.sequence_config.bad_bpms or []),
             debug=self.debug,
-            mad_logfile=self.machine.output_config.mad_logfile,
+            engine_logfile=self.machine.output_config.engine_logfile,
             python_logfile=self.machine.output_config.python_logfile,
         )
 
@@ -316,7 +336,7 @@ class LMFitter:
         problem = _KnobProblem(
             knob_names,
             lambda knobs, **kwargs: self._evaluate_workers(channels, knobs, **kwargs),
-            np.diag(inverse_variances(self.knob_sigma)),
+            Priors([ridge_prior("knob", self.knob_sigma)], len(knob_names)),
             self.history,
             loss_only_trials=self.loss_only_trials and not self.machine.accelerator.optimise_energy,
         )
@@ -344,6 +364,7 @@ class LMFitter:
             start_knobs=dict(zip(param_names, initial.tolist(), strict=True)),
             knob_sigmas=dict(zip(self.machine.knob_names, self.knob_sigma, strict=True)),
             gain_names=gain_names or [],
+            roll_names=roll_names(gain_names or []),
             loss_is_total=True,
             unit="iter",
             rate_name="λ",

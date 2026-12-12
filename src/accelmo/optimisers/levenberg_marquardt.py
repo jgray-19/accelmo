@@ -6,8 +6,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from threadpoolctl import threadpool_limits
 
 from accelmo.optimisers.base import BestTracker
+
+# More threads make the dense solve spike next to live worker processes
+SOLVE_BLAS_THREADS = 8
 
 
 @dataclass(frozen=True)
@@ -205,10 +209,11 @@ class LevenbergMarquardtOptimiser:
             diag = np.abs(np.diag(damped))
             floor = 1e-12 * max(1.0, float(np.max(diag)))
             damped = damped + np.diag(self.damping * np.maximum(diag, floor))
-        try:
-            return np.linalg.solve(damped, -grad)
-        except np.linalg.LinAlgError:
-            return np.linalg.lstsq(damped, -grad, rcond=None)[0]
+        with threadpool_limits(limits=SOLVE_BLAS_THREADS, user_api="blas"):
+            try:
+                return np.linalg.solve(damped, -grad)
+            except np.linalg.LinAlgError:
+                return np.linalg.lstsq(damped, -grad, rcond=None)[0]
 
     def state_dict(self) -> dict[str, Any]:
         """Return optimiser internal state as a serialisable dictionary."""

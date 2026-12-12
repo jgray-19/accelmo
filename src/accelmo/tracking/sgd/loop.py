@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.linalg import block_diag
 
 from accelmo.fitting.protocol import Evaluate
 from accelmo.fitting.reduction import reduce_replies
@@ -23,13 +24,12 @@ if TYPE_CHECKING:
 
     from accelmo.config import OptimiserConfig
     from accelmo.dashboard import FitDashboard
+    from accelmo.fitting.priors import Priors
     from accelmo.fitting.protocol import WorkerChannels
     from accelmo.runlog import RunLog
     from accelmo.tracking.config.models import CheckpointConfig
 
 LOGGER = logging.getLogger(__name__)
-#: Starting value for a ``pt`` knob that starts at exactly zero.
-PT_SEED = 1e-6
 OPTIMISERS = {cls.OPTIMISER_NAME: cls for cls in (AdamOptimiser, LBFGSOptimiser)}
 
 
@@ -77,7 +77,7 @@ class SGDLoop:
         self.config = config
         self.num_batches = num_batches
         self.gain_names: list[str] = []
-        self.gain_ridge = 0.0
+        self.priors: Priors | None = None
         self.smoothed_loss_change = 0.0
         #: Best knobs so far and their selection loss; empty until the first epoch.
         self.best: BestTracker[dict[str, float]] = BestTracker(value={})
@@ -106,27 +106,26 @@ class SGDLoop:
         loss_callback: Callable[[int, float, float | None, float, float], None] | None = None,
         epoch_end_hook: Callable[[dict[str, float], dict[str, float]], str | None] | None = None,
         gain_names: list[str] | None = None,
-        gain_ridge: float = 0.0,
+        priors: Priors | None = None,
     ) -> dict[str, float]:
         """Optimise from ``knobs`` and return the best knobs found.
 
         The loss is the training chi-square per weighted point (``n_points``). ``validation_loss_fn``
         scores the knobs after each epoch on held-out data; ``epoch_end_hook``
         runs after best-selection and returns a note for the log line.
-        ``gain_names`` are BPM gains carried in the knobs but not stepped by the
-        optimiser: after every batch each is set to its least-squares value given the
-        current magnets, ``Σ w m (y - m) / (Σ w m² + gain_ridge / num_batches)``, from
-        the sums the workers return; ``gain_ridge`` is the prior's ``1/σ²`` in the
-        same units. ``dashboard`` is redrawn after every epoch.
+        ``gain_names`` are the BPM readout parameters (BPM by BPM, as
+        :class:`~accelmo.fitting.bpm_readout.ReadoutLayout` orders them), carried in the
+        knobs but not stepped by the optimiser: after every batch each BPM's take a
+        Gauss-Newton step at the current magnets from the sums the workers return. ``priors``
+        (over ``knob_names`` then ``gain_names``, as the LM's) add ``1/num_batches`` of their
+        loss and derivatives to every batch. The gains enter linearly, so for them the step lands
+        on the least-squares (MAP) value. ``dashboard`` is redrawn after every epoch.
         """
         self.gain_names = list(gain_names or [])
-        self.gain_ridge = gain_ridge
+        self.priors = priors
         if self.gain_names:
             knobs = {**knobs, **{k: knobs.get(k, 0.0) for k in self.gain_names}}
         checkpointer = OptimisationCheckpointer(self, checkpoint_config)
-
-        if knobs.get("pt") == 0.0:
-            knobs = {**knobs, "pt": PT_SEED}
 
         prev_loss = None
         start_epoch = 0
@@ -211,14 +210,22 @@ class SGDLoop:
         for batch in range(self.num_batches):
             channels.send_all(Evaluate(knobs, batch))
             reduced = reduce_replies(channels.recv_all(), len(self.knob_names))
-            loss += reduced.loss
-            grad += reduced.grad
+            prior = self._prior_terms(knobs)
             particle_lost = particle_lost or reduced.particle_lost
-            if not particle_lost:
-                knobs = self._step(knobs, reduced.grad * self.num_batches / n_points, lr)
-                if self.gain_names:
-                    assert reduced.extra_sum is not None
-                    knobs = {**knobs, **self._best_gains(reduced.extra_sum)}
+            if particle_lost:
+                loss += reduced.loss
+                grad += reduced.grad
+                continue
+            prior_loss, prior_grad, prior_hess = prior
+            m = len(self.knob_names)
+            batch_grad = reduced.grad + prior_grad[:m] / self.num_batches
+            loss += reduced.loss + prior_loss / self.num_batches
+            grad += batch_grad
+            knobs = self._step(knobs, batch_grad * self.num_batches / n_points, lr)
+            if self.gain_names:
+                assert reduced.extra_sum is not None
+                readout_prior = (prior_grad[m:], prior_hess[m:, m:])
+                knobs = {**knobs, **self._readout_step(knobs, reduced.extra_sum, readout_prior)}
 
         if particle_lost:
             LOGGER.warning(
@@ -238,12 +245,32 @@ class SGDLoop:
         params = np.array([knobs[k] for k in self.knob_names])
         return {**knobs, **dict(zip(self.knob_names, self.optimiser.step(params, grad, lr)))}
 
-    def _best_gains(self, sums: np.ndarray) -> dict[str, float]:
-        """The least-squares gains from one batch's summed ``(Σ w m (y - m), Σ w m²)``."""
-        numerator, curvature = sums
-        curvature = curvature + self.gain_ridge / self.num_batches
-        gains = np.divide(numerator, curvature, out=np.zeros_like(numerator), where=curvature > 0)
-        return dict(zip(self.gain_names, gains.tolist()))
+    def _prior_terms(self, knobs: dict[str, float]) -> tuple[float, np.ndarray, np.ndarray]:
+        """The priors' loss, gradient and Hessian over ``knob_names`` then ``gain_names``."""
+        names = [*self.knob_names, *self.gain_names]
+        if self.priors is None:
+            return 0.0, np.zeros(len(names)), np.zeros((len(names),) * 2)
+        return self.priors.terms(np.array([knobs[name] for name in names]))
+
+    def _readout_step(
+        self,
+        knobs: dict[str, float],
+        sums: np.ndarray,
+        prior: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> dict[str, float]:
+        """One Gauss-Newton step of every readout parameter from one batch's summed
+        ``(Jᵀ W r, Jᵀ W J)`` per BPM plus ``1/num_batches`` of the priors' (gradient, Hessian).
+
+        An unobserved BPM without a prior has a zero block and keeps its parameters.
+        """
+        params = np.array([knobs[name] for name in self.gain_names])
+        normal = block_diag(*sums[..., 1:])
+        rhs = sums[..., 0].ravel()
+        if prior is not None:  # the priors' chi² derivatives, halved like the sums
+            normal = normal + prior[1] / (2.0 * self.num_batches)
+            rhs = rhs + prior[0] / (2.0 * self.num_batches)
+        step = np.linalg.pinv(normal) @ rhs
+        return dict(zip(self.gain_names, (params - step).tolist(), strict=True))
 
     def _select_best(self, state: EpochState) -> bool:
         """Record ``state`` as the best epoch if its loss is the lowest so far."""

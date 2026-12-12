@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 import tfs
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC
 
 if TYPE_CHECKING:
@@ -55,16 +55,12 @@ def _write_b2_error_table(
     return k1l_values
 
 
-def _get_bend_dknl2(interface: MadInterface, name: str) -> float:
-    """Return the quadrupole perturbation dknl[2] applied to a bend (0 if none)."""
+def _get_bend_k1l(interface: MadInterface, name: str) -> float:
+    """Return the thin quadrupole kick knl[2] of a bend (0 when it has no knl)."""
     interface.mad.send(
         f"""
 local element = loaded_sequence['{name}']
-local value = 0
-if MAD.typeid.is_deferred(element.dknl) then
-    value = element.dknl[2] or 0
-end
-{interface.py_name}:send(value)
+{interface.py_name}:send(element.knl and element.knl[2] or 0)
 """
     )
     return float(interface.mad.recv())
@@ -107,32 +103,34 @@ def test_lhc_b2_errors_require_a_machine_state(seq_b2: Path, tmp_path: Path) -> 
 
 
 @pytest.mark.slow
-def test_lhc_b2_errors_route_to_dknl_and_keep_twiss_stable(
-    seq_b2: Path, tune_knobs: Path, tmp_path: Path
-) -> None:
+def test_lhc_b2_errors_add_to_knl2_and_keep_twiss_stable(seq_b2: Path, tmp_path: Path) -> None:
     clean = MadInterface(
         accelerator=LHC(beam=2, kinetic_energy=6800.0, sequence_file=seq_b2, seq_dir=1)
     )
     names, lengths = _get_bend_sample(clean)
     assert names, "Expected to find at least one LHC bend"
     untouched_name = _find_untouched_bend(clean, names)
-    assert clean.run_twiss(observe=0) is not None
+    nominal = clean.run_twiss(observe=0)
+    nominal_k1l = {name: _get_bend_k1l(clean, name) for name in [*names, untouched_name]}
     del clean
 
     error_file = tmp_path / "b2.errors"
     k1l_values = _write_b2_error_table(error_file, names, lengths)
+    # Beam-2 trims that cancel the tune shift of these errors
+    compensation = tmp_path / "b2_tune_knobs.txt"
+    compensation.write_text("dqx.b2\t-0.426540\ndqy.b2\t0.376529\n")
 
     with_errors = MadInterface(
         accelerator=LHC(beam=2, kinetic_energy=6800.0, sequence_file=seq_b2, seq_dir=1),
         b2_errors=error_file,
-        machine_state=tune_knobs,
+        machine_state=compensation,
     )
-    # Each errored bend carries its K1L in the dknl[2] (quadrupole) slot.
+    # Each errored bend's knl[2] grows by its K1L; other bends are unchanged.
     for name in names:
-        assert _get_bend_dknl2(with_errors, name) == pytest.approx(
-            k1l_values[name], rel=0.0, abs=1e-15
-        ), name
-    # Bends absent from the table keep an empty perturbation table.
-    assert _get_bend_dknl2(with_errors, untouched_name) == 0.0
-    # Small b2 errors shift the tunes but must NOT destabilise twiss.
-    assert with_errors.run_twiss(observe=0) is not None
+        delta = _get_bend_k1l(with_errors, name) - nominal_k1l[name]
+        assert delta == pytest.approx(k1l_values[name], rel=1e-9, abs=1e-15), name
+    assert _get_bend_k1l(with_errors, untouched_name) == nominal_k1l[untouched_name]
+    # The compensated lattice is stable at the nominal tunes.
+    errored = with_errors.run_twiss(observe=0)
+    assert errored.q1 == pytest.approx(nominal.q1, abs=1e-4)
+    assert errored.q2 == pytest.approx(nominal.q2, abs=1e-4)

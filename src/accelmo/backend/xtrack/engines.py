@@ -8,6 +8,7 @@ parametric turn and the fixed-point shift ``d(orbit_s)/dk = R_s (I - R)^-1 P + P
 from __future__ import annotations
 
 import logging
+from importlib.metadata import version
 from typing import TYPE_CHECKING
 
 import madng_tpsa
@@ -17,7 +18,9 @@ from xtrack.tpsa._knobs import KnobParameters
 
 from accelmo.backend.protocol import ClosedSolution, TrackResult
 from accelmo.backend.xtrack.closed_orbit import COORD_INDEX, COORDS, ClosedOrbitSolver
-from accelmo.backend.xtrack.model import XtrackModel, _range_indices
+from accelmo.backend.xtrack.model import XtrackModel
+from accelmo.backend.xtrack.sequence import range_indices
+from accelmo.backend.xtrack.starts import ParticleStarts
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -31,6 +34,11 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 #: One Yoshida-6 slice; LHC orbit responses match 128 kicks to 2e-11 relative.
 CLOSED_ORBIT_MULTIPOLE_KICKS = 7
+#: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
+SECOND_DERIVATIVES = False
+#: Knob suffix -> the element field it drives, for the fields xtrack holds as plain doubles only
+#: (not in the element's ``_float_or_tpsa_fields``): such a knob cannot be a TPSA parameter.
+NON_TPSA_KNOBS = {".tilt": "rot_s_rad", ".volt": "ACDipole volt"}
 
 
 def _monomials(n_knobs: int) -> np.ndarray:
@@ -45,6 +53,8 @@ def _model(
     config: WorkerConfig, init_knobs: Mapping[str, float], geometry: TrackGeometry | None = None
 ) -> XtrackModel:
     """The worker's model: ``geometry``'s segment, cycled; the whole ring, uncycled, without it."""
+    if geometry is not None and geometry.anchor_mode is not None:
+        raise NotImplementedError("xtrack backend: no marker-anchored tracking")
     model = XtrackModel(
         config.accelerator,
         magnet_range=config.magnet_range,
@@ -52,9 +62,8 @@ def _model(
         bad_bpms=config.bad_bpms,
         machine_state=config.machine_state,
         initial_model_values=init_knobs,
+        b2_errors=config.b2_errors,
     )
-    if config.b2_errors is not None or (geometry is not None and geometry.anchor_mode is not None):
-        raise NotImplementedError("xtrack backend: no b2 errors or marker-anchored tracking")
     if geometry is not None:
         model.cycle_to_start(geometry.cycle_target)
         model.recount_bpms()
@@ -65,6 +74,13 @@ class _Parametric:
     """Knob parameters on a model's line; ``values`` holds the constant parts."""
 
     def __init__(self, model: XtrackModel, names: list[str]) -> None:
+        for name in names:
+            for suffix, field in NON_TPSA_KNOBS.items():
+                if suffix in name:
+                    raise NotImplementedError(
+                        f"xtrack {version('xtrack')} TPSA backend: knob {name!r} drives {field}, "
+                        "which xtrack cannot hold as a TPSA parameter"
+                    )
         self.model = model
         self.names = names
         self.descriptor = madng_tpsa.Descriptor(6, 1, num_params=len(names), param_order=1)
@@ -92,7 +108,7 @@ class _Parametric:
         self.applied = False
 
 
-class TrackingEngine:
+class TrackingEngine(ParticleStarts):
     """One parametric ``ParticlesTpsa`` track per particle."""
 
     def __init__(
@@ -120,7 +136,7 @@ class TrackingEngine:
         else:
             if plan.geometry.n_turns != 1:
                 raise NotImplementedError("xtrack backend: a named range is tracked for one turn")
-            start, stop = _range_indices(names, plan.geometry.tracking_range)
+            start, stop = range_indices(names, plan.geometry.tracking_range)
             self.ele_start, self.ele_stop = start, stop + 1
             inside = {name.upper() for name in names[start : stop + 1]}
             observed = [name for name in self.model.all_bpms if name in inside]
@@ -133,29 +149,6 @@ class TrackingEngine:
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_knobs`."""
         self.params.set(knobs)
-
-    def load_particles(
-        self, init_coords: list[list[list[float]]], init_pts: list[list[float]]
-    ) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.load_particles`."""
-        self.coords = [np.asarray(batch, dtype=float) for batch in init_coords]
-        self.offsets = [np.asarray(batch, dtype=float) for batch in init_pts]
-        self.pts = [np.array(batch) for batch in self.offsets]
-
-    def set_pts(self, pt: float, first_batch: int, last_batch: int) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.set_pts`."""
-        for batch in range(first_batch, last_batch + 1):
-            self.pts[batch] = pt + self.offsets[batch]
-
-    def set_start_coords(
-        self, x: np.ndarray, px: np.ndarray, y: np.ndarray, py: np.ndarray
-    ) -> None:
-        """See :meth:`accelmo.backend.protocol.TrackingEngine.set_start_coords`."""
-        flat = np.column_stack([np.ravel(v) for v in (x, px, y, py)])
-        first = 0
-        for batch in self.coords:
-            batch[:, :4] = flat[first : first + len(batch)]
-            first += len(batch)
 
     def _track_one(self, coords: np.ndarray, pt: float) -> np.ndarray | None:
         """``(turns * points, coords, 5 + K)`` coefficients, or ``None`` when lost."""
@@ -223,6 +216,10 @@ class TrackingEngine:
         )
         return TrackResult(obs, d_dk, d_dc0, n_lost, len(coords))
 
+    def track_plain(self, batch: int) -> TrackResult:
+        """The parametric track, no cheaper here; callers read the observables only."""
+        return self.track(batch, start_derivatives=False)
+
     def begin_second_order(self) -> None:
         """Second derivatives need MAD-NG's order-2 TPSA."""
         raise NotImplementedError(
@@ -252,8 +249,11 @@ class ClosedOrbitEngine:
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
+        observe_end: bool = False,
     ) -> None:
         del worker_id, logfile
+        if observe_end:
+            raise NotImplementedError("xtrack backend: no tune row (observe_end)")
         if extra_knobs is not None:
             raise NotImplementedError("xtrack backend: no corrector calibration (extra_knobs)")
         if optics_names:
@@ -301,6 +301,10 @@ class ClosedOrbitEngine:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
         return self.solver.solve(observables, jacobian=jacobian)
 
+    def scale_globals(self, scaled: Sequence[tuple[str, float, float, str]]) -> None:
+        """Corrector calibration needs ``extra_knobs``, which this backend refuses."""
+        raise NotImplementedError("xtrack backend: no corrector calibration (scale_globals)")
+
     def close(self) -> None:
         """Release the line."""
         self.model.close()
@@ -314,12 +318,12 @@ def open_model(
     b2_errors: Path | None = None,
     bad_bpms: list[str] | None = None,
     debug: bool = False,
-    mad_logfile: Path | None = None,
+    engine_logfile: Path | None = None,
     anchor_mode: str | None = None,
     anchor_markers: Sequence[str] = (),
 ) -> XtrackModel:
     """See :meth:`accelmo.backend.protocol.Backend.open_model`."""
-    del debug, mad_logfile
+    del debug, engine_logfile
     if b2_errors is not None or anchor_mode is not None or anchor_markers:
         raise NotImplementedError(
             "xtrack backend: b2 errors and tracking anchors are not supported"

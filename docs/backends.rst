@@ -6,8 +6,20 @@ and it returns the derivative of that prediction with respect to every knob. MAD
 production backend. ``xtrack`` is a reference implementation of the same interface, limited
 in scope (see `xtrack backend requirements`_) and slower (``examples/benchmark_madng_vs_xsuite_psb.py``);
 it shows what an xsuite-based fit needs. Cheetah (https://github.com/desy-ml/cheetah) is a
-possible further backend. The backend is chosen with ``Accelerator(backend="madng" | "xtrack")``;
+possible further backend. The backend is chosen with ``Accelerator(backend="madng" | "xtrack" | "mixed")``;
 the interface is :mod:`accelmo.backend.protocol`.
+
+``mixed`` is MAD-NG for everything except the loss-only trial points of tracking fits
+(``TrackingEngine.track_plain``), which run in plain xtrack (``accelmo.backend.xtrack.plain``):
+derivatives, second derivatives and closed orbits stay on MAD-NG. The xtrack engine covers
+full-ring tracking from a marker, forward and backward, with the start closure, cell-grouped
+``dk1l``, quadrupole ``tilt`` (``rot_s_rad``) and the AC kickers (four ``xt.ACDipole`` per ring,
+lag in turns). A backward track is a forced backtrack (``ACDipole`` has no backtrack) started at
+``at_turn = n_turns``; the kick is reversed with half a period of lag. On PSB ring 3
+(``tests/backend/test_mixed_plain_tracking.py``) it agrees with MAD-NG ``track_plain`` to
+1e-11 m after 200 turns and 3e-9 m after 8000 turns (signal 2e-2 m, pt = 1e-3, all knobs
+random), and takes 1.4 s instead of 70 s for 8000 turns. Zero-voltage cavities are exact drifts
+in the xtrack model: xtrack's own cavity drift differed by 3.5e-7 m per 200 turns off momentum.
 
 Backend interface
 -----------------
@@ -26,12 +38,17 @@ A backend is the module ``accelmo.backend.<name>.engines`` with:
        ``knob_values``, ``close``. No derivatives.
    * - ``TrackingEngine(config, plan: TrackRequest, init_knobs, *, worker_id, logfile)``
      - ``set_knobs``, ``load_particles``, ``set_pts``, ``set_start_coords``,
-       ``preflight``, ``track(batch, *, start_derivatives) -> TrackResult``, ``close``
+       ``set_turn_offset``, ``preflight``, ``track(batch, *, start_derivatives) -> TrackResult``,
+       ``track_plain``, ``begin_second_order``, ``second_order``, ``close``
    * - ``ClosedOrbitEngine(config, init_knobs, *, optics_names, orbit_coords, worker_id, logfile, extra_knobs=None)``
      - ``knob_names``, ``fit_pt``, ``set_knobs``, ``get_vars``, ``set_vars``, ``set_pt``,
        ``set_warm_start``, ``solve(observables, *, jacobian=True) -> ClosedSolution | None``,
-       ``close``. ``extra_knobs`` (zero-valued BPM-gain/corrector-gain knobs, ``pt`` not fitted)
-       and ``scale_globals`` are MAD-NG only
+       ``scale_globals``, ``close``. ``extra_knobs`` (zero-valued BPM-gain/corrector-gain knobs,
+       ``pt`` not fitted), ``scale_globals`` and ``observe_end`` are MAD-NG only (xtrack raises
+       ``NotImplementedError``)
+   * - ``SECOND_DERIVATIVES``
+     - ``True`` when ``TrackingEngine.second_order`` exists (true uncertainty Hessian): MAD-NG
+       and ``mixed``; xtrack ``False``
    * - ``closed_orbit_table(accelerator, magnet_strengths, pt, machine_state, columns)``
      - Plain closed-orbit table (momentum reference)
 
@@ -215,6 +232,109 @@ the sources read for this page:
   function theorem.
 * A path from the MAD-X sequences used here to a ``Segment``.
 
+Tutorial: adding a backend
+--------------------------
+
+This walks through a backend called ``mycode``. ``accelmo/backend/xtrack`` is the smallest
+complete example to copy from; ``accelmo/backend/madng`` is the production one. Nothing
+outside ``accelmo/backend`` changes except the registry and the tests.
+
+**1. Create the package.** ``src/accelmo/backend/mycode/`` with an empty ``__init__.py`` and
+``engines.py``. Add the name to ``BACKENDS`` in ``src/accelmo/backend/__init__.py``;
+``get_backend("mycode")`` imports ``accelmo.backend.mycode.engines``. If ``mycode`` is an
+optional dependency, import it inside ``engines.py`` and give a clear error in ``get_backend``,
+as for xtrack.
+
+**2. Write the model.** Put the code that holds one lattice in ``mycode/model.py``
+(xtrack: ``XtrackModel``). It must:
+
+* load ``accelerator.sequence_file`` and apply ``machine_state`` and ``b2_errors``;
+* build the knobs from ``plan_knobs(accelerator, elements)`` (``accelmo.machine.knobs``).
+  The accelerator's ``knob_group_rules()`` decide which magnets share a knob; do not
+  re-implement the grouping. Knob names and signs come from the plan;
+* expose ``knob_names``, ``all_bpms``, ``bpms_in_range``, ``nbpms`` and the ``Model`` methods
+  (``cycle_to_start``, ``recount_bpms``, ``apply_initial_model_values``, ``knob_values``,
+  ``close``). BPM selection uses ``lua_to_regex(accelerator.bpm_pattern)`` from
+  ``accelmo.machine.patterns``.
+
+Anything the backend cannot do raises ``NotImplementedError`` naming the feature, in the
+model's constructor or in the engine's, never later. xtrack does this for backward
+sequences, fitted ``pt`` and AC kickers.
+
+**3. Write the engines.** In ``mycode/engines.py``:
+
+.. code-block:: python
+
+   SECOND_DERIVATIVES = False  # True only if second_order exists
+
+
+   class TrackingEngine:
+       def __init__(self, config, plan, init_knobs, *, worker_id, logfile=None): ...
+       def set_knobs(self, knobs): ...
+       def load_particles(self, ...): ...
+       def set_pts(self, pt, first_batch, last_batch): ...
+       def set_start_coords(self, ...): ...
+       def set_turn_offset(self, turn_offset): ...
+       def preflight(self): ...
+       def track(self, batch, *, start_derivatives): ...  # -> TrackResult
+       def track_plain(self, batch): ...  # loss only, no derivatives
+       def begin_second_order(self): ...
+       def second_order(self, batch, weighted_residuals): ...
+       def close(self): ...
+
+
+   class ClosedOrbitEngine:
+       def __init__(self, config, init_knobs, *, optics_names, orbit_coords, worker_id,
+                    logfile=None, extra_knobs=None): ...
+       # set_knobs, get_vars, set_vars, set_pt, set_warm_start, scale_globals, solve, close
+
+
+   def open_model(accelerator, *, magnet_range, machine_state=None, b2_errors=None, ...): ...
+   def closed_orbit_table(accelerator, magnet_strengths, pt, machine_state, columns): ...
+
+The signatures are those of :mod:`accelmo.backend.protocol`; the shapes of ``TrackResult``
+and ``ClosedSolution`` are in its docstrings and in `Backend interface`_. Start with the
+tracking engine alone:
+
+1. ``track_plain`` returns ``TrackResult(obs=...)`` with ``obs[o]`` of shape ``(P, N)``.
+2. ``track`` adds ``d_dk[o]`` ``(P, K, N)`` and, with ``fit_start_coords``, ``d_dc0[o]``
+   ``(P, 4, N)``. ``K`` is ``len(knob_names)``.
+3. ``preflight`` tracks one particle and returns ``{"observed", "expected", "lost"}``; the worker checks the observation count against the expected one.
+4. ``begin_second_order`` / ``second_order`` are optional. Without them leave
+   ``SECOND_DERIVATIVES = False`` and the fitter uses Gauss-Newton.
+
+A method the backend does not support is a method that raises ``NotImplementedError``
+(``ClosedOrbitEngine.scale_globals`` in xtrack), not a silent no-op, except
+``set_warm_start``, which may do nothing.
+
+**4. Keep the derivatives exact.** The derivatives come from automatic differentiation or an
+exact map derivative, never from finite differences (see `Sources of the gradient`_).
+
+**5. Test it.** Copy these, change the backend name, and keep the tolerances:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Test
+     - Checks
+   * - ``tests/backend/test_backends_same_knobs.py``
+     - ``mycode`` builds the same knobs, with the same names and lengths, as MAD-NG
+   * - ``tests/mad/test_madng_xsuite_misalignment.py``
+     - orbit and Jacobian columns agree with the reference finite difference
+   * - ``tests/backend/test_xtrack_missing_madng_physics.py``
+     - every known difference from MAD-NG is a strict ``xfail`` at the old bound, and the
+       passing bound sits just above the measured residual
+
+Where ``mycode`` physically differs from MAD-NG (fringes, edge models, integrator), record each
+difference as an ``xfail`` and a row in a table like the one in `xtrack against MAD-NG 1.2.0`_.
+Do not widen a tolerance to hide it.
+
+**6. Run a fit.** Set ``Accelerator(backend="mycode")`` and run one controller test from
+``tests/training/controller/``; compare ``relative_truth_errors`` with the MAD-NG numbers in
+the test comments. ``backend="mixed"`` shows how two backends combine: ``mixed/engines.py``
+holds a MAD-NG and an xtrack engine and sends ``track_plain`` to the second.
+
 Checking a backend
 ------------------
 
@@ -256,7 +376,7 @@ xtrack 0.118.6 (``_float_or_tpsa_fields`` of each element class):
      - No ``kick``, ``knl[n]`` or ``ksl[n]`` knobs; corrector kicks are machine state only
    * - Any element: ``shift_x``, ``shift_y``, ``rot_s_rad``
      - none
-     - No misalignment knobs (``dx``, ``dy``, ``ds``, ``tilt``)
+     - No misalignment knobs (``dx``, ``dy``, ``dz``, ``tilt``)
    * - ``Cavity``, AC kickers
      - none
      - No ``volt`` knobs, no AC-kicker tracking
@@ -267,10 +387,12 @@ Other requirements of the backend:
 * The TPSA kernels contain no aperture elements; the backend drops every ``Limit*`` element
   (MAD-NG tracks with a 100 m aperture).
 * xsuite keeps no MAD-X kind; the backend reads each element's base kind from the
-  sequence file declarations (``madx_element_kinds``).
-* Not supported: backward sequences (LHC beam 2), ``sdir = -1``, fitted ``pt``, PSB cell
-  grouping, LHC bend normalisation, tracking anchors (ACD/kicker markers), b2 errors,
-  calibrated closed orbit, optics observables (closed orbit ``x, px, y, py`` only), a named
+  sequence file declarations (``accelmo.backend.xtrack.sequence.madx_element_kinds``).
+* A TPSA knob on a field outside ``_float_or_tpsa_fields`` (``tilt`` -> ``rot_s_rad``, AC-kicker
+  ``volt``) raises ``NotImplementedError`` naming the knob, the field and the xtrack version.
+  PSB cell grouping (quadrupoles and bends) and b2 errors are supported.
+* Not supported: backward sequences (LHC beam 2), ``sdir = -1``, fitted ``pt``,
+  LHC bend normalisation, tracking anchors (ACD/kicker markers), calibrated closed orbit, optics observables (closed orbit ``x, px, y, py`` only), a named
   range over more than one turn, and the momentum-reference table. Each raises
   ``NotImplementedError``.
 
@@ -280,12 +402,105 @@ Agreement with MAD-NG on PSB ring 3 (``tests/backend/test_xtrack_backend.py``,
 * Knob names and observed BPMs: identical (48 quad knobs, 16 BPMs).
 * Closed orbit from one corrector state: 5e-12 m vertical, 3e-13 m horizontal on ~1 mm; the
   corrector sign conventions agree.
-* One-turn horizontal tracking: x 6e-10 m on 5 mm, d(x)/dk 6e-9 on 4e-2.
-* Vertical plane, off momentum: with the bundled MAD-NG release (``mad_Linux`` 1.1.15)
-  d(y)/d(y0) differs by 3e-4 relative at pt = 1e-3 (1e-6 on momentum), accumulated in the
-  quadrupoles. The xsuite TPSA map equals plain xsuite tracking (2e-17 m) and finite
-  differences (6e-10). With the MAD-NG dev build (``MAD/src/mad``, or ``MAD/src/mad_fringe``)
-  the one-turn y difference drops from 3.2e-7 m to 4.3e-10 m, the same as x: the release
-  binary's off-momentum quadrupole map differs, not xsuite.
+* One-turn horizontal tracking: x 6e-10 m on 5 mm with MAD-NG's ``fshift`` off. The knob Jacobians
+  differ by 3e-7 (quadrupole edge fringe, below).
+* Vertical plane, off momentum (pt = 1e-3): 2.3e-9 m one-turn (MAD-NG 1.2.0 soft-edge term,
+  below). The 3e-7 m one-turn y difference and 3e-4 relative d(y)/d(y0) difference
+  once attributed to the MAD-NG 1.1.15 quadrupole map came from the xsuite zero-voltage
+  cavities (0.943 m each, eight in PSB ring 3), whose drift is not exact; the model now
+  replaces them by exact drifts. Not rerun with the 1.1.15 binary.
 * Closed orbit with quad knobs at ±2e-3 and correctors on: 1e-4 relative. The knob enters
   MAD-NG as ``dknl[2]`` and xsuite as a thick ``k1`` change, which are different maps.
+
+
+xtrack against MAD-NG 1.2.0
+---------------------------
+
+MAD-NG 1.2.0 models three effects that xtrack (0.119.3) does not. Each is a strict xfail in
+``tests/backend/test_xtrack_missing_madng_physics.py`` at the bound the codes met before
+1.2.0, so the suite fails when xtrack gains the effect and the workaround can go.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 30 28 24
+
+   * - Effect
+     - Size on PSB ring 3
+     - Switch
+     - Handling
+   * - Orbit shift of the dipole soft edge (``fshift``, ``fshiftx``; release notes of 1.2.0,
+       with finite ``fint`` and ``hgap``)
+     - 2e-7 m after one turn on a 1 mm orbit; about 1e-4 m in the 200-turn tracking tests
+     - ``Accelerator(dipole_fshift=False)``: ``MadInterface`` calls
+       ``disable_dipole_fshift()`` (``fshift = fshiftx = 0`` on every bend, with a warning)
+     - Comparisons with xtrack build their accelerators with ``dipole_fshift=False``.
+       ``test_madng_fshift_not_in_xtrack``
+   * - Soft-edge term of order k0\ :sup:`2` of the dipole fringe (generator
+       ``c4 y^3 py``, ``c4 = (q k0)^2 / (6 (1 + delta)^2``)
+     - dy 5.8e-11 m per turn at y = 1 mm; 2e-8 m after 200 turns, up to 4e-6 m with the
+       ACD amplitude
+     - None: only a hard edge (``fint = 0`` or ``hgap = 0`` in both codes) removes it
+     - Per-plane tolerances (``SOFT_EDGE_TOL``) in the passing comparisons.
+       ``test_madng_soft_edge_y3_not_in_xtrack``, ``test_madng_soft_edge_not_in_xtrack_plain``
+   * - k1 derivative of the quadrupole edge fringe in the TPSA map
+     - A single quadrupole (k1 = 0.8, 0.6 m): TPSA and central differences differ by 5e-9 in
+       d(x, px, y, py)/d(k1), each edge keeps about half of its fringe derivative; 1e-12 with
+       the fringe off. PSB ring 3: knob Jacobians off by 3e-7
+     - ``Accelerator(quadrupole_fringe=False)`` removes the fringe in both codes
+     - The tracked coordinates are correct; only the Jacobian of the xtrack backend is
+       affected. ``test_xtrack_jacobian_matches_madng``, ``test_xtrack_derivatives_equal_its_differences``,
+       ``test_quadrupole_tpsa_derivative_with_fringe``
+
+The bend edge has the same defect for ``k0``: with ``edge="linear"`` or ``"full"`` the xtrack
+closed-orbit Jacobian of a PSB bend ``dk0l`` knob differs from its own central differences by
+4.3e-4 on 5.9 (1.7e-3 on 11.7 for a grouped cell knob), and by 3.8e-9 with the edges suppressed;
+MAD-NG matches its differences to 5e-9 (``scratch_tmp/speed_audit/bend_jac_fd.py``,
+``test_grouped_bend_orbit_jacobian_matches_madng``, strict xfail in
+``tests/backend/test_xtrack_tpsa_knob_families.py``).
+
+MAD-NG's own derivatives are exact with the quadrupole fringe on
+(``test_madng_derivatives_equal_its_differences``), and the xtrack TPSA derivative without
+the fringe is exact (``test_quadrupole_tpsa_derivative_without_fringe``).
+
+The first and third rows come from the configuration, not the code: ``dipole_fshift`` and
+``quadrupole_fringe`` are accelmo accelerator arguments (``quadrupole_fringe`` is true for PSB).
+``MadInterface`` applies them to the MAD-NG sequence on creation; the xtrack model reads
+``quadrupole_fringe`` to enable the quadrupole edges.
+
+
+Speed-ups and their evidence
+----------------------------
+
+Each speed-up is exact (the result is unchanged up to float roundoff) or was removed. Measured on
+cs-ccr-optics1, one thread, MAD-NG 1.2.0, PSB ring 3 and LHC beam 1
+(``scratch_tmp/SPEED_AUDIT_REPORT.md``).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 30 40
+
+   * - Speed-up
+     - Change when switched off
+     - Gain
+   * - Zero-field magnet removal (MAD-NG and xtrack)
+     - PSB none; LHC tracking 1e-13 relative
+     - LHC closed orbit 0.17 s instead of 0.20-0.23 s
+   * - Loss-only plain tracking (``track_plain``)
+     - None
+     - PSB ACD 25 %; LHC one pass 2.4x
+   * - Closed-orbit predicted start ``X + S (k - K)``, Newton-iterated to a step of 1e-10
+     - 1e-14 against a cold ``cofind``
+     - PSB 0.008 s instead of 0.026-0.05 s; LHC 0.16 s instead of 0.24 s
+   * - Orbit-only closed orbit (``cofind`` and one parametric track, no ``twiss``)
+     - 4e-15 in the Jacobian
+     - PSB 4x, LHC 28x
+   * - Malloc settings of the MAD-NG process (``MAD_MALLOC_ENV``)
+     - None
+     - Not measurable on the PSB ACD Hessian (8.2 s either way)
+   * - ``mixed`` backend (xtrack for ``track_plain``)
+     - Not exact: 2e-8 m in y after 50 turns on a 1e-2 m signal (MAD-NG soft-edge term)
+     - 10-20x on the loss-only points
+
+MAD-NG tracks every script, the Hessian included, with ``method = 6``
+(``accelmo.backend.madng.scripts.TRACK_METHOD``): ``method = 4`` for the Hessian or for the LHC
+sextupoles gave no measurable gain.

@@ -1,0 +1,84 @@
+-- Closed orbit with the knobs as plain numbers (call between knobs_to_plain() and knobs_to_param()): cofind from a plain
+-- start builds its own 6-variable map. Returns the one-turn map; its status is 'stable' at a closed orbit.
+-- Warm start of the next cofind: the last converged closed orbit (x, px, y, py) of the SAME machine state. The worker sets the
+-- global ``co_key`` (series index, role, pt) before each solve, so every state keeps its own start and one series' orbit never
+-- seeds another's (different corrector kick, other momentum). Without ``co_key`` every solve shares the key 'default'.
+co_key = 'default'
+orbit_method = 6  -- the engine sets the accelerator's value
+local co_by_key = {}
+local cofind_log = os.getenv('COFIND_LOG')
+local function log_failure(stage, detail)
+    if not cofind_log then return end
+    local f = io.open(cofind_log, 'a')
+    if f then f:write(stage, ' ', tostring(detail), '\n') f:close() end
+end
+
+local function run_cofind(atexit, start)
+    local X0 = { pt = x0map.pt:get0() }  -- the fixed momentum pinned by the worker on x0map
+    if start then X0.x, X0.px, X0.y, X0.py = start[1], start[2], start[3], start[4] end
+    local _, mflw = cofind{
+        sequence = loaded_sequence,
+        method   = orbit_method,
+        cotol    = 1e-12,
+        observe  = 1,
+        X0       = X0,
+        save     = false,
+        atexit   = atexit,
+    }
+    return mflw[1]
+end
+
+-- Predicted start of the next closed-orbit solve. For every state (co_key) keep the last converged orbit X, the knob values K it
+-- belongs to and, once a parametric solve has run, S = dX*/dk (4 x num_knobs). The next solve starts at X + S (k - K), which
+-- is the closed orbit to first order in the knob change, so cofind needs far fewer passes or none at all.
+local co_base = {}
+local knob_now = vector(jac_cols)
+
+local function read_knobs(out)
+    for i, p in ipairs(knob_names) do out:seti(i, loaded_sequence[p]) end
+    return out
+end
+
+local function remember(x, S)
+    local b = co_base[co_key]
+    if not b then b = { K = vector(jac_cols) } co_base[co_key] = b end
+    b.X = x
+    read_knobs(b.K)
+    if S then b.S = S end
+end
+
+local function predicted_start()
+    local b = co_base[co_key]
+    if not (b and b.S) then return nil end
+    read_knobs(knob_now)
+    local x = vector(6)
+    for i = 1, 6 do x:seti(i, b.X[i]) end
+    for r = 1, 4 do
+        local shift, row = 0, (r - 1) * jac_cols
+        for c = 1, num_knobs do shift = shift + b.S[row + c] * (knob_now[c] - b.K[c]) end
+        x:seti(r, x[r] + shift)
+    end
+    -- The stored orbit may be at another momentum (a fitted pt moves between solves): start at the pinned one.
+    x:seti(6, x0map.pt:get0())
+    return x
+end
+
+-- Warm start from the previous solution; a failed or unstable warm start retries from the zero orbit (the stored orbit is
+-- only replaced by a converged one, so a lost trial does not poison the next).
+local function plain_cofind(atexit)
+    local last_co = predicted_start() or co_by_key[co_key]
+    if last_co then
+        if atexit then reset_orbit() end
+        local ok, res = pcall(run_cofind, atexit, last_co)
+        if ok and res.status == 'stable' then
+            co_by_key[co_key] = res:get0()
+            remember(co_by_key[co_key])
+            return res
+        end
+        log_failure('warm_cofind_failed', ok and res.status or res)
+        if atexit then reset_orbit() end
+    end
+    local res = run_cofind(atexit, nil)
+    if res.status == 'stable' then co_by_key[co_key] = res:get0() remember(co_by_key[co_key]) else log_failure('cold_cofind_unstable', res.status) end
+    return res
+end

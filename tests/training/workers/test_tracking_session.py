@@ -13,9 +13,9 @@ from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import STOP, Ack, UncertaintyProgress
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
-from accelmo.tracking.config.tracking import TrackingPlan
 from accelmo.tracking.data_manager import FileTracks
 from accelmo.tracking.dispatch.setup import KickPlane, TrackingWorkerConfig, plan_workers
+from accelmo.tracking.plans import TrackingPlan
 from accelmo.tracking.ranges import BpmRanges
 from accelmo.tracking.session import TrackingSession
 from accelmo.tracking.uncertainty import (
@@ -411,10 +411,10 @@ def test_unknown_hessian_names_are_rejected_before_any_worker_is_touched(tmp_pat
 
 
 def test_second_order_preflight_counts_magnet_knobs_not_gains(tmp_path: Path) -> None:
-    from accelmo.fitting.bpm_gains import bpm_gain_names
+    from accelmo.fitting.bpm_readout import ReadoutLayout
 
     session = _session_with_pool(tmp_path)
-    gains = dict.fromkeys(bpm_gain_names([f"BPM{i}" for i in range(50000)]), 0.0)
+    gains = dict.fromkeys(ReadoutLayout(tuple(f"BPM{i}" for i in range(50000))).names, 0.0)
     session.n_mad_knobs = 2
 
     # 100000 gains and two magnet knobs: the maps of two knobs fit in memory

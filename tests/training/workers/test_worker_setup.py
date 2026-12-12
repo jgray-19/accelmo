@@ -11,9 +11,9 @@ import pytest
 from accelmo.config import TrackingDataConfig
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB, SPS
-from accelmo.tracking.config.tracking import ACDTrackingPlan, TrackingPlan, WorkerRangeSpec
 from accelmo.tracking.dispatch.setup import build_range_specs, plan_workers, range_workers
 from accelmo.tracking.dispatch.turn_planner import WorkerTurnPlanner
+from accelmo.tracking.plans import ACDTrackingPlan, TrackingPlan, WorkerRangeSpec
 from accelmo.tracking.ranges import BpmRanges
 
 if TYPE_CHECKING:

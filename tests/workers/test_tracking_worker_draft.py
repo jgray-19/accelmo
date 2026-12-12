@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import numpy as np
 
-from accelmo.backend.madng.scripts import dump_debug_script
 from accelmo.tracking.worker import TrackingWorker, active_observables
 
 
@@ -72,17 +71,3 @@ def test_tracking_worker_supports_single_plane_observable_sets() -> None:
 
     assert np.allclose(grad, [20.0])
     assert loss == 28.0
-
-
-def test_dump_debug_script_writes_generated_text(tmp_path) -> None:
-    logfile = tmp_path / "worker.log"
-    output = dump_debug_script(
-        "run_track",
-        "python:send('ok')\n",
-        debug=True,
-        mad_logfile=logfile,
-        worker_id=3,
-    )
-
-    assert output == tmp_path / "generated_mad_scripts" / "run_track_worker_3.mad"
-    assert output.read_text() == "python:send('ok')\n"

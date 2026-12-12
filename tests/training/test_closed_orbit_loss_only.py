@@ -16,7 +16,7 @@ from accelmo.backend import get_backend
 from accelmo.config import WorkerRuntime
 from accelmo.fitting.config import SequenceConfig
 from accelmo.fitting.pool import WorkerPool
-from accelmo.fitting.priors import inverse_variances
+from accelmo.fitting.priors import Priors, ridge_prior
 from accelmo.fitting.protocol import Start
 from accelmo.machine.accelerators import PSB
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
@@ -43,7 +43,9 @@ MAX_ITERATIONS = 8
 
 
 def _accelerator(seq_psb: Path, backend: str) -> PSB:
-    return PSB(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}, backend=backend)
+    return PSB(
+        ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}, backend=backend, dipole_fshift=False
+    )  # xtrack has no fshift
 
 
 def _series(seq_psb: Path, backend: str) -> list[ClosedOrbitSeries]:
@@ -112,7 +114,7 @@ def test_trial_loss_equals_the_full_evaluation_loss(
         problem = _KnobProblem(
             names,
             lambda knobs, **kwargs: fitter._evaluate_workers(pool.channels, knobs, **kwargs),
-            np.diag(inverse_variances(fitter.knob_sigma)),
+            Priors([ridge_prior("knob", fitter.knob_sigma)], len(names)),
             [],
             loss_only_trials=True,
         )

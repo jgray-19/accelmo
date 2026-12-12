@@ -1,4 +1,4 @@
-"""Model backends: MAD-NG (``madng``) and xtrack (``xtrack``). See :mod:`accelmo.backend.protocol`."""
+"""Model backends: MAD-NG (``madng``), xtrack (``xtrack``) and both (``mixed``). See :mod:`accelmo.backend.protocol`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from accelmo.backend.protocol import Backend
 
-BACKENDS = ("madng", "xtrack")
+BACKENDS = ("madng", "xtrack", "mixed")
 
 
 def get_backend(name: str) -> Backend:
@@ -18,9 +18,8 @@ def get_backend(name: str) -> Backend:
     try:
         return cast("Backend", import_module(f"accelmo.backend.{name}.engines"))
     except ModuleNotFoundError as err:
-        if name == "xtrack" and err.name in {"xtrack", "xtrack_tools"}:
+        if name == "xtrack" and err.name == "xtrack":
             raise ImportError(
-                "The xtrack backend needs xtrack (with tpsa) and xtrack_tools, which are not "
-                "installed by accelmo."
+                "The xtrack backend needs xtrack (with tpsa), which is not installed by accelmo."
             ) from err
         raise

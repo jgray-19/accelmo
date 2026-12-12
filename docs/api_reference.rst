@@ -23,7 +23,7 @@ Primary Entry Points
    accelmo.tracking.fitter.ArcByArcFitter
    accelmo.tracking.fitter.ACDMarkerFitter
    accelmo.tracking.fitter.KickerFitter
-   accelmo.tracking.fitter.ACDSinusoidFitter
+   accelmo.tracking.fitter.ACDMultiTurnFitter
    accelmo.tracking.fitter.FitterOptions
    accelmo.tracking.fitter.tracking_lm_config
    accelmo.tracking.config.models.MeasurementConfig
@@ -34,6 +34,7 @@ Primary Entry Points
    accelmo.poco.closed_orbit.ClosedOrbitSeries
    accelmo.poco.calibrated.CalibratedClosedOrbitFitter
    accelmo.poco.closed_orbit.closed_twiss_series
+   accelmo.joint.JointFitter
    accelmo.optimisers.levenberg_marquardt.LevenbergMarquardtConfig
 
 
@@ -69,14 +70,17 @@ The engine protocols are specified in :doc:`backends`.
    accelmo.backend
    accelmo.backend.protocol
    accelmo.backend.madng
-   accelmo.backend.madng.interface
+   accelmo.backend.madng.session
+   accelmo.backend.madng.sequence_edits
    accelmo.backend.madng.engines
-   accelmo.backend.madng.accelerator_hooks
    accelmo.backend.madng.machine_state
    accelmo.backend.madng.scripts
    accelmo.backend.xtrack
    accelmo.backend.xtrack.engines
    accelmo.backend.xtrack.model
+   accelmo.backend.xtrack.sequence
+   accelmo.backend.xtrack.ac_kickers
+   accelmo.backend.xtrack.zero_field
 
 
 Closed-Orbit Fitting (POCO)
@@ -123,7 +127,7 @@ Tracking Fits
    accelmo.tracking.config
    accelmo.tracking.config.helpers
    accelmo.tracking.config.models
-   accelmo.tracking.config.tracking
+   accelmo.tracking.plans
 
 
 Shared Fitting Base
@@ -145,7 +149,7 @@ Shared Fitting Base
    accelmo.fitting.lifecycle
    accelmo.fitting.reduction
    accelmo.fitting.weights
-   accelmo.fitting.bpm_gains
+   accelmo.fitting.bpm_readout
    accelmo.fitting.uncertainty
    accelmo.fitting.results
 

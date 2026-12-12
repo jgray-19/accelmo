@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 class LMPoint:
     """The objective at one point: loss, gradient and Gauss-Newton Hessian.
 
-    ``failed`` marks a point where the closed orbit was lost. ``extra`` is whatever
+    ``failed`` marks a point where the particle or closed orbit was lost. ``extra`` is whatever
     the evaluation wants handed back to ``on_accept``.
     """
 
@@ -57,6 +57,10 @@ class LMProblem:
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
         """Sees every accepted point."""
+
+    def held_out(self, params: np.ndarray, point: LMPoint) -> dict[str, float]:
+        """Scalars to log at each accepted point, e.g. ``validation_loss`` on held-out data."""
+        return {}
 
     def after_step(self, params: np.ndarray, optimiser: LevenbergMarquardtOptimiser) -> None:
         """Runs once the next point is chosen."""
@@ -112,6 +116,7 @@ def run_levenberg_marquardt(
             assert point is not None  # loss-only trials are never accepted
             accepted_evaluations += 1
             problem.on_accept(params, point)
+            held_out = problem.held_out(params, point)
         params = update.next_params
 
         if update.accepted:
@@ -148,7 +153,7 @@ def run_levenberg_marquardt(
             dashboard.update(
                 epoch=iteration,
                 loss=update.loss,
-                validation_loss=None,
+                validation_loss=held_out.get("validation_loss"),
                 grad_norm=update.grad_norm,
                 lr=update.damping,
                 epoch_time=now - last_time,
@@ -166,7 +171,11 @@ def run_levenberg_marquardt(
         )
         if run_log is not None:
             run_log.log(
-                iteration, loss=update.loss, grad_norm=update.grad_norm, lm_lambda=update.damping
+                iteration,
+                loss=update.loss,
+                grad_norm=update.grad_norm,
+                lm_lambda=update.damping,
+                **held_out,
             )
             if record_params:
                 run_log.record_knobs(iteration, _named(param_names, accepted_params))
@@ -220,7 +229,9 @@ def _next_update(
 def _log_unaccepted(iteration: int, update: LevenbergMarquardtUpdate, best_loss: float) -> None:
     if update.reason == "failed":
         logger.warning(
-            "Iter %d: closed orbit lost; retrying from best (lam=%.1e)", iteration, update.damping
+            "Iter %d: trial failed (particle or closed orbit lost); retrying from best (lam=%.1e)",
+            iteration,
+            update.damping,
         )
     else:
         logger.debug(

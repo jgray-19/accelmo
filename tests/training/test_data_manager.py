@@ -6,10 +6,10 @@ import pandas as pd
 import pytest
 
 from accelmo.config import TrackingDataConfig
-from accelmo.tracking.config.tracking import TrackingPlan, _boundary_turns_for_track
 from accelmo.tracking.data_manager import DataManager, _marker_order
 from accelmo.tracking.dispatch.turn_planner import allocate_batches_per_file
 from accelmo.tracking.dispatch.turn_planner import group_turns_by_file as _group_turns_by_file
+from accelmo.tracking.plans import TrackingPlan, _boundary_turns_for_track
 
 _DEFAULT_TRACKING_PLAN = TrackingPlan()
 
@@ -239,6 +239,34 @@ def test_prepare_turn_batches_holds_out_disjoint_validation_across_files() -> No
     # Both files contribute to validation (stratified holdout, one batch per file).
     assert len(data_manager.validation_turn_batches) == 2
     assert {data_manager.file_map[turn] for turn in validation_turns} == {0, 1}
+
+
+def test_prepare_turn_batches_holds_out_whole_validation_files() -> None:
+    """validation_files removes those files from training entirely; no turn of them trains."""
+    file_turns = [list(range(100 * i, 100 * i + 42)) for i in range(3)]
+    data_manager = DataManager(
+        bpms_in_range=["BPM.1"],
+        all_bpms=["BPM.1"],
+        tracking_data=TrackingDataConfig(num_batches=1, validation_files=(1,)),
+        num_workers=4,
+        measurement_files=[f"file{i}.parquet" for i in range(3)],
+        tracking_plan=_DEFAULT_TRACKING_PLAN,
+        shuffle_turns=lambda turns: None,
+    )
+    data_manager.tracks = dict.fromkeys(range(3))
+    data_manager.available_turns = [t for turns in file_turns for t in turns]
+    data_manager.bunch_turns_by_file = _single_bunch_by_file(*file_turns)
+    data_manager.file_map = {t: i for i, turns in enumerate(file_turns) for t in turns}
+
+    data_manager.prepare_turn_batches(workers_per_batch=1)
+
+    training_turns = _batch_turn_set(data_manager.turn_batches)
+    validation_turns = _batch_turn_set(data_manager.validation_turn_batches)
+    assert {data_manager.file_map[t] for t in validation_turns} == {1}
+    assert {data_manager.file_map[t] for t in training_turns} == {0, 2}
+    assert len(validation_turns) == 40  # every available turn of file 1
+    assert len(data_manager.validation_turn_batches) == 1
+    assert training_turns | validation_turns == set(data_manager.available_turns)
 
 
 def test_prepare_turn_batches_keeps_all_turns_when_too_little_to_hold_out() -> None:

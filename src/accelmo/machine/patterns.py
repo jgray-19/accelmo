@@ -94,3 +94,8 @@ def _set_escape(pattern: str, letter: str) -> str:
     if letter.islower():
         return _class(letter)[1:-1]
     raise ValueError(f"Negated class inside a set is not supported: {pattern!r}")
+
+
+def lua_replacement_to_regex(replacement: str) -> str:
+    """Translate a ``string.gsub`` replacement (``%1``, ``%%``) to ``re.sub`` syntax."""
+    return re.sub(r"%(.)", lambda m: f"\\{m[1]}" if m[1].isdigit() else m[1], replacement)

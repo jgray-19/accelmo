@@ -7,8 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from pymadng_utils.accelerators.lhc import LHC as BaseLHC  # noqa: N811
 
-from accelmo.machine.accelerators.base import Accelerator, MagnetFamily
-from accelmo.machine.accelerators.magnet_grouping import normalise_lhcbend_magnets
+from accelmo.machine.accelerators.base import Accelerator, KnobGroupRule, MagnetFamily
 
 LOGGER = logging.getLogger(__name__)
 
@@ -57,13 +56,13 @@ class LHC(BaseLHC, Accelerator):
         "quad": MagnetFamily(
             {"quadrupole": PATTERN_MAIN_QUAD},
             errors=frozenset({"k1"}),
-            misalignments=frozenset({"dy"}),
+            misalignments=frozenset({"dy", "tilt"}),
             nonzero_attr="k1",
         ),
         "other_quad": MagnetFamily(
             {"quadrupole": PATTERN_QUAD_NON_TUNE},
             errors=frozenset({"k1"}),
-            misalignments=frozenset({"dx", "dy"}),
+            misalignments=frozenset({"dx", "dy", "tilt"}),
             nonzero_attr="k1",
             attr_patterns={
                 "dx": PATTERN_QUAD_DISPLACEMENT_X,
@@ -76,6 +75,11 @@ class LHC(BaseLHC, Accelerator):
         "corrector": MagnetFamily(
             {"hkicker": PATTERN_CORRECTOR, "vkicker": PATTERN_CORRECTOR},
             errors=frozenset({"kick"}),
+        ),
+        # Flattop AC kickers installed at the AC dipole (``acd_drive_tunes``).
+        "acd": MagnetFamily(
+            {"hackicker": "^hackicker_[ab]$", "vackicker": "^vackicker_[ab]$"},
+            errors=frozenset({"volt"}),
         ),
     }
 
@@ -93,6 +97,8 @@ class LHC(BaseLHC, Accelerator):
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
         seq_dir: int | None = None,
+        acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
+        dipole_fshift: bool = True,
     ):
         """Initialise LHC accelerator for a specific beam.
 
@@ -103,9 +109,10 @@ class LHC(BaseLHC, Accelerator):
             bpm_pattern: Pattern for identifying BPMs in the sequence
             errors: Field errors to fit, keyed by ``FAMILIES`` (``bend``, ``quad``
                 (MQ. main quads), ``other_quad``, ``sextupole``, ``corrector``)
-            misalignments: Alignment errors to fit (``quad``: dy, ``other_quad``: dx/dy)
+            misalignments: Alignment errors to fit (``quad``: dy/tilt, ``other_quad``: dx/dy/tilt)
             optimise_energy: Whether to optimise beam energy
             normalise_bends: Whether to normalise bend strengths (default: when fitting bend k0)
+            acd_drive_tunes: One (qx, qy) AC-dipole drive tune pair per file (see ``Accelerator``)
             seq_dir: Sequence direction, required for beam 2: -1 for the MAD-X beam-2 sequence,
                 1 for the beam-4 sequence (also named ``lhcb2``)
 
@@ -121,17 +128,20 @@ class LHC(BaseLHC, Accelerator):
             kinetic_energy=kinetic_energy,
             bpm_pattern=bpm_pattern,
             particle=particle,
+            seq_dir=seq_dir,
+        )
+        self.configure_fit(
             errors=errors,
             misalignments=misalignments,
             optimise_energy=optimise_energy,
             custom_knobs_to_optimise=custom_knobs_to_optimise,
             backend=backend,
-            seq_dir=seq_dir,
+            acd_drive_tunes=acd_drive_tunes,
+            dipole_fshift=dipole_fshift,
         )
         if normalise_bends is None:
             normalise_bends = self.optimises("bend", "k0")
         self.normalise_bends = normalise_bends
-        self.bend_lengths: dict[str, float] | None = None
 
     def copy_with(self, **overrides) -> LHC:
         """Return a new LHC instance with selected parameters overridden."""
@@ -140,30 +150,24 @@ class LHC(BaseLHC, Accelerator):
             "sequence_file": self.sequence_file,
             "kinetic_energy": self.kinetic_energy,
             "particle": self.particle,
+            "dipole_fshift": self.dipole_fshift,
             "bpm_pattern": self.bpm_pattern,
             "normalise_bends": self.normalise_bends,
             "seq_dir": self.seq_dir,
+            "acd_drive_tunes": self.acd_drive_tunes,
             **self.selection_kwargs(),
         }
         return LHC(**{**kwargs, **overrides})
 
-    def get_bend_lengths(self) -> dict[str, float] | None:
-        """Return LHC bend lengths when bend normalisation is enabled."""
-        if not (self.optimises("bend", "k0") and self.normalise_bends):
-            return None
-        return self.bend_lengths
-
-    def normalise_true_strengths(
-        self,
-        true_strengths: dict[str, float],
-        bend_lengths: dict[str, float] | None = None,
-    ) -> dict[str, float]:
-        """Normalise LHC bend strengths when applicable."""
-        if bend_lengths is None:
-            bend_lengths = self.bend_lengths
-        if self.optimises("bend", "k0") and bend_lengths:
-            return normalise_lhcbend_magnets(true_strengths, bend_lengths)
-        return true_strengths
+    def knob_group_rules(self) -> tuple[KnobGroupRule, ...]:
+        """With ``normalise_bends`` the MB.A/B/C/D bends of a half-cell share one k0 knob."""
+        if not (self.normalise_bends and self.optimises("bend", "k0")):
+            return ()
+        return (
+            KnobGroupRule(
+                "sbend", frozenset({"k0"}), "(MB%.)([ABCD])([0-9]+[LR][1-8]%.B[12])", "%1%3"
+            ),
+        )
 
     @staticmethod
     def infer_monitor_plane(bpm_name: str) -> str:

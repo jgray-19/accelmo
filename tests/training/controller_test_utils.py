@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
     import xtrack as xt
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 
 def _load_mad_twiss_for_tracking(
@@ -289,6 +289,7 @@ def _generate_kicker_track(
     bpms: list[str] | None = None,
     correctors: list[str] | None = None,
     rel_error: float | None = None,
+    extra_strengths: dict[str, float] | None = None,
 ) -> tuple[Path | None, dict[str, float], Path | None, str]:
     """Generate a parquet file containing kicker tracking data with x/px/y/py.
 
@@ -316,6 +317,7 @@ def _generate_kicker_track(
         bpms=bpms,
         correctors=correctors,
         rel_error=rel_error,
+        extra_strengths=extra_strengths,
     )
     magnet_strengths = magnet_strengths or generated_strengths
     save_knobs(matched_tunes, tune_knobs)
@@ -329,7 +331,7 @@ def _generate_kicker_track(
     mad_twiss = _load_mad_twiss_for_tracking(interface_with_beam, dpp_value)
     tws = line.twiss(method="4d")
     frev = float(1.0 / tws.t_rev0)
-    s_kicker = float(line.get_s_position(kicker_name))
+    s_kicker = float(line.get_table()["s", kicker_name])
     knl, ksl = _knl_ksl(kick_strength, kick_plane)
 
     kicked_line = line.copy()
@@ -437,7 +439,7 @@ def _build_energy_optimisation_case(
 
     accel = loaded_interface.accelerator.copy_with(optimise_energy=True)
     output_config = OutputConfig(
-        mad_logfile=tmp_path / mad_log_name,
+        engine_logfile=tmp_path / mad_log_name,
         write_run_log=False,
     )
     ctrl = ArcByArcFitter(

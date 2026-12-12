@@ -1,6 +1,6 @@
 """MAD-NG vs xsuite: closed-orbit response to main-quadrupole dx / dy, and the MAD-NG gradients against xsuite finite differences.
 
-The closed-orbit fitter (``run_closed_twiss_init.mad``, ``compute_closed_orbit``) takes dx / dy of every main quadrupole as TPSA
+The closed-orbit fitter (``mad_scripts/closed_orbit``, ``compute_closed_orbit``) takes dx / dy of every main quadrupole as TPSA
 parameters of a MAD-NG damap. Two things have to hold for a fit against xsuite-simulated (or measured) orbits to work:
 
 * the *orbit* MAD-NG predicts for a set of misalignments equals what xsuite tracks (``test_orbit_agrees_with_xsuite``);
@@ -22,7 +22,7 @@ xt = pytest.importorskip("xtrack")
 xtt = pytest.importorskip("xtrack_tools")
 
 from accelmo.backend.madng import MadInterface  # noqa: E402
-from accelmo.backend.madng.scripts import CLOSED_TWISS_INIT, PYTHON_IN_MAD  # noqa: E402
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD  # noqa: E402
 from accelmo.machine.accelerators import LHC  # noqa: E402
 from accelmo.machine.accelerators.base import MagnetFamily  # noqa: E402
 
@@ -77,12 +77,13 @@ class MadngOrbit:
         mad = self.iface.mad
         kept = [
             line
-            for line in CLOSED_TWISS_INIT.read_text().splitlines()
+            for line in CLOSED_ORBIT_SCRIPT.splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         ]
         mad["optics_columns"] = []  # orbit only, as the fitter does for x / y observables
         mad["orbit_coords"] = list(COORDS)
         mad["nbpms"] = self.iface.nbpms
+        mad.send(KNOBS.read_text())
         mad.send("\n".join(kept))
         mad.send("x0map.pt:set0(0.0)")
 

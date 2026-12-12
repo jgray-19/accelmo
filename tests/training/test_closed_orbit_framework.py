@@ -10,6 +10,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.config import WorkerRuntime
+from accelmo.fitting.priors import Priors, ridge_prior
 from accelmo.fitting.protocol import Evaluate, GradReply
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
@@ -67,9 +68,10 @@ def test_knob_prior_adds_to_the_workers_chi2() -> None:
         normal,
     )
     names = ["q1.dk1l", "q2.dk1l", "q3.dk1l"]
-    point = _KnobProblem(names, lambda _knobs: [reply], prior, [], loss_only_trials=False).evaluate(
-        k, iteration=1
-    )
+    priors = Priors([ridge_prior("knob", sigma)], 3)
+    point = _KnobProblem(
+        names, lambda _knobs: [reply], priors, [], loss_only_trials=False
+    ).evaluate(k, iteration=1)
 
     chi2 = float(residual @ (weights * residual)) + float(k @ prior @ k)
     assert point.loss == pytest.approx(chi2, rel=1e-14)

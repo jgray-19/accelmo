@@ -7,27 +7,29 @@ closed-twiss fitters of :mod:`accelmo.poco`.
 """
 
 from accelmo.tracking.config import (
-    ACDArcByArcTrackingPlan,
-    ACDSinusoidTrackingPlan,
-    ACDTrackingPlan,
     CheckpointConfig,
-    KickerTrackingPlan,
     MeasurementConfig,
     MeasurementDetails,
-    TrackingPlan,
-    WorkerRangeSpec,
     single_measurement_config,
 )
-from accelmo.tracking.config.tracking import extract_bpm_range_names
 from accelmo.tracking.data_manager import DataManager, FileTracks
 from accelmo.tracking.fitter import (
     ACDMarkerFitter,
-    ACDSinusoidFitter,
+    ACDMultiTurnFitter,
     ArcByArcFitter,
     FitterOptions,
     KickerFitter,
     TrackingFitter,
 )
+from accelmo.tracking.plans import (
+    ACDArcByArcTrackingPlan,
+    ACDMultiTurnTrackingPlan,
+    ACDTrackingPlan,
+    KickerTrackingPlan,
+    TrackingPlan,
+    WorkerRangeSpec,
+)
+from accelmo.tracking.ranges import extract_bpm_range_names
 from accelmo.tracking.session import TrackingSession
 from accelmo.tracking.sgd.loop import EpochState, SGDLoop
 from accelmo.tracking.sgd.scheduler import LRScheduler
@@ -35,8 +37,8 @@ from accelmo.tracking.sgd.scheduler import LRScheduler
 __all__ = [
     "ACDArcByArcTrackingPlan",
     "ACDMarkerFitter",
-    "ACDSinusoidFitter",
-    "ACDSinusoidTrackingPlan",
+    "ACDMultiTurnFitter",
+    "ACDMultiTurnTrackingPlan",
     "ACDTrackingPlan",
     "ArcByArcFitter",
     "CheckpointConfig",

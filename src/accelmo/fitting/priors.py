@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
@@ -37,22 +37,72 @@ def inverse_variances(sigmas: np.ndarray) -> np.ndarray:
     return np.divide(1.0, sigmas**2, out=np.zeros_like(sigmas), where=sigmas > 0)
 
 
-def add_quadratic_prior(
-    loss: float, grad: np.ndarray, hessian: np.ndarray, params: np.ndarray, prior: np.ndarray
-) -> tuple[float, np.ndarray, np.ndarray]:
-    """``loss``, ``grad`` and ``hessian`` plus those of ``params^T prior params``."""
-    return (
-        loss + float(params @ prior @ params),
-        grad + 2.0 * prior @ params,
-        hessian + 2.0 * prior,
-    )
+class Prior(Protocol):
+    """A Gaussian prior ``f(p) ~ N(target, σ²)``, given as its whitened residual."""
+
+    name: str
+
+    def residual(self, params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``r = (f(p) - target) / σ`` and ``dr/dp`` ``(len(r), len(p))``."""
+        ...
 
 
-def quadratic_prior(ridge: np.ndarray, zero_mean: list[np.ndarray], weight: float) -> np.ndarray:
-    """Quadratic prior ``p^T P p``: ``diag(ridge)`` plus ``weight * mean²`` of each index group in ``zero_mean``."""
-    prior = np.diag(np.asarray(ridge, dtype=float))
-    for group in zero_mean:
-        a = np.zeros(len(prior))
-        a[group] = 1.0 / len(group)
-        prior += weight * np.outer(a, a)
-    return prior
+class LinearPrior:
+    """``rows @ p ~ N(target, σ²)``, one row per constrained combination of the parameters."""
+
+    def __init__(self, name: str, rows: np.ndarray, target: np.ndarray, sigma: np.ndarray) -> None:
+        sigma = np.asarray(sigma, dtype=float)
+        self.name = name
+        self.rows = np.asarray(rows, dtype=float) / sigma[:, None]
+        self.target = np.asarray(target, dtype=float) / sigma
+
+    def residual(self, params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """See :meth:`Prior.residual`."""
+        return self.rows @ params - self.target, self.rows
+
+
+def ridge_prior(name: str, sigma: np.ndarray, centre: np.ndarray | None = None) -> LinearPrior:
+    """``p_i ~ N(centre_i, σ_i²)`` for every ``σ_i > 0`` (``σ_i = 0`` leaves ``p_i`` free)."""
+    sigma = np.asarray(sigma, dtype=float)
+    held = np.flatnonzero(sigma > 0)
+    centre = np.zeros(len(sigma)) if centre is None else np.asarray(centre, dtype=float)
+    return LinearPrior(name, np.eye(len(sigma))[held], centre[held], sigma[held])
+
+
+def mean_prior(name: str, indices: np.ndarray, n_params: int, sigma: float) -> LinearPrior:
+    """``mean(p[indices]) ~ N(0, σ²)``."""
+    row = np.zeros((1, n_params))
+    row[0, indices] = 1.0 / len(indices)
+    return LinearPrior(name, row, np.zeros(1), np.array([sigma]))
+
+
+class Priors:
+    """A sum of Gaussian priors: loss ``Σ r·r``, gradient ``2 Jᵀr``, Gauss-Newton Hessian ``2 JᵀJ``.
+
+    Half the Hessian is the priors' share of the posterior inverse covariance.
+    """
+
+    def __init__(self, priors: Sequence[Prior], n_params: int) -> None:
+        self.priors = list(priors)
+        self.n_params = n_params
+
+    def _residuals(self, params: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        return [prior.residual(params) for prior in self.priors]
+
+    def loss(self, params: np.ndarray) -> float:
+        """The prior loss."""
+        return float(sum(r @ r for r, _ in self._residuals(params)))
+
+    def terms(self, params: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        """Loss, gradient and Gauss-Newton Hessian."""
+        loss, grad, hessian = 0.0, np.zeros(self.n_params), np.zeros((self.n_params,) * 2)
+        for r, jac in self._residuals(params):
+            loss += float(r @ r)
+            grad += 2.0 * jac.T @ r
+            hessian += 2.0 * jac.T @ jac
+        return loss, grad, hessian
+
+    def pulls(self, params: np.ndarray) -> dict[str, np.ndarray]:
+        """Each prior's whitened residual ``(f(p) - target) / σ`` at ``params``."""
+        results = self._residuals(params)
+        return {prior.name: r for prior, (r, _) in zip(self.priors, results, strict=True)}

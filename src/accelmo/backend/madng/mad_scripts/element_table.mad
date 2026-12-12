@@ -1,0 +1,20 @@
+-- Elements of magnet_range of the kinds in table_kinds, with their nonzero table_nonzero strengths.
+local wanted = {}
+for _, kind in ipairs(table_kinds) do wanted[kind] = true end
+local names, kinds, nonzero = {}, {}, {}
+for _, e in loaded_sequence:siter(magnet_range) do
+    if wanted[e.kind] then
+        local flags = {}
+        for _, attr in ipairs(table_nonzero) do
+            local base, index = attr:match("^(%a+)%[(%d+)%]$")
+            local value = base and (e[base] or {})[tonumber(index)] or e[attr]
+            if value ~= 0 then flags[#flags + 1] = attr end
+        end
+        names[#names + 1] = e.name
+        kinds[#kinds + 1] = e.kind
+        nonzero[#nonzero + 1] = table.concat(flags, ",")
+    end
+end
+python:send(names, true)
+python:send(kinds, true)
+python:send(nonzero, true)

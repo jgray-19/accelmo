@@ -1,0 +1,37 @@
+-- Install the knobs of a plan (parallel arrays knob_*) as deferred variables of loaded_sequence.
+-- Multipole knobs (knob_table = dknl/dksl) perturb the table slot; the others replace the attribute.
+local misaligned = {dx = true, dy = true, dz = true}
+for i = 1, #knob_element do
+    local e, attr = loaded_sequence[knob_element[i]], knob_attr[i]
+    if misaligned[attr] then
+        -- Every offset is zeroed so the deferred table never reads nil.
+        e.dx = e.dx or 0
+        e.dy = e.dy or 0
+        e.dz = e.dz or 0
+        e.misalign = MAD.typeid.deferred{dx = \->e.dx, dy = \->e.dy, dz = \->e.dz}
+    end
+end
+
+for i = 1, #knob_element do
+    local e, attr, knob, sign = loaded_sequence[knob_element[i]], knob_attr[i], knob_name[i], knob_sign[i]
+    local field, index = knob_table[i], knob_index[i]
+    if field ~= "" then
+        if not MAD.typeid.is_deferred(e[field]) then
+            local old, values = e[field] or {}, {}
+            for k = 1, max_multipole do values[k] = old[k] or 0.0 end
+            e[field] = MAD.typeid.deferred(values)
+        end
+        loaded_sequence[knob] = loaded_sequence[knob] or e[field][index] or 0.0
+        e[field][index] = \->loaded_sequence[knob]
+    elseif sign == 1 then
+        loaded_sequence[knob] = loaded_sequence[knob] or e[attr]
+        e[attr] = \->loaded_sequence[knob]
+    else
+        loaded_sequence[knob] = loaded_sequence[knob] or sign * e[attr]
+        e[attr] = \->sign * loaded_sequence[knob]
+    end
+end
+
+for i = 1, #knob_copy_from do
+    loaded_sequence[knob_copy_to[i]] = loaded_sequence[knob_copy_from[i]]
+end

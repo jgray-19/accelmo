@@ -28,7 +28,7 @@ from tests.training.controller_test_utils import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.backend.madng.interface import MadInterface
+    from accelmo.backend.madng.session import MadInterface
 
 pytestmark = pytest.mark.serial
 
@@ -67,7 +67,7 @@ def test_training_and_validation_chi2_per_point_are_one_at_the_truth(
         BPM_START_POINTS,
         BPM_END_POINTS,
         options=FitterOptions(
-            output_config=OutputConfig(mad_logfile=tmp_path / "mad.log", write_run_log=False)
+            output_config=OutputConfig(engine_logfile=tmp_path / "mad.log", write_run_log=False)
         ),
     )
     truth = {"pt": loaded_interface.accelerator.dp2pt(DPP_VALUE)}

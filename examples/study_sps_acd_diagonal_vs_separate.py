@@ -47,7 +47,7 @@ from xtrack_tools.acd import run_ac_dipole_tracking
 from xtrack_tools.env import initialise_env
 from xtrack_tools.monitors import process_tracking_data
 
-from accelmo.backend.madng.interface import MadInterface
+from accelmo.backend.madng.session import MadInterface
 from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.logs import configure_logging
@@ -207,7 +207,7 @@ def build_fitter(
         SequenceConfig(magnet_range="$start/$end"),
         MeasurementConfig(measurements),
         options=FitterOptions(
-            output_config=OutputConfig(mad_logfile=fit_dir / "mad.log", write_run_log=False),
+            output_config=OutputConfig(engine_logfile=fit_dir / "mad.log", write_run_log=False),
             true_strengths=data.magnet_strengths.copy(),
         ),
     )

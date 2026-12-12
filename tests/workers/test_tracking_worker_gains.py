@@ -1,4 +1,4 @@
-"""BPM gains in the tracking worker: readings, loss gradient and Jacobian."""
+"""BPM gains and rolls in the tracking worker: readings, loss gradient, Jacobian and readout step."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 
 from accelmo.backend.protocol import TrackGeometry
 from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
-from accelmo.fitting.bpm_gains import bpm_gain_names, point_gain_index
+from accelmo.fitting.bpm_readout import ReadoutLayout
 from accelmo.machine.accelerators import PSB
 from accelmo.tracking.dispatch.setup import TrackingWorkerConfig
 from accelmo.tracking.worker import PrecomputedTrackingWeights, TrackingData, TrackingWorker
@@ -19,7 +19,9 @@ POINTS = ["B1", "B2", "MARKER"] * 2
 N_PARTICLES, N_KNOBS = 4, 3
 
 
-def _worker(tmp_path, optimise_momenta: bool) -> TrackingWorker:
+def _worker(
+    tmp_path, optimise_momenta: bool, rolls: bool = False, kick_plane: str = "xy"
+) -> TrackingWorker:
     seq_file = tmp_path / "psb.seq"
     seq_file.write_text("! placeholder sequence\n")
     rng = np.random.default_rng(0)
@@ -38,8 +40,8 @@ def _worker(tmp_path, optimise_momenta: bool) -> TrackingWorker:
         precomputed_weights=PrecomputedTrackingWeights(
             **{o: rng.uniform(0.5, 2.0, shape) for o in ("x", "y", "px", "py")}
         ),
-        gain_bpms=BPMS,
-        point_gain_index=point_gain_index(POINTS, BPMS),
+        readout=ReadoutLayout(BPMS, rolls=rolls),
+        point_readout_index=ReadoutLayout(BPMS).point_index(POINTS),
     )
     config = TrackingWorkerConfig(
         accelerator=PSB(ring=3, sequence_file=seq_file),
@@ -47,6 +49,7 @@ def _worker(tmp_path, optimise_momenta: bool) -> TrackingWorker:
         geometry=TrackGeometry(start_bpm="BR3.BPM1L3", end_bpm="BR3.BPM3L3"),
         file_idx=0,
         bpm_names=["BR3.BPM1L3", "BR3.BPM2L3", "BR3.BPM3L3"],
+        kick_plane=kick_plane,
     )
     tracking_data = TrackingDataConfig(num_batches=1, optimise_momenta=optimise_momenta)
     return TrackingWorker(
@@ -55,27 +58,37 @@ def _worker(tmp_path, optimise_momenta: bool) -> TrackingWorker:
 
 
 class _LinearModel:
-    """A stand-in for MAD: every observable is ``m = A k + c``, exactly linear in the knobs."""
+    """A stand-in for MAD: every tracked observable is ``m = A k + c``, exactly linear in the knobs."""
 
     def __init__(self, observables):
         rng = np.random.default_rng(1)
         self.a = {o: rng.normal(size=(N_PARTICLES, N_KNOBS, len(POINTS))) for o in observables}
         self.c = {o: rng.normal(size=(N_PARTICLES, len(POINTS))) for o in observables}
+        self.s = {o: rng.normal(size=(N_PARTICLES, 4, len(POINTS))) for o in observables}
 
     def results(self, knobs: np.ndarray) -> dict[str, np.ndarray]:
         out = {}
         for o in self.a:
             out[o] = np.einsum("pkn,k->pn", self.a[o], knobs) + self.c[o]
             out[f"d{o}_dk"] = self.a[o].copy()
+            out[f"d{o}_dc0"] = self.s[o].copy()
         return out
 
 
-def _loss_and_grad(worker, model, params, *, gain_columns=True):
-    knobs, gains = params[:N_KNOBS], params[N_KNOBS:]
-    worker._update_gains(dict(zip(bpm_gain_names(BPMS), gains)))
-    results = worker._apply_gains(model.results(knobs), gain_columns=gain_columns)
+def _readout_knobs(worker, values) -> dict[str, float]:
+    return dict(zip(worker.readout.names, values, strict=True))
+
+
+def _loss_and_grad(worker, model, params, *, readout_columns=True):
+    knobs, readout = params[:N_KNOBS], params[N_KNOBS:]
+    worker._update_readout(_readout_knobs(worker, readout))
+    results = worker._apply_readout(model.results(knobs), readout_columns=readout_columns)
     grad, loss = worker._compute_loss_and_gradients(results, 0)
     return loss, grad, results
+
+
+def _loss(worker, model, params) -> float:
+    return _loss_and_grad(worker, model, params)[0]
 
 
 def _finite_differences(worker, model, params, step=1e-6):
@@ -84,55 +97,147 @@ def _finite_differences(worker, model, params, step=1e-6):
         up, down = params.copy(), params.copy()
         up[i] += step
         down[i] -= step
-        fd[i] = (_loss_and_grad(worker, model, up)[0] - _loss_and_grad(worker, model, down)[0]) / (
-            2 * step
-        )
+        fd[i] = (_loss(worker, model, up) - _loss(worker, model, down)) / (2 * step)
     return fd
 
 
-def test_gain_derivatives_match_finite_differences(tmp_path) -> None:
-    for optimise_momenta in (False, True):
-        worker = _worker(tmp_path, optimise_momenta)
-        model = _LinearModel(worker.observables)
-        rng = np.random.default_rng(2)
-        params = np.concatenate([rng.normal(size=N_KNOBS), rng.normal(0, 0.05, 2 * len(BPMS))])
+def _params(worker, rng) -> np.ndarray:
+    readout = rng.normal(0, 0.05, worker.readout.size)
+    return np.concatenate([rng.normal(size=N_KNOBS), readout])
+
+
+CASES = [
+    {"optimise_momenta": False},
+    {"optimise_momenta": True},
+    {"optimise_momenta": False, "rolls": True},
+    {"optimise_momenta": True, "rolls": True},
+    # A horizontal-only worker: y is tracked for the roll and its reading discarded.
+    {"optimise_momenta": False, "rolls": True, "kick_plane": "x"},
+]
+
+
+def test_readout_derivatives_match_finite_differences(tmp_path) -> None:
+    for case in CASES:
+        worker = _worker(tmp_path, **case)
+        model = _LinearModel(worker.tracked)
+        params = _params(worker, np.random.default_rng(2))
         fd = _finite_differences(worker, model, params)
 
-        # The uncertainty Jacobian carries the gain columns after the knobs.
+        # The uncertainty Jacobian carries the readout columns after the knobs.
         _, full, _ = _loss_and_grad(worker, model, params)
         np.testing.assert_allclose(full, fd, rtol=1e-6, atol=1e-8)
 
-        # The optimiser's reply: the knob gradient alone, and the gain sums.
-        _, knob_grad, results = _loss_and_grad(worker, model, params, gain_columns=False)
+        # The optimiser's reply: the knob gradient alone, and the readout sums (Jᵀ W r).
+        _, knob_grad, results = _loss_and_grad(worker, model, params, readout_columns=False)
         np.testing.assert_allclose(knob_grad, fd[:N_KNOBS], rtol=1e-6, atol=1e-8)
-        numerator, curvature = worker._gain_sums(results, 0)
-        np.testing.assert_allclose(
-            2 * (params[N_KNOBS:] * curvature - numerator), fd[N_KNOBS:], rtol=1e-6, atol=1e-8
-        )
+        sums = worker._readout_sums(results, 0)
+        np.testing.assert_allclose(2 * sums[..., 0].ravel(), fd[N_KNOBS:], rtol=1e-6, atol=1e-8)
         # B3 is never observed: its sums are zero.
-        assert curvature[2] == 0.0 and curvature[5] == 0.0
+        assert not sums[2].any()
 
 
-def test_gain_sums_give_the_least_squares_gains(tmp_path) -> None:
+def _sgd_loop(worker):
+    from accelmo.tracking.sgd.loop import SGDLoop
+
+    loop = SGDLoop.__new__(SGDLoop)
+    loop.gain_names, loop.num_batches = worker.readout.names, 1
+    return loop
+
+
+def _readout_steps(worker, model, params, steps) -> np.ndarray:
+    loop = _sgd_loop(worker)
+    for _ in range(steps):
+        _, _, results = _loss_and_grad(worker, model, params, readout_columns=False)
+        knobs = _readout_knobs(worker, params[N_KNOBS:])
+        stepped = loop._readout_step(knobs, worker._readout_sums(results, 0))
+        params[N_KNOBS:] = [stepped[name] for name in worker.readout.names]
+    return params
+
+
+def test_readout_step_gives_the_least_squares_gains(tmp_path) -> None:
+    """The gains enter linearly: one step from zero lands on the least-squares gains."""
     worker = _worker(tmp_path, optimise_momenta=False)
-    model = _LinearModel(worker.observables)
-    params = np.zeros(N_KNOBS + 2 * len(BPMS))
-    _, _, results = _loss_and_grad(worker, model, params, gain_columns=False)
-    numerator, curvature = worker._gain_sums(results, 0)
-    best = np.divide(numerator, curvature, out=np.zeros_like(numerator), where=curvature > 0)
-    params[N_KNOBS:] = best
+    model = _LinearModel(worker.tracked)
+    params = _readout_steps(worker, model, np.zeros(N_KNOBS + worker.readout.size), 1)
     np.testing.assert_allclose(_finite_differences(worker, model, params)[N_KNOBS:], 0.0, atol=1e-8)
+
+
+def test_readout_steps_recover_rolls_and_gains(tmp_path) -> None:
+    """Noise-free readings through known gains and rolls: the steps recover them exactly.
+
+    The horizontal-only worker sees each roll through ``sin θ y`` in its x reading alone.
+    """
+    true = {"B1": (0.02, -0.03, 0.05), "B2": (-0.01, 0.04, -0.08)}
+    for kick_plane in ("xy", "x"):
+        worker = _worker(tmp_path, optimise_momenta=False, rolls=True, kick_plane=kick_plane)
+        model = _LinearModel(worker.tracked)
+        knobs = np.random.default_rng(4).normal(size=N_KNOBS)
+        truth = np.zeros(worker.readout.size)
+        for i, bpm in enumerate(BPMS[:2]):
+            truth[3 * i : 3 * i + 3] = true[bpm]
+        worker._update_readout(_readout_knobs(worker, truth))
+        readings = worker._apply_readout(model.results(knobs))
+        for o in worker.observables:
+            worker.comparisons[o][0] = readings[o]
+        params = _readout_steps(worker, model, np.concatenate([knobs, np.zeros(truth.size)]), 6)
+        # B3 is unobserved and keeps its zeros; an x-only worker cannot see the y gains.
+        if kick_plane == "x":
+            truth[1::3] = 0.0
+        np.testing.assert_allclose(params[N_KNOBS:], truth, rtol=0, atol=1e-12)
+
+
+def test_readout_second_order_blocks_match_finite_differences(tmp_path) -> None:
+    """``JᵀWJ`` plus the readout residual blocks is half the loss Hessian (the model is linear)."""
+    from accelmo.backend.protocol import SecondOrderBlocks
+
+    for case in CASES[2:]:
+        worker = _worker(tmp_path, **case)
+        worker.n_reply_knobs = N_KNOBS
+        model = _LinearModel(worker.tracked)
+        params = _params(worker, np.random.default_rng(3))
+        n = params.size
+        step = 1e-5
+        hessian = np.empty((n, n))
+        for i in range(n):
+            up, down = params.copy(), params.copy()
+            up[i] += step
+            down[i] -= step
+            hessian[i] = (
+                _loss_and_grad(worker, model, up)[1] - _loss_and_grad(worker, model, down)[1]
+            ) / (2 * step)
+        _, _, results = _loss_and_grad(worker, model, params)
+        blocks = SecondOrderBlocks(
+            np.zeros((N_KNOBS, N_KNOBS)),
+            np.zeros((N_PARTICLES, N_KNOBS, 4)),
+            np.zeros((N_PARTICLES, 4, 4)),
+        )
+        kk, _, _ = worker._residual_blocks(blocks, results, 0, n)
+        np.testing.assert_allclose(worker._gauss_newton(results, 0) + kk, hessian / 2, atol=1e-6)
 
 
 def test_gains_scale_positions_only(tmp_path) -> None:
     worker = _worker(tmp_path, optimise_momenta=True)
-    model = _LinearModel(worker.observables)
+    model = _LinearModel(worker.tracked)
     knobs = np.ones(N_KNOBS)
     plain = model.results(knobs)
-    worker._update_gains({"bpmgain.x.B2": 0.1, "bpmgain.y.B1": -0.2})
-    gained = worker._apply_gains(model.results(knobs))
+    worker._update_readout({"bpmgain.x.B2": 0.1, "bpmgain.y.B1": -0.2})
+    gained = worker._apply_readout(model.results(knobs))
     np.testing.assert_allclose(gained["x"][:, [1, 4]], 1.1 * plain["x"][:, [1, 4]])
     np.testing.assert_allclose(gained["x"][:, [0, 2, 3, 5]], plain["x"][:, [0, 2, 3, 5]])
     np.testing.assert_allclose(gained["y"][:, [0, 3]], 0.8 * plain["y"][:, [0, 3]])
     np.testing.assert_allclose(gained["px"], plain["px"])
-    np.testing.assert_allclose(gained["dpx_dk"][:, N_KNOBS:], 0.0)
+
+
+def test_rolled_bpm_reads_the_rotated_position(tmp_path) -> None:
+    """MAD tilt convention: x_read = (1 + gx)(cos θ x + sin θ y), y_read = (1 + gy)(cos θ y − sin θ x)."""
+    worker = _worker(tmp_path, optimise_momenta=False, rolls=True)
+    model = _LinearModel(worker.tracked)
+    plain = model.results(np.ones(N_KNOBS))
+    theta, gx, gy = 0.3, 0.1, -0.05
+    worker._update_readout({"bpmroll.B2": theta, "bpmgain.x.B2": gx, "bpmgain.y.B2": gy})
+    read = worker._apply_readout(model.results(np.ones(N_KNOBS)))
+    x, y = plain["x"][:, [1, 4]], plain["y"][:, [1, 4]]
+    c, s = np.cos(theta), np.sin(theta)
+    np.testing.assert_allclose(read["x"][:, [1, 4]], (1 + gx) * (c * x + s * y), rtol=1e-14)
+    np.testing.assert_allclose(read["y"][:, [1, 4]], (1 + gy) * (c * y - s * x), rtol=1e-14)
+    np.testing.assert_allclose(read["x"][:, [0, 2, 3, 5]], plain["x"][:, [0, 2, 3, 5]])

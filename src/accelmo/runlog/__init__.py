@@ -10,6 +10,7 @@ Each fit (a *stage*) writes one directory::
         result.json     how the fit ended, written when it finishes
         uncertainty.json  the uncertainty stage after the fit: fitted knobs, state
                         (running/done/failed), progress, timing, the Hessian used
+        covariance.npz  full knob covariance (``covariance``) and its knob order (``names``)
 
 Only the knobs are stored, not the optics they produce: anything derived from
 them (a twiss, a tune, a chromaticity) is recomputed from the knobs when needed,
