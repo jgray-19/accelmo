@@ -77,7 +77,7 @@ def build_range_specs(accelerator: Accelerator, ranges: BpmRanges) -> list[Worke
     plan = ranges.plan
     # Marker-anchored plans (ACD markers, kicker) start on markers that carry both
     # planes; their workers are split by plane instead.
-    if not _single_plane_bpms(accelerator, ranges) or plan.start_points:
+    if not _single_plane_bpms(accelerator, ranges) or plan.marker_anchored:
         return plan.build_range_specs(ranges)
 
     # A range must start and end on BPMs of the plane it tracks.

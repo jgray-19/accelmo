@@ -13,7 +13,7 @@ from accelmo.fitting.protocol import Start
 from accelmo.fitting.reduction import reduce_replies
 from accelmo.fitting.uncertainty import SINGULAR_REL_TOLERANCE, warn_if_singular
 from accelmo.poco.workers.closed_orbit import ClosedOrbitWorker
-from tests.training.test_closed_orbit_loss_only import _fitter
+from tests.support.loss_only import _fitter
 
 if TYPE_CHECKING:
     from pathlib import Path

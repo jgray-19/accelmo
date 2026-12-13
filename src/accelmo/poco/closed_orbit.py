@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.config import WorkerRuntime
-from accelmo.fitting.protocol import Evaluate, GradReply, distribute, machine_worker_limit
+from accelmo.fitting.protocol import Evaluate, LossReply, ReferenceReply, distribute
 from accelmo.machine.machine_state import resolve_machine_state
 from accelmo.poco.fitter import (
     DEFAULT_OBSERVABLES,
@@ -176,16 +176,16 @@ class ClosedOrbitFitter(LMFitter):
         self.series = tuple(series)
         self.shared_reference = shared_reference
         self._reference_worker: int | None = None
-        self.n_workers = self._worker_count(
-            len(self.series), None if runtime is None else runtime.num_workers
-        )
+        runtime = runtime or WorkerRuntime()
+        # At most one worker per series.
+        self.n_workers = min(len(self.series), runtime.worker_limit)
         self.default_machine_state = (
             resolve_machine_state(machine_state) if machine_state is not None else {}
         )
         super().__init__(
             accelerator,
             sequence_config,
-            runtime=replace(runtime or WorkerRuntime(1), num_workers=self.n_workers),
+            runtime=replace(runtime, num_workers=self.n_workers),
             lm_config=lm_config,
             initial_knob_strengths=initial_knob_strengths,
             true_strengths=true_strengths,
@@ -201,21 +201,6 @@ class ClosedOrbitFitter(LMFitter):
             name in ORBIT_COORDS for item in self.series for name in item.observables or observables
         )
 
-    @staticmethod
-    def _worker_count(n_series: int, max_workers: int | None) -> int:
-        """At most one worker per series, ``max_workers`` (``runtime.num_workers``) and the machine limit."""
-        limit, limited_by = machine_worker_limit()
-        if max_workers is not None and max_workers > limit:
-            LOGGER.warning(
-                "num_workers=%d exceeds the machine limit %d (%s)", max_workers, limit, limited_by
-            )
-        cap = limit if max_workers is None else min(max_workers, limit)
-        count = max(1, min(n_series, cap))
-        LOGGER.debug(
-            "%d series on %d worker(s); machine limit %d (%s)", n_series, count, limit, limited_by
-        )
-        return count
-
     def _group_payloads(self, payloads):
         """Spread the series over the workers and, if it pays, add the shared-reference worker."""
         grouped = self._spread_payloads(payloads)
@@ -229,10 +214,9 @@ class ClosedOrbitFitter(LMFitter):
         if len(needing) < 2:
             return grouped  # nothing is solved twice
         coords = {tuple(o.name for o in data.measurements[0].observables) for data in needing}
-        if len(coords) != 1:
+        if len(coords) != 1 or len({tuple(data.bpm_names) for data in needing}) != 1:
             LOGGER.warning(
-                "Series fit different observables (%s); each solves its own reference",
-                sorted(coords),
+                "Series fit different observables or BPMs; each solves its own reference"
             )
             return grouped
         config, first = next((c, d) for c, d in payloads if d.needs_reference)
@@ -255,22 +239,37 @@ class ClosedOrbitFitter(LMFitter):
         """As the base class; the reference worker's published orbit is relayed to the signal workers first."""
         if self._reference_worker is None:
             return super()._evaluate_workers(channels, knobs, loss_only=loss_only)
-        channels.send_all(Evaluate(knobs, loss_only=loss_only))
-        (reply,) = channels.recv_some([self._reference_worker])
-        if not isinstance(reply, GradReply):
-            raise RuntimeError(f"Unexpected reference worker payload: {reply!r}")
-        reference = reply.extra  # None if the reference worker lost the closed orbit
-        signal = [i for i in range(len(channels.workers)) if i != self._reference_worker]
-        for index in signal:
-            channels.send_to(index, reference)
-        return channels.recv_some(signal)
+        leader = self._reference_worker
+
+        def reference(reply: object) -> object:
+            if not isinstance(reply, LossReply):
+                raise RuntimeError(f"Unexpected reference worker reply: {reply!r}")
+            # None if the reference worker lost the closed orbit or its trial failed.
+            return reply.reference if isinstance(reply, ReferenceReply) else None
+
+        evaluate = [Evaluate(knobs, loss_only=loss_only)] * len(channels.workers)
+        replies = channels.request_each(evaluate, leader=leader, relay=reference)
+        return [reply for i, reply in enumerate(replies) if i != leader]
 
     def _spread_payloads(self, payloads):
-        """Spread the series over ``n_workers`` processes, each series whole in one."""
+        """Spread the series over ``n_workers`` processes, each series whole in one.
+
+        A worker's engine observes one BPM set, so series with different sets never share one.
+        """
         if self.n_workers >= len(payloads):
             return [(config, [data]) for config, data in payloads]
+        by_bpms: dict[tuple[str, ...], list[int]] = {}
+        for index, (_, data) in enumerate(payloads):
+            by_bpms.setdefault(tuple(data.bpm_names), []).append(index)
         costs = [len(item.measurements) for item in self.series]
-        groups = distribute(costs, self.n_workers)
+        groups = [
+            [members[i] for i in part]
+            for members in by_bpms.values()
+            for part in distribute(
+                [costs[i] for i in members],
+                max(1, self.n_workers * len(members) // len(payloads)),
+            )
+        ]
         LOGGER.debug(
             "Series per worker %s, momenta per worker %s",
             [len(group) for group in groups],

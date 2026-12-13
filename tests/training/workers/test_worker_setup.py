@@ -8,16 +8,22 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from accelmo.config import TrackingDataConfig
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB, SPS
 from accelmo.tracking.dispatch.setup import build_range_specs, plan_workers, range_workers
-from accelmo.tracking.dispatch.turn_planner import WorkerTurnPlanner
-from accelmo.tracking.plans import ACDTrackingPlan, TrackingPlan, WorkerRangeSpec
+from accelmo.tracking.dispatch.turn_planner import plan_turn_batches
+from accelmo.tracking.plans import (
+    ACDTrackingPlan,
+    ArcByArcTrackingPlan,
+    WorkerRangeSpec,
+)
 from accelmo.tracking.ranges import BpmRanges
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+#: The points come from each test's BpmRanges; these are not read.
+ARC_PLAN = ArcByArcTrackingPlan(("start",), ("end",))
 
 ARC_BPMS = ["BR3.BPM1L3", "BR3.BPM2L3", "BR3.BPM3L3", "BR3.BPM4L3"]
 ACD_BPMS = [
@@ -72,12 +78,12 @@ def _ranges(
 
 
 def _sps_ranges(**kwargs) -> BpmRanges:
-    return _ranges(SPS_BPMS, TrackingPlan(), **{"use_fixed_bpm": False, **kwargs})
+    return _ranges(SPS_BPMS, ARC_PLAN, **{"use_fixed_bpm": False, **kwargs})
 
 
 def test_fixed_bpm_ranges_pair_each_start_with_the_fixed_end(tmp_path: Path) -> None:
     ranges = _ranges(
-        ARC_BPMS, TrackingPlan(), start_bpms=["BR3.BPM1L3", "BR3.BPM2L3"], end_bpms=["BR3.BPM3L3"]
+        ARC_BPMS, ARC_PLAN, start_bpms=["BR3.BPM1L3", "BR3.BPM2L3"], end_bpms=["BR3.BPM3L3"]
     )
 
     assert build_range_specs(_psb(tmp_path), ranges) == [
@@ -88,7 +94,7 @@ def test_fixed_bpm_ranges_pair_each_start_with_the_fixed_end(tmp_path: Path) -> 
 
 
 def test_worker_takes_its_kick_plane_from_the_measurement_file(tmp_path: Path) -> None:
-    base, ranges = _base(_psb(tmp_path)), _ranges(ARC_BPMS, TrackingPlan())
+    base, ranges = _base(_psb(tmp_path)), _ranges(ARC_BPMS, ARC_PLAN)
     spec = WorkerRangeSpec("BR3.BPM1L3", "BR3.BPM3L3", 1)
 
     [single_plane] = range_workers(base, ranges, spec, 0, "x", set(ARC_BPMS))
@@ -106,7 +112,7 @@ def test_bpms_missing_from_a_file_are_unobserved_rather_than_dropping_the_worker
 ) -> None:
     [config] = range_workers(
         _base(_psb(tmp_path)),
-        _ranges(ARC_BPMS, TrackingPlan()),
+        _ranges(ARC_BPMS, ARC_PLAN),
         WorkerRangeSpec("BR3.BPM1L3", "BR3.BPM3L3", 1),
         0,
         "x",
@@ -122,7 +128,7 @@ def test_worker_config_carries_its_own_files_measurement_artifacts(tmp_path: Pat
 
     [config] = range_workers(
         _base(_psb(tmp_path), options),
-        _ranges(ARC_BPMS, TrackingPlan()),
+        _ranges(ARC_BPMS, ARC_PLAN),
         WorkerRangeSpec("BR3.BPM1L3", "BR3.BPM3L3", 1),
         1,
         "xy",
@@ -231,15 +237,14 @@ def test_single_plane_bpms_spawn_the_requested_number_of_workers(
         start_bpms=SPS_BPMS[:2], end_bpms=SPS_BPMS[-2:], use_fixed_bpm=use_fixed_bpm
     )
     turns = list(range(100))
-    tracking_data = TrackingDataConfig(num_batches=1)
     workers = plan_workers(_base(_sps(tmp_path)), ranges, 0, kick_plane, set(SPS_BPMS))
-    batches = WorkerTurnPlanner(
-        ranges.plan, tracking_data, 16, shuffle_turns=random.Random(0).shuffle
-    ).build_turn_batches(
-        available_turns=turns,
-        file_map=dict.fromkeys(turns, 0),
-        num_files=1,
+    batches = plan_turn_batches(
+        turns,
+        dict.fromkeys(turns, 0),
+        num_workers=16,
         workers_per_batch=len(workers),
+        num_batches=1,
+        shuffle_turns=random.Random(0).shuffle,
     )
 
     assert len(batches) * len(workers) == 16

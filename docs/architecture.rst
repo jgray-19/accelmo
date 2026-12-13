@@ -11,8 +11,7 @@ the main process sums their replies and updates the knobs.
 
 There are two fitting engines, built the same way:
 
-- **Tracking** (``tracking``): ``TrackingFitter`` and its subclasses
-  ``ArcByArcFitter``, ``KickerFitter``, ``ACDMarkerFitter`` and ``ACDMultiTurnFitter`` fit
+- **Tracking** (``tracking``): ``TrackingFitter``, given a ``TrackingPlan``, fits
   turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.sgd``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
 - **POCO** (``poco``): ``ClosedOrbitFitter`` and ``CalibratedClosedOrbitFitter`` fit
@@ -106,14 +105,19 @@ Imports only point down this list; the two engines never import each other
     Live plots served from run logs; optics recomputed from the logged knobs. Imports
     only ``runlog``; the machine side plugs in through ``OpticsSource``.
 
+``accelmo.joint``
+    ``JointFitter``: one Levenberg-Marquardt fit over several fitters of either engine.
 ``accelmo.momentum_reference``
     Momentum reference from blank measurements; uses both engines.
 ``accelmo.tracking``
-    The tracking engine: fitters, ``TrackingSession``, BPM ranges, ``DataManager``,
-    the tracking worker and its uncertainty parts. ``tracking.dispatch`` builds the
-    worker payloads and plans turns; ``tracking.sgd`` holds the SGD
-    loop, learning-rate schedule and checkpointing; ``tracking.config`` the
-    measurement, kicker and checkpoint settings and the tracking plans.
+    The tracking engine: ``TrackingFitter``, ``TrackingSession``, the tracking plans
+    (``tracking.plans``), BPM ranges, ``DataManager``, priors and the LM objective.
+    The tracking worker applies the BPM readout (``tracking.readout``) and computes its
+    uncertainty part (``tracking.worker_uncertainty``), which ``tracking.uncertainty``
+    combines. ``tracking.dispatch`` builds the worker payloads, plans turns and splits
+    off the validation files; ``tracking.sgd`` holds the SGD loop, learning-rate schedule,
+    checkpointing and initial-condition hook; ``tracking.config`` the measurement, kicker
+    and checkpoint settings.
 ``accelmo.poco``
     The POCO engine: Levenberg-Marquardt fitters for closed-orbit and closed-twiss
     data, priors, BPM-gain and corrector calibration, and their workers
@@ -125,12 +129,13 @@ Imports only point down this list; the two engines never import each other
     uncertainties and ``FitResult``.
 ``accelmo.optimisers``
     Adam, L-BFGS and Levenberg-Marquardt.
+``accelmo.backend``
+    The model backends behind ``backend.protocol``: ``madng`` (``MadInterface`` builds the
+    model and adds the optimisation knobs and derivatives), ``xtrack`` and ``mixed``.
 ``accelmo.machine``
     ``machine.accelerators``: machine definitions (``LHC``, ``PSB``, ``SPS``,
-    ``FCC``), knob families, BPM pattern and tune configuration. ``backend.madng``: the
-    MAD-NG interfaces; ``MadInterface`` builds the model,
-    ``MadInterface`` adds the optimisation knobs and derivatives, and
-    ``machine_state`` handles fixed machine-state inputs.
+    ``FCC``), knob families, BPM pattern and tune configuration. ``machine_state`` handles
+    fixed machine-state inputs.
 ``accelmo.analysis``
     Degeneracy checks.
 ``accelmo.runlog``

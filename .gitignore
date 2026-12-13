@@ -245,3 +245,6 @@ logs/
 
 # Local reports
 /docs/reports/
+
+# xtrack sequence cache locks
+*.json.lock

@@ -142,14 +142,12 @@ class BpmRanges:
 def resolve_bpm_ranges(
     machine: MachineSetup,
     plan: TrackingPlan,
-    bpm_start_points: list[str],
-    bpm_end_points: list[str],
-    use_fixed_bpm: bool,
 ) -> BpmRanges:
     """Drop bad BPMs and those outside the observed range, and set the fixed BPM window."""
     sequence_config = machine.sequence_config
+    start_points, end_points, use_fixed_bpm = plan.range_points
     start_bpms, end_bpms = filter_bad_bpms(
-        bpm_start_points, bpm_end_points, sequence_config.bad_bpms
+        list(start_points), list(end_points), sequence_config.bad_bpms
     )
     LOGGER.debug(
         "%s after filtering bad BPMs: start points %s; end points %s",

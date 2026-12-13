@@ -10,9 +10,8 @@ import pytest
 
 from accelmo.tracking.ic_iteration import Step
 from accelmo.tracking.lm_problem import StartGainMap
-from tests.training.controller.test_controller_acd_multiturn import _truth_acd_knobs
-from tests.training.controller.test_ic_iteration import GAINS, IC_ERRORS, _setup
-from tests.training.controller_test_utils import UNIT_LOSS
+from tests.support.multiturn import GAINS, IC_ERRORS, _setup, _truth_acd_knobs
+from tests.support.settings import UNIT_LOSS
 
 if TYPE_CHECKING:
     from pathlib import Path

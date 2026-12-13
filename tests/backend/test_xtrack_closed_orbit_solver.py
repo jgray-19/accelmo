@@ -1,4 +1,4 @@
-"""The xtrack closed-orbit solver (Newton from a predicted start) on the real PSB ring 3.
+"""The xtrack closed-orbit solver (search from a predicted start) on the real PSB ring 3.
 
 Every result of a warm solve (a state that was solved before, at other knobs) is compared with
 a cold solve of the same knobs and state, which has no predicted start and so uses xtrack's own

@@ -19,9 +19,9 @@ from pymadng_utils.mad.ac_kickers import (
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_ORBIT_SCRIPT,
+    OPTIMISE_FOR_TRACKING,
     PARTICLE_MAPS,
     PYTHON_IN_MAD,
-    REMOVE_ZERO_FIELD,
     SCALE_GLOBALS,
     SECOND_ORDER,
     SECOND_ORDER_REBUILD,
@@ -33,7 +33,7 @@ from accelmo.backend.madng.session import MadInterface
 from accelmo.backend.protocol import ClosedSolution, SecondOrderBlocks, TrackResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from pymadng import MAD
@@ -51,6 +51,26 @@ END_MARKER = "$end"
 FIRST_AC_TURN = 1
 #: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
 SECOND_DERIVATIVES = True
+#: LuaJIT limits raised from their defaults so more of MAD-NG's tracking loop compiles (maxmcode KB).
+JIT_LIMITS = (
+    "maxrecord=16000",
+    "maxirconst=8000",
+    "maxsnap=2000",
+    "maxtrace=20000",
+    "maxmcode=65536",
+    "loopunroll=60",
+)
+
+
+def raise_jit_limits(mad: MAD) -> None:
+    """Apply :data:`JIT_LIMITS` to a worker's MAD-NG process."""
+    mad.send(f"jit.opt.start({', '.join(repr(limit) for limit in JIT_LIMITS)})")
+
+
+def make_sequence_static(mad: MAD, live_variables: Sequence[str]) -> None:
+    """Make numbers of deferred values following no knob or live variable; drop elements that never act."""
+    mad["live_variables"] = list(live_variables)
+    mad.send(OPTIMISE_FOR_TRACKING.read_text())
 
 
 class TrackingEngine:
@@ -68,6 +88,7 @@ class TrackingEngine:
         self.plan = plan
         self.worker_id = worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile, plan.geometry)
+        raise_jit_limits(self.session.mad)
         self.knob_names = self.session.knob_names
         self.nbpms = self.session.worker_nbpms
         mad = self.session.mad
@@ -96,6 +117,7 @@ class TrackingEngine:
             set_ac_kicker_freqs(mad, (sdir * freqs[0], sdir * freqs[1]))
             self.set_turn_offset(plan.turn_offset)
         self._install_knob_parameters()
+        make_sequence_static(mad, [])
         #: Knobs are plain numbers (after :meth:`track_plain`) until the next TPSA call.
         self._plain = False
 
@@ -115,7 +137,6 @@ class TrackingEngine:
         self.session.fitted_knobs_without_pt()
         self.session.create_base_damap(knob_order=1)
         mad.send("knob_map = da_x0_base\nknobs_to_param()")
-        mad.send(REMOVE_ZERO_FIELD.read_text())
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.TrackingEngine.set_knobs`."""
@@ -300,9 +321,11 @@ class ClosedOrbitEngine:
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
         observe_end: bool = False,
+        live_variables: Sequence[str] = (),
     ) -> None:
         del worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile)
+        raise_jit_limits(self.session.mad)
         mad = self.session.mad
         if observe_end:
             self.session.observe_element(END_MARKER, unobserve_first=False)
@@ -327,7 +350,8 @@ class ClosedOrbitEngine:
         mad["orbit_coords"] = self.orbit_coords
         mad.send(CLOSED_ORBIT_SCRIPT)
         mad["orbit_method"] = config.accelerator.CLOSED_ORBIT_METHOD
-        mad.send(REMOVE_ZERO_FIELD.read_text())
+        make_sequence_static(mad, live_variables)
+        self._live = frozenset(live_variables)
         self._solver = "compute_closed_twiss()" if self.optics_names else "compute_closed_orbit()"
         #: Knobs are plain numbers (after a ``jacobian=False`` solve) until the next full solve.
         self._plain = False
@@ -343,7 +367,15 @@ class ClosedOrbitEngine:
 
     def set_vars(self, values: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_vars`."""
+        self._require_live(values)
         set_vars(self.session.mad, values)
+
+    def _require_live(self, names: Iterable[str]) -> None:
+        static = sorted(set(names) - self._live)
+        if static:
+            raise ValueError(
+                f"Not in live_variables, so static in the sequence: {', '.join(static[:10])}"
+            )
 
     def set_pt(self, pt: float) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_pt`."""
@@ -428,6 +460,7 @@ class ClosedOrbitEngine:
         """Set each global ``name`` to the deferred ``kick * (gain + knob)``, so it follows the knob."""
         if not scaled:
             return
+        self._require_live(name for name, _, _, _ in scaled)
         mad = self.session.mad
         mad["scale_names"] = [name for name, _, _, _ in scaled]
         mad["scale_knobs"] = [knob for _, _, _, knob in scaled]

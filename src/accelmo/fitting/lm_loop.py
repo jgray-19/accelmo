@@ -16,7 +16,7 @@ from accelmo.optimisers.levenberg_marquardt import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from accelmo.dashboard import FitDashboard
     from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
@@ -75,6 +75,15 @@ class LMProblem:
         return False
 
 
+class FitInterrupted(KeyboardInterrupt):
+    """Ctrl-C during a Levenberg-Marquardt fit; ``best`` is None before any accepted point."""
+
+    def __init__(self, problem: LMProblem, best: np.ndarray | None) -> None:
+        super().__init__()
+        self.problem = problem
+        self.best = best
+
+
 def run_levenberg_marquardt(
     params: np.ndarray,
     problem: LMProblem,
@@ -83,6 +92,7 @@ def run_levenberg_marquardt(
     run_log: RunLog | None = None,
     param_names: Sequence[str] | None = None,
     dashboard: FitDashboard | None = None,
+    on_iteration: Callable[[int, float, float | None, float], None] | None = None,
 ) -> tuple[LevenbergMarquardtOptimiser, FitDiagnostics]:
     """Minimise with Levenberg-Marquardt steps ``(H + lam·diag H) delta = -g``.
 
@@ -93,7 +103,8 @@ def run_levenberg_marquardt(
 
     With ``run_log``, every accepted iteration's loss is logged, and its parameters
     too when ``param_names`` names them. ``dashboard`` (already in its fit stage) shows each
-    accepted iteration.
+    accepted iteration, and ``on_iteration(iteration, loss, validation_loss, grad_norm)``
+    is called at each.
 
     Returns the optimiser, whose ``best_params`` are the solution, and how the fit ended.
     """
@@ -107,81 +118,91 @@ def run_levenberg_marquardt(
     if record_params:
         run_log.begin(_named(param_names, params))
 
-    for iteration in range(config.max_iterations):
-        completed_iterations = iteration + 1
-        update, point = _next_update(problem, optimiser, params, iteration)
-        last_update = update
-        accepted_params = params
-        if update.accepted:
-            assert point is not None  # loss-only trials are never accepted
-            accepted_evaluations += 1
-            problem.on_accept(params, point)
-            held_out = problem.held_out(params, point)
-        params = update.next_params
+    try:
+        for iteration in range(config.max_iterations):
+            completed_iterations = iteration + 1
+            update, point = _next_update(problem, optimiser, params, iteration)
+            last_update = update
+            accepted_params = params
+            if update.accepted:
+                assert point is not None  # loss-only trials are never accepted
+                accepted_evaluations += 1
+                problem.on_accept(params, point)
+                held_out = problem.held_out(params, point)
+            params = update.next_params
 
-        if update.accepted:
-            if not just_refreshed and problem.refresh(accepted_params):
-                optimiser.reset_objective(accepted_params)
-                params, just_refreshed = accepted_params, True
+            if update.accepted:
+                if not just_refreshed and problem.refresh(accepted_params):
+                    optimiser.reset_objective(accepted_params)
+                    params, just_refreshed = accepted_params, True
+                    continue
+                just_refreshed = False
+
+            if update.converged and not update.accepted:
+                logger.warning(
+                    "Levenberg-Marquardt stopped at iter %d (%s, lam=%.1e)",
+                    iteration,
+                    update.reason,
+                    update.damping,
+                )
+                break
+            problem.after_step(params, optimiser)
+            now = time.time()
+            if not update.accepted:
+                _log_unaccepted(iteration, update, optimiser.best.loss)
+                if dashboard is not None:
+                    dashboard.rejected(
+                        epoch=iteration,
+                        loss=update.loss,
+                        grad_norm=update.grad_norm,
+                        lr=update.damping,
+                        epoch_time=now - last_time,
+                    )
+                last_time = now
                 continue
-            just_refreshed = False
 
-        if update.converged and not update.accepted:
-            logger.warning(
-                "Levenberg-Marquardt stopped at iter %d (%s, lam=%.1e)",
-                iteration,
-                update.reason,
-                update.damping,
-            )
-            break
-        problem.after_step(params, optimiser)
-        now = time.time()
-        if not update.accepted:
-            _log_unaccepted(iteration, update, optimiser.best.loss)
             if dashboard is not None:
-                dashboard.rejected(
+                dashboard.update(
                     epoch=iteration,
                     loss=update.loss,
+                    validation_loss=held_out.get("validation_loss"),
                     grad_norm=update.grad_norm,
                     lr=update.damping,
                     epoch_time=now - last_time,
+                    true_diff=None,
+                    knobs=_named(param_names, accepted_params) if param_names else {},
+                    new_best=True,
                 )
             last_time = now
-            continue
-
-        if dashboard is not None:
-            dashboard.update(
-                epoch=iteration,
-                loss=update.loss,
-                validation_loss=held_out.get("validation_loss"),
-                grad_norm=update.grad_norm,
-                lr=update.damping,
-                epoch_time=now - last_time,
-                true_diff=None,
-                knobs=_named(param_names, accepted_params) if param_names else {},
-                new_best=True,
-            )
-        last_time = now
-        logger.debug(
-            "LM iter %d: loss=%.3e, |g|=%.3e, lam=%.1e",
-            iteration,
-            update.loss,
-            update.grad_norm,
-            update.damping,
-        )
-        if run_log is not None:
-            run_log.log(
+            if on_iteration is not None:
+                on_iteration(
+                    iteration, update.loss, held_out.get("validation_loss"), update.grad_norm
+                )
+            logger.debug(
+                "LM iter %d: loss=%.3e, |g|=%.3e, lam=%.1e",
                 iteration,
-                loss=update.loss,
-                grad_norm=update.grad_norm,
-                lm_lambda=update.damping,
-                **held_out,
+                update.loss,
+                update.grad_norm,
+                update.damping,
             )
-            if record_params:
-                run_log.record_knobs(iteration, _named(param_names, accepted_params))
-        if update.converged:
-            logger.info("Levenberg-Marquardt converged (%s) at iter %d", update.reason, iteration)
-            break
+            if run_log is not None:
+                run_log.log(
+                    iteration,
+                    loss=update.loss,
+                    grad_norm=update.grad_norm,
+                    lm_lambda=update.damping,
+                    **held_out,
+                )
+                if record_params:
+                    run_log.record_knobs(iteration, _named(param_names, accepted_params))
+            if update.converged:
+                logger.info(
+                    "Levenberg-Marquardt converged (%s) at iter %d", update.reason, iteration
+                )
+                break
+    except KeyboardInterrupt as interrupt:
+        best = optimiser.best.value.copy() if accepted_evaluations else None
+        raise FitInterrupted(problem, best) from interrupt
 
     if dashboard is not None:
         dashboard.finish(

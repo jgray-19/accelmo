@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
+from accelmo.fitting.bpm_readout import zero_mean_gain_groups, zero_mean_roll_group
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -76,6 +78,23 @@ def mean_prior(name: str, indices: np.ndarray, n_params: int, sigma: float) -> L
     return LinearPrior(name, row, np.zeros(1), np.array([sigma]))
 
 
+def readout_mean_priors(
+    names: list[str], planes: tuple[str, ...], sigma: float, *, roll: bool = False
+) -> list[LinearPrior]:
+    """Zero-mean priors of the BPM gains of each of ``planes`` and, with ``roll``, of the rolls.
+
+    ``names`` are the parameters the priors act on.
+    """
+    groups = zero_mean_gain_groups(names, planes)
+    priors = [
+        mean_prior(f"BPM {plane} gain mean", group, len(names), sigma)
+        for plane, group in zip(planes, groups, strict=True)
+    ]
+    if roll:
+        priors.append(mean_prior("BPM roll mean", zero_mean_roll_group(names), len(names), sigma))
+    return priors
+
+
 class Priors:
     """A sum of Gaussian priors: loss ``Σ r·r``, gradient ``2 Jᵀr``, Gauss-Newton Hessian ``2 JᵀJ``.
 
@@ -101,6 +120,10 @@ class Priors:
             grad += 2.0 * jac.T @ r
             hessian += 2.0 * jac.T @ jac
         return loss, grad, hessian
+
+    def precision(self, params: np.ndarray) -> np.ndarray:
+        """The priors' share of the inverse covariance at ``params``."""
+        return self.terms(params)[2] / 2.0
 
     def pulls(self, params: np.ndarray) -> dict[str, np.ndarray]:
         """Each prior's whitened residual ``(f(p) - target) / σ`` at ``params``."""

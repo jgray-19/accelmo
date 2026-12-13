@@ -77,8 +77,8 @@ class CalibrationBlocks:
         """
         self.n_q, self.n_g, self.n_b, self.per_bpm = n_q, n_g, n_b, per_bpm
         self.loss = 0.0
-        #: Groups of indices into ``b``, each group's sum held at 0 (hard constraint); set by the solver after the blocks are summed.
-        self.zero_mean_b: list[np.ndarray] = []
+        #: Whitened Jacobian ``J`` of the priors coupling BPMs: ``H_bb`` is ``hess_bb`` plus ``2 JᵀJ``.
+        self.prior_jacobian_b = np.zeros((0, n_b))
         shapes = self.shapes(n_q, n_g, n_b, per_bpm)
         count = self.nbytes(n_q, n_g, n_b, per_bpm) // 8
         if buffer is None:
@@ -218,6 +218,18 @@ def calibration_priors(
     return Priors(priors, n_q + n_g)
 
 
+def prior_loss(
+    u: np.ndarray,
+    b: np.ndarray,
+    priors: Priors,
+    ridge_b: np.ndarray,
+    *,
+    b_priors: Priors,
+) -> float:
+    """What :func:`apply_prior` adds to the loss, for a trial without gradient or Hessian."""
+    return priors.loss(u) + b_priors.loss(b) + float(ridge_b @ b**2)
+
+
 def apply_prior(
     blocks: CalibrationBlocks,
     u: np.ndarray,
@@ -225,17 +237,19 @@ def apply_prior(
     priors: Priors,
     ridge_b: np.ndarray,
     *,
-    loss_only: bool = False,
+    b_priors: Priors | None = None,
 ):
-    """``priors`` on ``u`` and ``Σ ridge_b b²`` added to the chi² blocks.
+    """``priors`` on ``u``, ``b_priors`` on ``b`` and ``Σ ridge_b b²`` added to the chi² blocks.
 
     ``ridge_b`` is ``1/σ²`` per readout parameter (0 leaves it free), kept diagonal so ``H_bb``
-    stays block-diagonal. ``loss_only`` adds the priors to ``blocks.loss`` alone (``blocks`` then
-    needs only ``loss``): a loss-only trial evaluation has no gradient or Hessian blocks.
+    stays block-diagonal; ``b_priors`` couple BPMs, so their Jacobian is kept apart.
     """
-    if loss_only:
-        blocks.loss += priors.loss(u) + float(ridge_b @ b**2)
-        return
+    b_priors = b_priors or Priors([], len(b))
+    if b_priors.priors:
+        loss_b, grad_b, _ = b_priors.terms(b)
+        blocks.loss += loss_b
+        blocks.grad_b += grad_b
+        blocks.prior_jacobian_b = np.vstack([prior.residual(b)[1] for prior in b_priors.priors])
     loss, grad, hess = priors.terms(u)
     blocks.loss += loss + float(ridge_b @ b**2)
     blocks.grad_u += grad
@@ -245,26 +259,15 @@ def apply_prior(
     blocks.hess_bb[:, range(k), range(k)] += 2.0 * ridge_b.reshape(-1, k)
 
 
-def _constraint_matrix(blocks: CalibrationBlocks) -> np.ndarray | None:
-    """``A`` ``(n_groups, n_b)``: one indicator row per readout group held at zero mean, or ``None``."""
-    if not blocks.zero_mean_b:
-        return None
-    a = np.zeros((len(blocks.zero_mean_b), blocks.n_b))
-    for row, group in zip(a, blocks.zero_mean_b, strict=True):
-        row[group] = 1.0
-    return a
-
-
-def _project(inv_a: np.ndarray, a: np.ndarray, m_inv_a: np.ndarray) -> np.ndarray:
-    """``M H⁻¹Aᵀ (AH⁻¹Aᵀ)⁻¹ AH⁻¹`` from ``inv_a = AH⁻¹`` and ``m_inv_a = M H⁻¹Aᵀ``."""
-    return m_inv_a @ np.linalg.solve(a @ inv_a.T, inv_a)
+def _woodbury_term(
+    inv_j: np.ndarray, j: np.ndarray, m_inv_j: np.ndarray, ridge: float
+) -> np.ndarray:
+    """``M H⁻¹Jᵀ (ridge + JH⁻¹Jᵀ)⁻¹ JH⁻¹`` from ``inv_j = JH⁻¹`` and ``m_inv_j = M H⁻¹Jᵀ``."""
+    return m_inv_j @ np.linalg.solve(ridge * np.eye(len(j)) + j @ inv_j.T, inv_j)
 
 
 def _bpm_blocks(blocks: CalibrationBlocks, matrix: np.ndarray) -> np.ndarray:
-    """``matrix`` ``(rows, n_b)`` times the block-diagonal ``H_bb⁻¹``.
-
-    With ``zero_mean_b`` set it is ``P = H⁻¹ - H⁻¹Aᵀ (AH⁻¹Aᵀ)⁻¹ AH⁻¹`` instead: the inverse on the subspace ``Ab = 0``.
-    """
+    """``matrix`` ``(rows, n_b)`` times ``H_bb⁻¹``, the inverse of ``hess_bb + 2 JᵀJ``."""
     k = blocks.per_bpm
     inv = np.linalg.inv(blocks.hess_bb)
 
@@ -272,9 +275,9 @@ def _bpm_blocks(blocks: CalibrationBlocks, matrix: np.ndarray) -> np.ndarray:
         return np.einsum("unk,nkl->unl", m.reshape(len(m), -1, k), inv).reshape(m.shape)
 
     out = times_inverse(matrix)
-    if (a := _constraint_matrix(blocks)) is not None:
-        v = times_inverse(a)
-        out -= _project(v, a, matrix @ v.T)
+    if len(j := blocks.prior_jacobian_b):
+        v = times_inverse(j)
+        out -= _woodbury_term(v, j, matrix @ v.T, 0.5)
     return out
 
 
@@ -304,9 +307,9 @@ def joint_covariance(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]
     k = blocks.per_bpm
     for i, block in enumerate(np.linalg.inv(blocks.hess_bb * scale)):
         inv_bb[i * k : (i + 1) * k, i * k : (i + 1) * k] = block
-    if (a := _constraint_matrix(blocks)) is not None:
-        v = a @ inv_bb
-        inv_bb -= _project(v, a, v.T)
+    if len(j := blocks.prior_jacobian_b):
+        v = j @ inv_bb
+        inv_bb -= _woodbury_term(v, j, v.T, 1.0)
     cross = -cov_u @ coupling
     cov_b = inv_bb + coupling.T @ cov_u @ coupling
     joint = np.block([[cov_u, cross], [cross.T, cov_b]])
@@ -315,8 +318,6 @@ def joint_covariance(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]
 
 def full_system(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
     """Dense gradient and Gauss-Newton Hessian over ``(u, b)``, without eliminating ``b``."""
-    if blocks.zero_mean_b:
-        raise ValueError("The dense (u, b) system has no zero-mean BPM gain constraint")
     n_u, k = blocks.n_q + blocks.n_g, blocks.per_bpm
     hess = np.zeros((n_u + blocks.n_b,) * 2)
     hess[:n_u, :n_u] = blocks.hess_uu
@@ -325,6 +326,7 @@ def full_system(blocks: CalibrationBlocks) -> tuple[np.ndarray, np.ndarray]:
     for i, block in enumerate(blocks.hess_bb):
         rows = slice(n_u + i * k, n_u + (i + 1) * k)
         hess[rows, rows] = block
+    hess[n_u:, n_u:] += 2.0 * blocks.prior_jacobian_b.T @ blocks.prior_jacobian_b
     return np.concatenate([blocks.grad_u, blocks.grad_b]), hess
 
 

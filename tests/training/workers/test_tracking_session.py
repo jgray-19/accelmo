@@ -15,7 +15,7 @@ from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.tracking.data_manager import FileTracks
 from accelmo.tracking.dispatch.setup import KickPlane, TrackingWorkerConfig, plan_workers
-from accelmo.tracking.plans import TrackingPlan
+from accelmo.tracking.plans import ArcByArcTrackingPlan
 from accelmo.tracking.ranges import BpmRanges
 from accelmo.tracking.session import TrackingSession
 from accelmo.tracking.uncertainty import (
@@ -29,6 +29,9 @@ from accelmo.tracking.worker import PrecomputedTrackingWeights, TrackingData, Tr
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+#: The points come from each test's BpmRanges; these are not read.
+ARC_PLAN = ArcByArcTrackingPlan(("start",), ("end",))
 
 
 class _FakeConn:
@@ -109,7 +112,7 @@ def _plan_file_workers(tmp_path: Path, file_idx: int) -> list[TrackingWorkerConf
     """Workers of one file over the first three BPMs, each file with its own machine state."""
     bpms = BPMS[:3]
     ranges = BpmRanges(
-        TrackingPlan(),
+        ARC_PLAN,
         [bpms[0]],
         [bpms[1]],
         bpms,

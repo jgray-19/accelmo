@@ -4,150 +4,40 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import pytest
 
-from accelmo.config import OptimiserConfig, TrackingDataConfig, TrackingParameters, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
-from accelmo.machine.accelerators import PSB
-from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ACDMultiTurnFitter, FitterOptions, tracking_lm_config
+from accelmo.tracking.fitter import TrackingFitter, tracking_lm_config
+from accelmo.tracking.ic_iteration import Step
 from accelmo.tracking.lm_problem import TrackingLMProblem
-from tests.training.controller.test_controller_acd import (
-    PSB_HORIZONTAL_ACD_VOLTAGE,
-    PSB_VERTICAL_ACD_VOLTAGE,
-    _generate_acd_track,
+from tests.support.acd import PSB_HORIZONTAL_ACD_VOLTAGE, PSB_VERTICAL_ACD_VOLTAGE
+from tests.support.evaluation import evaluate_controller_worker_losses
+from tests.support.multiturn import (
+    ACD_AFTER,
+    ACD_BEFORE,
+    DRIVE_TUNES,
+    FLATTOP_TURNS,
+    RAMP_TURNS,
+    START_OFFSET,
+    _build,
+    _generate,
+    _setup,
+    _truth_acd_knobs,
+    kick_error,
+    kick_knobs,
 )
-from tests.training.controller_test_utils import (
-    UNIT_LOSS,
-    evaluate_controller_worker_losses,
-)
+from tests.support.settings import UNIT_LOSS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
-    from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 
 pytest.importorskip("xtrack_tools")
 pytestmark = pytest.mark.serial
-
-DRIVE_TUNES = (0.16, 0.24)  # as in _generate_acd_track
-RAMP_TURNS = 3
-FLATTOP_TURNS = 30
-ACD_BEFORE = "HACMAP_before"
-ACD_AFTER = "HACMAP_after"
-START_OFFSET = {"x": 1e-4, "px": 1e-5, "y": -1e-4, "py": -1e-5}
-
-
-def kick_knobs(volts, lags, suffix: str = "") -> dict[str, float]:
-    """(a, b) kicker knobs of volt sin(2 pi (turn freq + lag)) per plane (h, v)."""
-    knobs = {}
-    for plane, volt, lag in zip(("hackicker", "vackicker"), volts, lags, strict=True):
-        knobs[f"{plane}_a.volt{suffix}"] = volt * np.cos(2 * np.pi * lag)
-        knobs[f"{plane}_b.volt{suffix}"] = volt * np.sin(2 * np.pi * lag)
-    return knobs
-
-
-def kick_error(knobs: dict[str, float], truth: dict[str, float] | None = None) -> float:
-    """Max over planes of max |(a, b) - truth| / max |truth (a, b)|."""
-    truth = truth or _truth_acd_knobs()
-    errors = []
-    for plane in ("hackicker", "vackicker"):
-        names = [n for n in truth if n.startswith(plane)]
-        ref = np.array([truth[n] for n in names])
-        fit = np.array([knobs[n] for n in names])
-        errors.append(np.max(np.abs(fit - ref)) / np.max(np.abs(ref)))
-    return max(errors)
-
-
-def _truth_acd_knobs(ramp_turns: int = RAMP_TURNS) -> dict[str, float]:
-    """xtrack lag 0 at at_turn = ramp_turns (first flattop pass) is MAD turn 1."""
-    return kick_knobs(
-        (PSB_HORIZONTAL_ACD_VOLTAGE, PSB_VERTICAL_ACD_VOLTAGE),
-        [(ramp_turns - 1) * freq for freq in DRIVE_TUNES],
-    )
-
-
-def _generate(iface: MadInterface, data: Path) -> tuple:
-    """xtrack truth written to ``data``: (correctors, strengths, tune knobs)."""
-    return _generate_acd_track(iface, FLATTOP_TURNS, data, dpp_value=0.0, ramp_up_turns=RAMP_TURNS)
-
-
-def _build(
-    tmp_path: Path,
-    seq_psb: Path,
-    iface: MadInterface,
-    solver: OptimiserConfig | LevenbergMarquardtConfig | None = None,
-    start_offset: dict[str, float] | None = None,
-    backend: str = "madng",
-    track_backward: bool = False,
-    closure_variances: dict[tuple[str, int], float] | None = None,
-    turns_per_track: int = FLATTOP_TURNS - 1,
-    track: tuple | None = None,
-):
-    """Fitter on xtrack truth; ``start_offset`` shifts the measured starts.
-
-    The forward start is the before-marker at turn 1; with ``track_backward`` the backward
-    start is the after-marker ``turns_per_track`` turns later (fitted starts, LM, no
-    uncertainty). ``closure_variances`` sets every variance column of a (marker, turn) row.
-    Returns the true starts too.
-    """
-    data = tmp_path / "acd_multiturn.parquet"
-    correctors, strengths, tune_knobs = track or _generate(iface, data)
-    frame = pd.read_parquet(data)
-    start_rows = [(frame["name"] == ACD_BEFORE) & (frame["turn"] == 1)]
-    if track_backward:
-        start_rows.append((frame["name"] == ACD_AFTER) & (frame["turn"] == FLATTOP_TURNS))
-    truth_starts = np.array([frame.loc[r, list(START_OFFSET)].to_numpy()[0] for r in start_rows])
-    for start_row in start_rows:
-        for column, offset in (start_offset or {}).items():
-            frame.loc[start_row, column] += offset
-    for (name, turn), variance in (closure_variances or {}).items():
-        row = (frame["name"] == name) & (frame["turn"] == turn)
-        frame.loc[row, ["var_x", "var_px", "var_y", "var_py"]] = variance
-    frame.to_parquet(data, index=False)
-    accelerator = PSB(
-        ring=3,
-        kinetic_energy=iface.accelerator.kinetic_energy,
-        sequence_file=seq_psb,
-        errors={"acd": {"volt"}},
-        acd_drive_tunes=(DRIVE_TUNES,),
-        backend=backend,
-        dipole_fshift=False,
-    )
-    start = {name: 0.9 * value for name, value in _truth_acd_knobs().items()}
-    if solver is None and track_backward:
-        solver = tracking_lm_config(200)
-    ctrl = ACDMultiTurnFitter(
-        accelerator,
-        solver
-        or OptimiserConfig(
-            max_epochs=200, warmup_epochs=0, warmup_lr_start=1e-3, max_lr=1e-3, min_lr=1e-3
-        ),
-        WorkerRuntime(num_workers=2 if track_backward else 1),
-        TrackingDataConfig(num_batches=1),
-        SequenceConfig(),
-        single_measurement_config(data, machine_state=merge_machine_states(correctors, tune_knobs)),
-        turns_per_track,
-        options=FitterOptions(
-            parameters=TrackingParameters(
-                fit_start_coords=start_offset is not None or track_backward
-            ),
-            initial_knob_strengths={**strengths, **start},
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "mad.log",
-                write_run_log=False,
-                include_uncertainty=not track_backward,
-            ),
-        ),
-        track_backward=track_backward,
-    )
-    return ctrl, truth_starts
 
 
 def test_acd_multiturn_loss_minimal_at_truth(
@@ -182,6 +72,42 @@ def test_acd_multiturn_fit_recovers_kick(
     # measured 2026-11-13 (LM): kick error 6.3e-7, improvement 6.3e-6
     assert rel_error < 1e-6
     assert rel_improvement < 1e-5
+
+
+def test_acd_multiturn_grouped_files_share_one_amplitude_per_plane(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
+) -> None:
+    """Two files of one kick, the second starting 3 turns later: one amplitude per plane is
+    fitted, and each file keeps its own drive phase."""
+    drop = 3
+    fitter_for, strengths, _ = _setup(
+        tmp_path, seq_psb, loaded_psb_interface, drop_turns=drop, kick_groups=[[0, 1]]
+    )
+    volts = (PSB_HORIZONTAL_ACD_VOLTAGE, PSB_VERTICAL_ACD_VOLTAGE)
+    lags = [[(RAMP_TURNS - 1 + file * drop) * q for q in DRIVE_TUNES] for file in range(2)]
+    truth, start = {}, {}
+    for file, lag in enumerate(lags):
+        truth |= kick_knobs(volts, lag, f"_f{file}")
+        start |= kick_knobs([0.9 * v for v in volts], [x + 0.02 for x in lag], f"_f{file}")
+
+    step = Step(
+        errors={"acd": {"volt"}},
+        fit_start_coords=True,
+        knobs={**strengths, **start},
+        starts=None,
+        n_turns=FLATTOP_TURNS - 1 - drop,
+    )
+    result = fitter_for(step).run()
+
+    for plane, volt in zip(("hackicker", "vackicker"), volts, strict=True):
+        assert result.fit_knobs[f"{plane}.amp_g0"] == pytest.approx(volt, rel=1e-6)
+    np.testing.assert_allclose(
+        [result.knobs[n] for n in truth], list(truth.values()), rtol=0, atol=1e-6 * max(volts)
+    )
+    assert set(result.uncertainties) == set(truth)
+    assert list(result.covariance.index) == list(result.fit_knobs)
+    sigma = np.sqrt(np.diag(result.covariance))
+    assert np.all(sigma > 0)
 
 
 @pytest.mark.parametrize("backend", ["madng", "mixed"])
@@ -239,7 +165,7 @@ def test_acd_multiturn_mixed_matches_madng_knobs_and_true_hessian(
     assert sigma_ratio < 1e-5
 
 
-def _closure_problem(ctrl: ACDMultiTurnFitter) -> TrackingLMProblem:
+def _closure_problem(ctrl: TrackingFitter) -> TrackingLMProblem:
     """The fitter's LM problem on a fresh session (stop it with ``problem.session.terminate()``)."""
     return TrackingLMProblem(
         ctrl.start_session(),
@@ -445,3 +371,19 @@ def test_acd_multiturn_windows_sharing_a_worker_match_true_hessian_uncertainties
         assert kick_error(result.knobs) < 1e-6
     sigma_ratio = max(abs(shared.uncertainties[k] / each.uncertainties[k] - 1) for k in each.knobs)
     assert sigma_ratio < 1e-5
+
+
+def test_lm_fit_reports_every_accepted_iteration_to_the_loss_callback(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
+) -> None:
+    ctrl, _ = _build(tmp_path, seq_psb, loaded_psb_interface, solver=tracking_lm_config(200))
+    losses = []
+    ctrl.options = replace(
+        ctrl.options, loss_callback=lambda _iteration, loss, *_: losses.append(loss)
+    )
+    result = ctrl.run()
+
+    assert len(losses) == result.diagnostics.accepted_evaluations > 1
+    assert losses == sorted(losses, reverse=True)
+    n_points = ctrl.session.n_training_points
+    assert losses[-1] == pytest.approx(result.diagnostics.best_loss / n_points, rel=1e-12)

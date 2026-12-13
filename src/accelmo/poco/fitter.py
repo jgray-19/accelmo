@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,20 +11,20 @@ import pandas as pd
 from accelmo.dashboard import FitDashboard
 from accelmo.fitting.bpm_readout import roll_names
 from accelmo.fitting.lifecycle import run_with_workers
-from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+from accelmo.fitting.lm_loop import FitInterrupted, LMPoint, LMProblem, run_levenberg_marquardt
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.priors import (
     Priors,
     knob_sigma_array,
     ridge_prior,
 )
-from accelmo.fitting.protocol import Evaluate, GradReply, Start
-from accelmo.fitting.reduction import reduce_replies
+from accelmo.fitting.protocol import Evaluate, LossReply, Start
+from accelmo.fitting.reduction import reduce_replies, total_loss
 from accelmo.fitting.results import FitDiagnostics, FitResult
 from accelmo.fitting.setup import MachineSetup
 from accelmo.fitting.uncertainty import covariance, hessian_uncertainties, warn_if_singular
 from accelmo.fitting.worker import WorkerConfig
-from accelmo.fitting.worker_logging import WORKER_LOG_PATH
+from accelmo.fitting.worker_logging import with_worker_log
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 from accelmo.poco.workers.closed_twiss import Observable, ObservableKind
 
@@ -112,7 +111,7 @@ class _KnobProblem(LMProblem):
     def __init__(
         self,
         knob_names: list[str],
-        evaluate_workers: Callable[..., list[GradReply]],
+        evaluate_workers: Callable[..., list[LossReply]],
         priors: Priors,
         history: list,
         *,
@@ -128,12 +127,8 @@ class _KnobProblem(LMProblem):
         return dict(zip(self.knob_names, (float(v) for v in params), strict=True))
 
     def trial_loss(self, params: np.ndarray) -> float | None:
-        reduced = reduce_replies(
-            self.evaluate_workers(self.knobs(params), loss_only=True), len(self.knob_names)
-        )
-        if reduced.particle_lost:
-            return None
-        return reduced.loss + self.priors.loss(params)
+        loss = total_loss(self.evaluate_workers(self.knobs(params), loss_only=True))
+        return None if loss is None else loss + self.priors.loss(params)
 
     def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
         reduced = reduce_replies(self.evaluate_workers(self.knobs(params)), len(self.knob_names))
@@ -228,24 +223,25 @@ class LMFitter:
 
     def run(self) -> FitResult:
         """Run the Levenberg-Marquardt fit on one worker per payload."""
+        self._reset_results()
         run_log = self.machine.make_run_log(self.log_suffix)
         if run_log is not None:
+            chosen = self.machine.output_config.python_logfile
             self.worker_payloads = [
-                (
-                    replace(
-                        config,
-                        python_logfile=config.python_logfile or run_log.directory / WORKER_LOG_PATH,
-                    ),
-                    data,
-                )
+                (with_worker_log(config, chosen, run_log.directory), data)
                 for config, data in self.worker_payloads
             ]
-        pool = WorkerPool()
+        pool = WorkerPool(max_busy=self.runtime.worker_limit)
         knob_names = list(self.machine.knob_names)
         initial_knobs = self.machine.initial_knobs
 
         if run_log is not None:
             self.dashboard.run_log_path = run_log.directory
+
+        def fallback(interrupt: KeyboardInterrupt) -> tuple[dict[str, float], None]:
+            if isinstance(interrupt, FitInterrupted) and interrupt.best is not None:
+                return self._interrupted_knobs(interrupt), None
+            return dict(initial_knobs), None
 
         def body() -> tuple[dict[str, float], np.ndarray | None]:
             with self.dashboard.phase("workers"):
@@ -257,7 +253,7 @@ class LMFitter:
         try:
             knobs, normal_matrix = run_with_workers(
                 body,
-                fallback=lambda: (dict(initial_knobs), None),
+                fallback=fallback,
                 stop_workers=pool.stop,
                 run_log=run_log,
             )
@@ -291,12 +287,22 @@ class LMFitter:
             covariance=posterior,
         )
 
+    def _reset_results(self) -> None:
+        """Forget the last run's results."""
+        self.diagnostics = None
+        self.posterior_normal = None
+        self.posterior_covariance = None
+
     def start_workers(self, pool: WorkerPool) -> None:
         """Spawn one worker per payload in ``pool``, each at the initial knobs."""
         for worker_id, (config, data) in enumerate(self.worker_payloads):
             pool.spawn(self.worker_class, worker_id, data, config, self.runtime).send(
                 Start(dict(self.machine.initial_knobs))
             )
+
+    def _interrupted_knobs(self, interrupt: FitInterrupted) -> dict[str, float]:
+        """The knobs at the best point of an interrupted fit."""
+        return interrupt.problem.knobs(interrupt.best)
 
     def _extra_result(self) -> dict[str, float]:
         """Fitted parameters that are not model knobs."""
@@ -372,10 +378,9 @@ class LMFitter:
 
     def _evaluate_workers(
         self, channels, knobs: dict[str, float], *, loss_only: bool = False
-    ) -> list[GradReply]:
+    ) -> list[LossReply]:
         """Send ``knobs`` to the workers and return the replies to be summed, in order."""
-        channels.send_all(Evaluate(knobs, loss_only=loss_only))
-        return channels.recv_all()
+        return channels.request_all(Evaluate(knobs, loss_only=loss_only))
 
 
 def load_measurement(measurement: pd.DataFrame, observables: tuple[str, ...]) -> pd.DataFrame:

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from accelmo.fitting.protocol import GradReply
+from accelmo.fitting.protocol import GradReply, LossReply, ReferenceReply
 from accelmo.fitting.shared_reference import ReferencePublisher, ReferenceReader
 from accelmo.fitting.worker import AbstractWorker, WorkerConfig
 from accelmo.poco.workers.closed_twiss import (
@@ -188,6 +188,17 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
+            live_variables=self._live_variables(),
+        )
+
+    def _live_variables(self) -> list[str]:
+        """Every name a series of this worker sets after the engine is built."""
+        return sorted(
+            {
+                name
+                for series in self.series
+                for name in (*series.data.machine_state, *series.data.reference_state)
+            }
         )
 
     def on_start(self, knobs: dict[str, float]) -> None:
@@ -215,11 +226,9 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             return None
         return solution.names, solution.values, solution.jacobian
 
-    def _reply(
-        self, grad: np.ndarray, loss: float, normal_matrix: np.ndarray, extra=None
-    ) -> GradReply:
+    def _reply(self, grad: np.ndarray, loss: float, normal_matrix: np.ndarray) -> GradReply:
         """Chi² reply with the normal matrix ``JᵀWJ``."""
-        return GradReply(self.worker_id, loss, grad, normal_matrix, extra)
+        return GradReply(self.worker_id, loss, grad, normal_matrix)
 
     def _failure(self):
         """Reply for a lost closed orbit: NaN loss, so the optimiser backtracks."""
@@ -434,7 +443,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
 
     def _publish_reference(
         self, knob_updates: dict[str, float], *, loss_only: bool = False
-    ) -> GradReply:
+    ) -> ReferenceReply:
         """Reference worker: solve the reference state of every distinct reference momentum and publish them.
 
         ``loss_only`` solves plain orbits and refreshes only the published orbits.
@@ -446,7 +455,6 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             dict.fromkeys(float(m.reference_pt) for m in series.data.measurements)
         )
         states = []
-        n = self.n_params
         with self._in_series(series):
             for reference_pt in reference_pts:
                 self._enter_state("reference", knob_updates)
@@ -457,14 +465,11 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                     series, context=context
                 )
                 if state is None:
-                    return self._failure()
+                    return ReferenceReply(self.worker_id, float("nan"))
                 states.append(state)
         coords = tuple(self.orbit_coords)
-        if loss_only:
-            published = self._publisher.publish_orbits(states, reference_pts, coords)
-            return GradReply(self.worker_id, 0.0, np.zeros(1), extra=published)
-        published = self._publisher.publish(states, reference_pts, coords)
-        return self._reply(np.zeros(n), 0.0, np.zeros((n, n)), extra=published)
+        publish = self._publisher.publish_orbits if loss_only else self._publisher.publish
+        return ReferenceReply(self.worker_id, 0.0, publish(states, reference_pts, coords))
 
     def close(self) -> None:
         """Close the engine."""
@@ -477,7 +482,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
     # Evaluation
     # ------------------------------------------------------------------
 
-    def evaluate(self, message: Evaluate) -> GradReply:
+    def evaluate(self, message: Evaluate) -> LossReply:
         """Sum the loss, gradient and Hessians of every series at ``message.knobs``."""
         self.engine.set_knobs(message.knobs)
         if message.loss_only:
@@ -498,7 +503,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 normal_matrix += part[2]
         return self._reply(gradient, loss, normal_matrix)
 
-    def _loss_only(self, knob_updates: dict[str, float]) -> GradReply:
+    def _loss_only(self, knob_updates: dict[str, float]) -> LossReply:
         """Chi² alone from plain closed-orbit solves (after a full evaluation has aligned the series)."""
         if self.reference_only:
             return self._publish_reference(knob_updates, loss_only=True)
@@ -507,9 +512,9 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             for series in self.series:
                 part = self._chi2_series(series, knob_updates)
                 if part is None:
-                    return GradReply(self.worker_id, float("nan"), np.zeros(1))
+                    return LossReply(self.worker_id, float("nan"))
                 loss += part
-        return GradReply(self.worker_id, loss, np.zeros(1))
+        return LossReply(self.worker_id, loss)
 
     def _chi2_series(self, series: SeriesState, knob_updates: dict[str, float]) -> float | None:
         """Chi² of one series from orbit values alone; ``None`` if a closed orbit is lost."""

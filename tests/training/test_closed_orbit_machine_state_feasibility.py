@@ -25,8 +25,7 @@ import pytest
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.scripts import PYTHON_IN_MAD
 from accelmo.machine.accelerators import PSB
-
-from .test_closed_orbit_cofind import COORDS, _send_init, _solve
+from tests.support.cofind import COORDS, _send_init, _solve
 
 if TYPE_CHECKING:
     from pathlib import Path

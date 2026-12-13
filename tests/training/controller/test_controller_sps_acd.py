@@ -12,9 +12,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.evaluation import evaluate_controller_worker_losses
+
 pytest.importorskip("xtrack_tools")
 
-from tests.training.controller_test_utils import evaluate_controller_worker_losses
 
 pytestmark = pytest.mark.serial
 

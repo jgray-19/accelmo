@@ -1,63 +1,12 @@
-"""Physics integration tests for the closed-twiss fitter on PSB.
-
-Each test perturbs real magnets, generates a *fake measurement* by twissing the
-perturbed machine, and then recovers the perturbation through the real
-``ClosedOrbitFitter`` with one closed-twiss series per momentum. Because the synthetic measurement is produced by an
-independent twiss of the same lattice, a successful recovery exercises the whole
-chain end to end: the parametric ``mo=2`` map, the ``trkopt`` derivative columns,
-the phase-advance differencing, the inverse-variance weighting across observables
-in different units, and the Gauss-Newton solve.
-
-The physics being asserted, test by test:
-
-``test_quadrupole_gradients_recovered_from_beta_and_phase``
-    Beta and phase respond to quadrupole gradients but the closed orbit does not
-    (a gradient error steers nothing when the orbit through it is centred), so
-    this isolates the newly added optical-function observables. A pure
-    closed-orbit fit cannot see these errors at all, which the test asserts
-    directly.
-
-``test_vertical_dispersion_requires_a_vertical_source``
-    The physics motivating the whole fitter: vertical dispersion is identically
-    zero in an ideal flat machine, so a non-zero measured ``Dy`` can only be fitted
-    by a knob that deflects vertically. Quadrupole ``dy`` feed-down is such a
-    source; quadrupole gradients are not. The test asserts both directions.
-
-``test_observables_are_consistent_with_an_independent_twiss``
-    The values the worker reports through ``trkopt`` must equal an ordinary
-    twiss of the same machine, and their knob derivatives must equal finite
-    differences of it. This is the unit-level guard that the monomial encoding
-    selects the derivative it claims to.
-
-``test_orbit_jacobian_matches_finite_differences``
-    The same guard for the closed orbit, which takes the *other* code path (saved
-    map rather than ``trkopt``), over every steering family: ``dx``, ``dy`` and
-    ``tilt``. A wrong Jacobian here does not error, it just quietly stops the
-    orbit from being fitted.
-
-``test_second_momentum_removes_the_null_space``
-    What a second momentum actually buys, measured on the normal matrix rather
-    than assumed.
-
-``test_quadrupole_tilts_recovered_from_vertical_dispersion``
-    An injected tilt pattern recovered from the vertical orbit and dispersion.
-
-``test_all_observables_fitted_simultaneously``
-    The whole point: orbit, beta, alpha, phase and dispersion driven to agreement
-    in one solve, against a machine perturbed in gradient *and* alignment.
-"""
+"""``ClosedOrbitFitter`` recovers injected PSB errors from closed-twiss measurements."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import pytest
 
-from accelmo.backend.madng import MadInterface
-from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD
 from accelmo.fitting.config import SequenceConfig
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.protocol import Start
@@ -66,156 +15,32 @@ from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
     DEFAULT_OBSERVABLES,
     ClosedOrbitFitter,
-    LevenbergMarquardtConfig,
     closed_twiss_series,
 )
 from accelmo.poco.workers.closed_orbit import ClosedOrbitWorker
+from tests.support.closed_twiss import (
+    DELTAS,
+    _fake_measurement,
+    _fitted,
+    _knob_names,
+    assert_map_of_noise_free_data,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.poco.fitter import LMFitter
+    import pandas as pd
 
 pytestmark = pytest.mark.serial
 
-DELTAS = (-3e-3, 0.0, 3e-3)
-#: Relative deviation of a noise-free MAP fit from the linear-model posterior mean.
-MAP_LINEARITY_RTOL = 1e-2
+
 #: Rms quadrupole tilt (rad) of the tilt-recovery test, within the linear regime.
 TILT_SIGMA = 2.5e-4
-
-#: Model columns to copy into a fake measurement, as measurement column -> twiss column.
-MEASURED_FROM_TWISS = {
-    "X": "x",
-    "Y": "y",
-    "BETX": "betx",
-    "BETY": "bety",
-    "ALFX": "alfx",
-    "ALFY": "alfy",
-    "DX": "dx",
-    "DY": "dy",
-    "MUX": "mu1",
-    "MUY": "mu2",
-}
-
-
-def _fake_measurement(
-    seq_psb: Path,
-    knob_values: dict[str, float],
-    delta: float,
-    accelerator_kwargs: dict,
-) -> pd.DataFrame:
-    """Twiss the perturbed machine and present the result as an omc3-style measurement.
-
-    ``delta`` is pinned on the initial ``pt`` so twiss returns the off-momentum
-    periodic solution - the same fixed-momentum mechanism the worker uses.
-
-    The phase columns are the *cumulative* phase, matching what
-    ``build_twiss_from_measurements`` produces; the fitter differences them into
-    the per-interval advances it actually fits.
-    """
-    accel = PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs)
-    iface = MadInterface(accel, create_knobs=True)
-    iface.update_knob_values(knob_values)
-    iface.mad.send(
-        f"motws = twiss{{sequence=loaded_sequence, observe=1, "
-        f"X0={{pt={delta:.15e}}}, coupling=true, method=6}}"
-    )
-    twiss = iface.mad.motws.to_df(
-        columns=["name", *sorted(set(MEASURED_FROM_TWISS.values()))]
-    ).set_index("name")
-    del iface
-
-    measurement = pd.DataFrame(
-        {measured: twiss[modelled] for measured, modelled in MEASURED_FROM_TWISS.items()},
-        index=twiss.index,
-    )
-    # A noiseless measurement still needs weights. Use a constant, realistic
-    # resolution per family so the inverse-variance weighting is exercised
-    # (rather than silently falling back to the no-errors branch).
-    measurement["ERRX"] = 5e-5
-    measurement["ERRY"] = 5e-5
-    measurement["ERRBETX"] = 1e-2
-    measurement["ERRBETY"] = 1e-2
-    measurement["ERRALFX"] = 1e-2
-    measurement["ERRALFY"] = 1e-2
-    measurement["ERRDX"] = 1e-3
-    measurement["ERRDY"] = 1e-3
-    # The phase "error" columns are cumulative variances, as produced upstream.
-    measurement["mu1_var"] = np.arange(len(measurement)) * (1e-4) ** 2
-    measurement["mu2_var"] = np.arange(len(measurement)) * (1e-4) ** 2
-    return measurement
-
-
-def _knob_names(seq_psb: Path, accelerator_kwargs: dict) -> list[str]:
-    """Optimisable knob names for a given PSB configuration (excluding momentum)."""
-    probe = MadInterface(
-        PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs), create_knobs=True
-    )
-    names = [k for k in probe.knob_names if k != "pt"]
-    del probe
-    return names
-
-
-def _fitted(
-    seq_psb: Path,
-    measurements: dict[float, pd.DataFrame],
-    observables: tuple[str, ...],
-    accelerator_kwargs: dict,
-    knob_sigmas: dict[str, float] | None = None,
-) -> tuple[dict[str, float], ClosedOrbitFitter]:
-    """Run the real closed-twiss fit; return the recovered knobs and the fitter."""
-    fitter = ClosedOrbitFitter(
-        accelerator=PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=closed_twiss_series(measurements, observables),
-        lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        knob_sigmas=knob_sigmas,
-    )
-    try:
-        return fitter.run().knobs, fitter
-    finally:
-        fitter.close()
 
 
 def _fit(*args, **kwargs) -> dict[str, float]:
     """Run the real closed-twiss fit and return the recovered knobs."""
     return _fitted(*args, **kwargs)[0]
-
-
-def prior_chi2(fitter: LMFitter, knobs: dict[str, float]) -> float:
-    """``θᵀPθ`` of the fitter's Gaussian knob prior."""
-    sigma = fitter.knob_sigma
-    values = np.array([knobs[name] for name in fitter.machine.knob_names])
-    return float(np.sum((values[sigma > 0] / sigma[sigma > 0]) ** 2))
-
-
-def assert_map_of_noise_free_data(
-    fitter: LMFitter, fitted: dict[str, float], truth: dict[str, float], data_chi2: float
-) -> None:
-    """Checks a fit to noise-free data under the Gaussian prior P of ``fitter``.
-
-    The data chi² is 0 at truth, so the minimum obeys χ²_data(θ̂) + θ̂ᵀPθ̂ ≤ θ_trueᵀPθ_true;
-    ``data_chi2`` (any subset of the fitted residuals) must respect that bound. For a linear
-    model the MAP error is θ̂ - θ_true = -(A + P)⁻¹ P θ_true, with A + P the fitter's
-    posterior normal matrix; the closed orbit and twiss are linear in the errors to
-    ``MAP_LINEARITY_RTOL``.
-    """
-    names = fitter.machine.knob_names
-    sigma = fitter.knob_sigma
-    true = np.array([truth[name] for name in names])
-    error = np.array([fitted[name] for name in names]) - true
-    prior = np.zeros(len(names))
-    prior[sigma > 0] = 1.0 / sigma[sigma > 0] ** 2
-    predicted = -np.linalg.solve(fitter.posterior_normal, prior * true)
-    deviation = float(np.linalg.norm(error - predicted) / np.linalg.norm(predicted))
-    bound = prior_chi2(fitter, truth) - prior_chi2(fitter, fitted)
-    print(
-        f"MAP error deviation {deviation:.3e}; data chi² {data_chi2:.4e} <= {bound:.4e} "
-        f"(truth prior chi² {prior_chi2(fitter, truth):.4e})"
-    )
-    assert deviation < MAP_LINEARITY_RTOL, f"MAP error deviates {deviation:.3e} from -(A+P)⁻¹Pθ"
-    assert data_chi2 <= bound, f"data chi² {data_chi2:.4e} exceeds the MAP bound {bound:.4e}"
 
 
 @pytest.mark.slow
@@ -332,62 +157,6 @@ def test_vertical_dispersion_requires_a_vertical_source(seq_psb: Path) -> None:
     )
 
 
-@pytest.mark.slow
-def test_observables_are_consistent_with_an_independent_twiss(seq_psb: Path) -> None:
-    """Worker observables match a plain twiss, and their derivatives match finite differences.
-
-    ``trkopt`` names carry the knob monomial in the name string, so a mis-built
-    monomial would silently return a different derivative (or the value itself).
-    Checking against central differences of an ordinary twiss pins the encoding
-    down independently of the fit.
-    """
-    kwargs = {"errors": {"quad": {"k1"}}}
-    knobs = _knob_names(seq_psb, kwargs)[:3]
-
-    # The init script talks to the MAD-side object under the name the workers
-    # give it, so the interface has to be built the same way here.
-    iface = MadInterface(
-        PSB(ring=3, sequence_file=seq_psb, **kwargs), py_name=PYTHON_IN_MAD, create_knobs=True
-    )
-    mad = iface.mad
-    mad["knob_names"] = knobs
-    names = ["beta11_", "dx_", "mu1_"]
-    columns = names + [
-        f"{name}{'0' * i}1{'0' * (len(knobs) - i - 1)}" for name in names for i in range(len(knobs))
-    ]
-    mad["optics_columns"] = columns
-    mad["orbit_coords"] = []
-    mad.send(
-        "\n".join(
-            line
-            for line in CLOSED_ORBIT_SCRIPT.splitlines()
-            if line.strip() and not line.strip().startswith(("--", "!"))
-        )
-    )
-    mad.send("compute_closed_twiss()")
-    assert mad.recv(), "parametric closed twiss failed on the nominal machine"
-    frame = mad.closed_tbl.to_df(columns=["name", *columns])
-
-    # Values must equal an ordinary twiss of the same machine.
-    reference = _fake_measurement(seq_psb, dict.fromkeys(knobs, 0.0), 0.0, kwargs)
-    assert np.allclose(frame["beta11_"], reference["BETX"], rtol=1e-10)
-    assert np.allclose(frame["dx_"], reference["DX"], rtol=1e-10)
-
-    # Derivatives must equal central differences of that twiss.
-    step = 1e-6
-    for i, knob in enumerate(knobs):
-        forward = _fake_measurement(seq_psb, {knob: step}, 0.0, kwargs)
-        backward = _fake_measurement(seq_psb, {knob: -step}, 0.0, kwargs)
-        column = f"beta11_{'0' * i}1{'0' * (len(knobs) - i - 1)}"
-        analytic = frame[column].to_numpy(dtype=float)
-        numeric = (forward["BETX"].to_numpy() - backward["BETX"].to_numpy()) / (2 * step)
-        scale = float(np.max(np.abs(numeric)))
-        assert np.max(np.abs(analytic - numeric)) < 1e-5 * scale, (
-            f"d(beta11)/d({knob}) disagrees with finite differences"
-        )
-    del iface
-
-
 def _normal_matrix(
     seq_psb: Path,
     measurements: dict[float, pd.DataFrame],
@@ -412,12 +181,6 @@ def _normal_matrix(
     finally:
         pool.stop()
         fitter.close()
-
-
-def _identifiable_rank(normal_matrix: np.ndarray, tolerance: float) -> int:
-    """Number of knob directions the data constrains, relative to the best one."""
-    eigenvalues = np.clip(np.linalg.eigvalsh((normal_matrix + normal_matrix.T) / 2), 0.0, None)
-    return int(np.sum(eigenvalues > eigenvalues.max() * tolerance))
 
 
 @pytest.mark.slow
@@ -531,102 +294,6 @@ def test_all_observables_fitted_simultaneously(seq_psb: Path) -> None:
             assert after < 1e-3, f"{column} advances at delta={delta} disagree by {after:.3e} turns"
 
 
-def _analytic_orbit_jacobian(
-    seq_psb: Path, kwargs: dict, delta: float, n_knobs: int = 3
-) -> tuple[list[str], dict[str, np.ndarray]]:
-    """Return the first ``n_knobs`` knobs and d(orbit)/d(knob) from ``compute_closed_orbit``.
-
-    No optics columns are requested, so this is the orbit-only path: ``cofind`` and one
-    parametric ``track`` on a first-order map, not ``twiss``.
-    """
-    iface = MadInterface(
-        PSB(ring=3, sequence_file=seq_psb, **kwargs), py_name=PYTHON_IN_MAD, create_knobs=True
-    )
-    mad = iface.mad
-    knobs = [k for k in iface.knob_names if k != "pt"][:n_knobs]
-    mad["knob_names"] = knobs
-    mad["optics_columns"] = []
-    mad["orbit_coords"] = ["x", "y"]
-    mad["nbpms"] = len(iface.all_bpms)
-    mad.send(KNOBS.read_text())
-    mad.send(
-        "\n".join(
-            line
-            for line in CLOSED_ORBIT_SCRIPT.splitlines()
-            if line.strip() and not line.strip().startswith(("--", "!"))
-        )
-    )
-    # Momentum is a pinned input on the parametric map, as in the worker; never a knob.
-    mad.send(f"x0map.pt:set0({delta:.15e})")
-    mad.send("compute_closed_orbit()")
-    assert mad.recv(), "parametric closed orbit failed on the nominal machine"
-    _, _, jac = read_orbit_only(mad, 2, len(knobs))
-    jacobian = {"X": jac[0], "Y": jac[1]}
-    del iface
-    return knobs, jacobian
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize(
-    ("family", "driven", "delta", "step", "rtol", "null_is_exact"),
-    [
-        ("dx", "X", 0.0, 1e-7, 1e-6, True),
-        ("dy", "Y", 0.0, 1e-7, 1e-6, True),
-        ("tilt", "Y", 3e-3, 1e-6, 1e-5, False),
-    ],
-    ids=["dx", "dy", "tilt"],
-)
-def test_orbit_jacobian_matches_finite_differences(
-    seq_psb: Path,
-    family: str,
-    driven: str,
-    delta: float,
-    step: float,
-    rtol: float,
-    null_is_exact: bool,
-) -> None:
-    """d(closed orbit)/d(knob) from the saved map equals central differences of a twiss.
-
-    Covers every steering family: they reach the map by different routes
-    (translation vs rotation) and a wrong Jacobian raises nothing. The off-plane
-    column is checked too - exactly zero for a misalignment, second order in the
-    angle for a tilt, which is why it needs ``pt != 0`` to steer at all.
-    """
-    kwargs = {"misalignments": {"quad": {family}}}
-    null = "Y" if driven == "X" else "X"
-    knobs, analytic = _analytic_orbit_jacobian(seq_psb, kwargs, delta)
-
-    for i, knob in enumerate(knobs):
-        forward = _fake_measurement(seq_psb, {knob: step}, delta, kwargs)
-        backward = _fake_measurement(seq_psb, {knob: -step}, delta, kwargs)
-        numeric = {
-            plane: (forward[plane].to_numpy() - backward[plane].to_numpy()) / (2 * step)
-            for plane in ("X", "Y")
-        }
-
-        scale = float(np.max(np.abs(numeric[driven])))
-        assert scale > 1e-4, f"{knob} barely moves the {driven} orbit; test is vacuous"
-        # Tolerance is the finite-difference floor: cancellation noise on a
-        # derivative of order `scale`.
-        assert np.max(np.abs(analytic[driven][:, i] - numeric[driven])) < rtol * scale, (
-            f"d({driven})/d({knob}) disagrees with finite differences"
-        )
-
-        if null_is_exact:
-            # A misalignment in one plane steers nothing in the other.
-            assert np.allclose(numeric[null], 0.0, atol=1e-9)
-            assert np.allclose(analytic[null][:, i], 0.0, atol=1e-12), (
-                f"d({null})/d({knob}) should be identically zero for a misalignment"
-            )
-        else:
-            # The off-plane response is second order in the angle, so at the 1e-9 rad
-            # seed both derivatives are ~1e-10, below cofind's convergence noise.
-            assert np.max(np.abs(numeric[null])) < 1e-6 * scale
-            assert np.max(np.abs(analytic[null][:, i])) < 1e-6 * scale, (
-                f"d({null})/d({knob}) is not second order in the tilt angle"
-            )
-
-
 @pytest.mark.slow
 def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> None:
     """An injected tilt pattern is recovered from the vertical orbit and dispersion.
@@ -668,9 +335,3 @@ def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> N
         for d, m in measurements.items()
     )
     assert_map_of_noise_free_data(fitter, fitted, truth, dy_chi2)
-
-
-def test_closed_twiss_worker_pins_the_method():
-    """The worker bypasses ``run_twiss`` and must pin the integrator itself."""
-    script = CLOSED_ORBIT_SCRIPT
-    assert "method   = orbit_method" in script

@@ -9,8 +9,6 @@ receiving :class:`WorkerChannels` raises.
 
 from __future__ import annotations
 
-import os
-import resource
 from dataclasses import dataclass
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
@@ -22,6 +20,8 @@ if TYPE_CHECKING:
     from multiprocessing.connection import Connection
 
     import numpy as np
+
+    from accelmo.fitting.shared_reference import SharedReference
 
 
 # ---------------------------------------------------------------------------
@@ -100,28 +100,71 @@ STOP = Stop()
 
 
 @dataclass
-class GradReply:
-    """One evaluation's result.
+class LossReply:
+    """A loss without derivatives.
 
     ``loss`` is NaN when the worker lost its particles or its closed orbit, and the
-    caller rejects the step. ``normal`` is ``JᵀWJ`` (the chi² Gauss-Newton Hessian is
-    twice it), sent only when curvature is asked for. ``extra`` carries worker-specific results: a calibrated worker's block
-    header, or the orbit a reference worker published.
+    caller rejects the step.
     """
 
     worker_id: int
     loss: float
-    grad: np.ndarray
-    normal: np.ndarray | None = None
-    extra: Any = None
 
 
 @dataclass
-class LossReply:
-    """A loss without derivatives."""
+class GradReply(LossReply):
+    """One evaluation's loss and gradient.
 
-    worker_id: int
-    loss: float
+    ``normal`` is ``JᵀWJ`` (the chi² Gauss-Newton Hessian is twice it), sent only when
+    curvature is asked for.
+    """
+
+    grad: np.ndarray
+    normal: np.ndarray | None = None
+
+
+@dataclass
+class StartBlocks:
+    """Derivatives of a tracking batch's start coordinates (x, px, y, py), per particle."""
+
+    grad: np.ndarray  # (particles, 4)
+    knob_start: np.ndarray  # (knobs, particles, 4)
+    start_start: np.ndarray  # (particles, 4, 4)
+    start: np.ndarray  # (particles, 4), the current start coordinates
+
+
+@dataclass
+class ClosureStates:
+    """A tracking batch's first-pass state at its closure marker, per particle."""
+
+    states: np.ndarray  # (particles, 4)
+    dk: np.ndarray | None = None  # (particles, 4, knobs)
+    dc0: np.ndarray | None = None  # (particles, 4, 4)
+
+
+@dataclass
+class TrackingReply(GradReply):
+    """A tracking batch: ``readout_sums`` without curvature, ``starts`` and ``closure`` if asked."""
+
+    #: Per BPM ``Jᵀ W r`` and ``Jᵀ W J`` of the readout parameters, ``(bpms, k, 1 + k)``.
+    readout_sums: np.ndarray | None = None
+    starts: StartBlocks | None = None
+    closure: ClosureStates | None = None
+
+
+@dataclass
+class CalibratedReply(LossReply):
+    """A calibrated worker's full evaluation; its arrays are in shared memory."""
+
+    #: Sizes of the blocks and the shared-memory name; ``None`` if the orbit was lost.
+    blocks: dict[str, Any] | None = None
+
+
+@dataclass
+class ReferenceReply(LossReply):
+    """The reference worker's published orbit; ``None`` if the orbit was lost."""
+
+    reference: SharedReference | None = None
 
 
 @dataclass(frozen=True)
@@ -166,9 +209,11 @@ class ErrorReply:
 class WorkerChannels:
     """Reusable worker communication state for fast send/receive rounds."""
 
-    __slots__ = ("_count", "parent_conns", "workers")
+    __slots__ = ("_count", "max_busy", "parent_conns", "workers")
 
-    def __init__(self, parent_conns: list[Connection], workers: list[Process]) -> None:
+    def __init__(
+        self, parent_conns: list[Connection], workers: list[Process], max_busy: int | None = None
+    ) -> None:
         if len(parent_conns) != len(workers):
             raise ValueError(
                 f"Connection/worker count mismatch: {len(parent_conns)} != {len(workers)}"
@@ -176,6 +221,8 @@ class WorkerChannels:
         self.parent_conns = tuple(parent_conns)
         self.workers = tuple(workers)
         self._count = len(self.parent_conns)
+        #: Most workers :meth:`request_each` lets compute at once.
+        self.max_busy = max_busy or self._count
 
     def send_all(self, message: object) -> None:
         """Send one message to every worker."""
@@ -195,10 +242,6 @@ class WorkerChannels:
         if isinstance(payload, ErrorReply):
             payload.raise_error(worker)
         return payload
-
-    def send_to(self, index: int, message: object) -> None:
-        """Send one message to the worker at ``index``."""
-        self.parent_conns[index].send(message)
 
     def recv_all(
         self, on_progress: Callable[[UncertaintyProgress], None] | None = None
@@ -251,33 +294,55 @@ class WorkerChannels:
 
         return results
 
+    def request_each(
+        self,
+        messages: list[object],
+        leader: int | None = None,
+        relay: Callable[[Any], object] | None = None,
+    ) -> list[Any]:
+        """One message and reply per worker, at most ``max_busy`` computing; replies in order.
+
+        A ``leader`` starts first, and ``relay(its reply)`` is then sent to every other worker.
+        """
+        if len(messages) != self._count:
+            raise ValueError(f"{len(messages)} messages for {self._count} workers")
+        results: list[object] = [None] * self._count
+        order = sorted(range(self._count), key=lambda i: i != leader)
+        waiting = iter(order)
+        busy: dict[Connection, int] = {}
+        relayed: list[object] = []
+
+        def dispatch() -> None:
+            index = next(waiting, None)
+            if index is not None:
+                conn = self.parent_conns[index]
+                conn.send(messages[index])
+                busy[conn] = index
+                if relayed and index != leader:
+                    conn.send(relayed[0])
+
+        for _ in range(self.max_busy):
+            dispatch()
+        while busy:
+            for conn in cast("list[Connection]", wait(list(busy))):
+                index = busy.pop(conn)
+                results[index] = self._recv(conn, self.workers[index])
+                if index == leader and relay is not None:
+                    relayed.append(relay(results[index]))
+                    for other in busy:
+                        other.send(relayed[0])
+                dispatch()
+        return results
+
+    def request_all(self, message: object) -> list[Any]:
+        """:meth:`request_each` with the same message for every worker."""
+        return self.request_each([message] * self._count)
+
     def ack_all(self, command: Command) -> None:
         """Send ``command`` to every worker and require an :class:`Ack` from each."""
-        self.send_all(command)
-        for reply in self.recv_all():
+        for reply in self.request_all(command):
             if not isinstance(reply, Ack):
                 raise RuntimeError(f"Unexpected reply to {type(command).__name__}: {reply!r}")
-
-
-#: pymadng waits on each MAD process with ``select()``, which rejects fd numbers >= 1024.
-FD_SETSIZE = 1024
-#: Descriptors a forked worker leaves open in every later worker (pipe pair, both ends).
-FDS_PER_WORKER = 4
-#: Descriptors the main process and each MAD-NG process need before any worker exists.
-FD_RESERVE = 64
-
-
-def machine_worker_limit() -> tuple[int, str]:
-    """Most MAD-NG workers this machine can run at once, and what limits it.
-
-    CPU count is the working limit; the open-file bound only matters on a host with
-    more cores than ``FD_SETSIZE`` allows workers.
-    """
-    cpus = len(os.sched_getaffinity(0))
-    soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    fd_room = min(FD_SETSIZE, soft if soft != resource.RLIM_INFINITY else FD_SETSIZE)
-    open_files = max(1, (fd_room - FD_RESERVE) // FDS_PER_WORKER)
-    return (cpus, "cpus") if cpus <= open_files else (open_files, "open files")
 
 
 def distribute(costs: list[int], n_groups: int) -> list[list[int]]:

@@ -225,12 +225,15 @@ class ClosedOrbitEngine(Protocol):
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
         observe_end: bool = False,
+        live_variables: Sequence[str] = (),
     ) -> None:
         """Load the model; ``solve`` returns ``optics_names`` and ``orbit_coords`` rows.
 
         ``extra_knobs`` (calibration fits; ``madng`` only) are zero-valued knobs after the magnet
         knobs, and ``pt`` is then never fitted. ``observe_end`` (``madng`` only) adds the sequence
         end ``$end`` as a last row: its phase advance is the fractional tune.
+        ``live_variables`` are all the names later given to ``set_vars``; ``madng`` makes every
+        other value static.
         """
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:

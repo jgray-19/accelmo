@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from accelmo.fitting.protocol import GradReply
+from accelmo.fitting.protocol import GradReply, LossReply, TrackingReply
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,8 +28,16 @@ class Reduced:
     normal: np.ndarray | None
     n_valid: int
     particle_lost: bool
-    #: Sum of the replies' array ``extra`` (tracking: the BPM-gain sums), else ``None``.
-    extra_sum: np.ndarray | None = None
+    #: Sum of the tracking replies' BPM readout sums, else ``None``.
+    readout_sums: np.ndarray | None = None
+
+
+def total_loss(replies: Sequence[object]) -> float | None:
+    """The summed loss of every worker; ``None`` if any lost its particles or closed orbit."""
+    if not all(isinstance(reply, LossReply) for reply in replies) or not replies:
+        raise RuntimeError(f"Unexpected worker replies: {replies!r}")
+    loss = float(sum(reply.loss for reply in replies))
+    return None if math.isnan(loss) else loss
 
 
 def reduce_replies(replies: Sequence[object], n_knobs: int) -> Reduced:
@@ -46,20 +54,23 @@ def reduce_replies(replies: Sequence[object], n_knobs: int) -> Reduced:
     normal = np.zeros((n_knobs, n_knobs)) if with_curvature else None
     n_valid = 0
     particle_lost = False
-    extra_sum = None
+    readout_sums = None
     for reply in replies:
-        if not isinstance(reply, GradReply):
+        if not isinstance(reply, LossReply):
             raise RuntimeError(f"Unexpected worker reply: {reply!r}")
         if reply.loss == float("inf"):
             raise RuntimeError("Worker error detected during optimisation")
         if math.isnan(float(reply.loss)):
             particle_lost = True
             continue
+        if not isinstance(reply, GradReply):
+            raise RuntimeError(f"Worker reply without a gradient: {reply!r}")
         grad += np.asarray(reply.grad, dtype=float).ravel()
         if with_curvature:
             normal += np.asarray(reply.normal, dtype=float)
-        if isinstance(reply.extra, np.ndarray):
-            extra_sum = reply.extra.copy() if extra_sum is None else extra_sum + reply.extra
+        if isinstance(reply, TrackingReply) and reply.readout_sums is not None:
+            sums = reply.readout_sums
+            readout_sums = sums.copy() if readout_sums is None else readout_sums + sums
         loss += float(reply.loss)
         n_valid += 1
-    return Reduced(loss, grad, normal, n_valid, particle_lost, extra_sum)
+    return Reduced(loss, grad, normal, n_valid, particle_lost, readout_sums)

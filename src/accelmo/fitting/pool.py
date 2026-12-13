@@ -8,6 +8,7 @@ import multiprocessing as mp
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generic, TypeVar
 
+from accelmo.config import open_file_worker_limit
 from accelmo.fitting.protocol import STOP, WorkerChannels
 from accelmo.fitting.worker_logging import start_relay
 
@@ -33,6 +34,8 @@ class WorkerPool(Generic[MetadataT]):
     workers: list[mp.Process] = field(default_factory=list)
     metadata: list[MetadataT] = field(default_factory=list)
     particle_counts: list[int] = field(default_factory=list)
+    #: Most workers computing at once over the channels; None is all of them.
+    max_busy: int | None = None
 
     def __len__(self) -> int:
         return len(self.workers)
@@ -41,6 +44,11 @@ class WorkerPool(Generic[MetadataT]):
         self, worker_class: Callable[..., mp.Process], worker_id: int, *args: object
     ) -> Connection:
         """Start ``worker_class(child_conn, worker_id, *args)`` and return the parent pipe end."""
+        if len(mp.active_children()) >= (limit := open_file_worker_limit()):
+            raise ValueError(
+                f"Too many worker processes: the open-file bound of {limit} is reached; "
+                "use fewer measurement files, series or ranges"
+            )
         start_relay()
         parent, child = mp.Pipe()
         worker = worker_class(child, worker_id, *args)
@@ -54,7 +62,7 @@ class WorkerPool(Generic[MetadataT]):
         """Channels over every worker in the pool."""
         if not self.workers:
             raise RuntimeError("Worker pool is empty")
-        return WorkerChannels(self.conns, self.workers)
+        return WorkerChannels(self.conns, self.workers, self.max_busy)
 
     def stop(self) -> None:
         """Send :data:`~accelmo.fitting.protocol.STOP`, join (forcing stragglers) and close the pipes."""

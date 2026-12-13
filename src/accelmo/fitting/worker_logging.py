@@ -5,10 +5,17 @@ from __future__ import annotations
 import atexit
 import logging
 import multiprocessing as mp
+from dataclasses import replace
 from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
 
 from accelmo.logs import DATE_FORMAT, FILE_FORMAT
+
+if TYPE_CHECKING:
+    from accelmo.fitting.worker import WorkerConfig
+
+ConfigT = TypeVar("ConfigT", bound="WorkerConfig")
 
 #: Where a run's workers log by default, relative to its run log directory.
 WORKER_LOG_PATH = Path("workers") / "python.log"
@@ -36,6 +43,11 @@ def start_relay() -> None:
     listener = QueueListener(_queue, _Relay())
     listener.start()
     atexit.register(listener.stop)
+
+
+def with_worker_log(config: ConfigT, chosen: Path | None, run_directory: Path) -> ConfigT:
+    """``config`` logging to ``chosen`` (the user's file), else under this run's ``run_directory``."""
+    return replace(config, python_logfile=chosen or run_directory / WORKER_LOG_PATH)
 
 
 def attach_in_worker(logfile: Path | None, level: int) -> None:

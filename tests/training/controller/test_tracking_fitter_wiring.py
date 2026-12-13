@@ -1,4 +1,4 @@
-"""Wiring of a real :class:`ArcByArcFitter` on PSB ring 3.
+"""Wiring of a real :class:`TrackingFitter` on PSB ring 3.
 
 - uncertainties are keyed by the same optimisation knob names as the fitted values;
   PSB sextupoles are used, whose ``knl[3]`` errors become ``...dk2l`` knobs;
@@ -14,28 +14,26 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.config import OptimiserConfig, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
+from accelmo.config import OptimiserConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions
-from tests.training.controller.test_controller_quadrupole_psb import (
+from accelmo.tracking.plans import ArcByArcTrackingPlan
+from tests.support.arc_psb import (
     PSB_BPM_END_POINTS,
     PSB_BPM_START_POINTS,
     PSB_TARGET_QX,
     PSB_TARGET_QY,
     PSB_TRACK_BPM_PATTERN,
 )
-from tests.training.controller_test_utils import (
-    QUAD_TRACKING_DATA,
-    _generate_nonoise_track,
-)
+from tests.support.fitters import make_fitter
+from tests.support.settings import QUAD_TRACKING_DATA
+from tests.support.tracks import _generate_nonoise_track
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
+    from accelmo.tracking.fitter import TrackingFitter
 
 pytestmark = [pytest.mark.slow, pytest.mark.serial]
 
@@ -45,7 +43,7 @@ SEXTUPOLES_ON = {"kbr3xno311l1": 0.05}
 
 def _fitter(
     tmp_path: Path, seq_psb: Path, interface: MadInterface, *, num_batches: int
-) -> ArcByArcFitter:
+) -> TrackingFitter:
     track = tmp_path / "track.parquet"
     corrector, _, tune_knobs = _generate_nonoise_track(
         interface,
@@ -57,36 +55,22 @@ def _fitter(
         target_qx=PSB_TARGET_QX,
         target_qy=PSB_TARGET_QY,
     )
-    return ArcByArcFitter(
+    return make_fitter(
+        ArcByArcTrackingPlan(PSB_BPM_START_POINTS[:1], PSB_BPM_END_POINTS[:1]),
         PSB(
             ring=3,
             kinetic_energy=interface.accelerator.kinetic_energy,
             sequence_file=seq_psb,
             errors={"sextupole": {"knl[3]"}},
         ),
-        OptimiserConfig(
-            max_epochs=1,
-            warmup_epochs=0,
-            warmup_lr_start=1e-6,
-            max_lr=1e-6,
-            min_lr=1e-6,
+        track,
+        log=tmp_path / "mad.log",
+        solver=OptimiserConfig(
+            max_epochs=1, warmup_epochs=0, warmup_lr_start=1e-06, max_lr=1e-06, min_lr=1e-06
         ),
-        WorkerRuntime(num_workers=2),
-        dataclasses.replace(QUAD_TRACKING_DATA, num_batches=num_batches),
-        SequenceConfig("$start/$end"),
-        single_measurement_config(
-            track,
-            machine_state={**merge_machine_states(corrector, tune_knobs), **SEXTUPOLES_ON},
-        ),
-        bpm_start_points=PSB_BPM_START_POINTS[:1],
-        bpm_end_points=PSB_BPM_END_POINTS[:1],
-        options=FitterOptions(
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "mad.log",
-                write_run_log=False,
-                include_uncertainty=True,
-            ),
-        ),
+        machine_state={**merge_machine_states(corrector, tune_knobs), **SEXTUPOLES_ON},
+        tracking_data=dataclasses.replace(QUAD_TRACKING_DATA, num_batches=num_batches),
+        include_uncertainty=True,
     )
 
 
@@ -99,6 +83,10 @@ def test_sextupole_uncertainties_keyed_like_knobs(
     assert any(name.endswith(".dk2l") for name in result.knobs), list(result.knobs)
     assert list(result.uncertainties) == list(result.knobs)
     assert all(np.isfinite(sigma) and sigma > 0 for sigma in result.uncertainties.values())
+    assert list(result.covariance.index) == list(result.fit_knobs) + list(result.extra)
+    np.testing.assert_allclose(
+        np.sqrt(np.diag(result.covariance)), list(result.uncertainties.values()), rtol=1e-12
+    )
 
 
 def test_num_batches_clamped_to_the_data_reaches_every_consumer(

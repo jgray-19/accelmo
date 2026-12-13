@@ -48,7 +48,7 @@ How the fitter reads a file:
 * The momenta are compared only with ``TrackingDataConfig.optimise_momenta=True``.
 * Start turns per bunch: arc-by-arc and AC-dipole marker fits track one turn and skip each
   bunch's first and last turn; kicker fits start one track at the bunch's first turn;
-  ``ACDMultiTurnFitter`` cuts each file into back-to-back tracks of ``turns_per_track`` turns.
+  ``ACDMultiTurnTrackingPlan`` cuts each file into back-to-back tracks of ``turns_per_track`` turns.
 * The file's excited plane (``x``, ``y`` or ``xy``) is read from the data: a plane whose
   coordinates span less than 1e-12, or less than a tenth of the other plane's span, counts as
   not excited. Only the excited planes are compared.
@@ -56,19 +56,19 @@ How the fitter reads a file:
 Marker rows
 ~~~~~~~~~~~
 
-Some fitters start the tracking at a marker instead of a BPM. The file must then contain rows
+Some tracking plans start the tracking at a marker instead of a BPM. The file must then contain rows
 for that marker.
 
 .. list-table::
    :header-rows: 1
    :widths: 35 65
 
-   * - Fitter
+   * - Plan
      - Marker rows
-   * - :class:`~accelmo.tracking.fitter.KickerFitter`
+   * - :class:`~accelmo.tracking.plans.KickerTrackingPlan`
      - The ``kicker_name`` marker, with ``x``, ``px``, ``y``, ``py``
-   * - :class:`~accelmo.tracking.fitter.ACDMarkerFitter`,
-       :class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`
+   * - :class:`~accelmo.tracking.plans.ACDTrackingPlan`,
+       :class:`~accelmo.tracking.plans.ACDMultiTurnTrackingPlan`
      - ``<acd>_before`` and ``<acd>_after``, where ``<acd>`` is the accelerator's
        ``ac_dipole_name``
 

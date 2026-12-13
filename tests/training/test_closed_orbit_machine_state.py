@@ -47,6 +47,8 @@ observable from the closed orbit. Each ``ClosedOrbitSeries`` carries the ``machi
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -54,9 +56,8 @@ import pandas as pd
 import pytest
 from pymadng_utils.io.utils import save_knobs
 
-from accelmo.backend.madng import MadInterface
 from accelmo.config import WorkerRuntime
-from accelmo.fitting.config import SequenceConfig
+from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
     ClosedOrbitFitter,
@@ -65,82 +66,29 @@ from accelmo.poco import (
     LevenbergMarquardtConfig,
 )
 from accelmo.poco.closed_orbit import difference_orbit
-
-from .test_closed_twiss_fitter import _knob_names, assert_map_of_noise_free_data
+from tests.support.closed_orbit import (
+    BPM_RESOLUTION,
+    KWARGS,
+    STATES,
+    TRIM,
+    TRUTH_HALF_WIDTH,
+    _absolute_series,
+    _fitted,
+    _orbit,
+    _quad_globals,
+    _truth,
+)
+from tests.support.closed_twiss import assert_map_of_noise_free_data
+from tests.support.in_flight import evaluations_in_flight
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
 
-KWARGS = {"misalignments": {"quad": {"dx", "dy"}}}
-TRUTH_HALF_WIDTH = 5e-5
-BPM_RESOLUTION = 5e-5  # m
 CORRECTOR = "kbr3dhz2l4"
-TRIM = 2e-4  # rad
 #: The fitter's own state, which relative series are measured against.
 REFERENCE = {CORRECTOR: 0.0}
-
-#: Quadrupole settings as multiples of the model's own kbrqf/kbrqd.
-STATES = {
-    "nominal": (1.0, 1.0),
-    "focusing-up": (1.08, 1.0),
-    "defocusing-down": (1.0, 0.92),
-    "both": (1.05, 0.95),
-    "opposite": (0.94, 1.06),
-}
-
-
-def _quad_globals(seq_psb: Path, scales: tuple[float, float]) -> dict[str, float]:
-    probe = MadInterface(
-        PSB(ring=3, sequence_file=seq_psb, **KWARGS), py_name="py", create_knobs=True
-    )
-    values = {}
-    for name in ("kbrqf", "kbrqd"):
-        probe.mad.send(f"py:send(MADX['{name}'])")
-        values[name] = float(probe.mad.recv())
-    del probe
-    return {
-        name: values[name] * scale for name, scale in zip(("kbrqf", "kbrqd"), scales, strict=True)
-    }
-
-
-def _orbit(
-    seq_psb: Path, truth: dict[str, float], machine_state: dict[str, float], pt: float = 0.0
-) -> pd.DataFrame:
-    """The orbit of the misaligned machine at ``machine_state`` and momentum ``pt``, as a measurement."""
-    iface = MadInterface(
-        PSB(ring=3, sequence_file=seq_psb, **KWARGS), py_name="py", create_knobs=True
-    )
-    iface.update_knob_values(truth)
-    for name, value in machine_state.items():
-        iface.mad.send(f"MADX['{name}'] = {value:.15e}")
-    iface.mad.send(
-        f"motws = twiss{{sequence=loaded_sequence, observe=1, X0={{pt={pt:.15e}}}, coupling=true, method=6}}"
-    )
-    twiss = iface.mad.motws.to_df(columns=["name", "x", "y"]).set_index("name")
-    del iface
-    return pd.DataFrame(
-        {"X": twiss["x"], "Y": twiss["y"], "ERRX": BPM_RESOLUTION, "ERRY": BPM_RESOLUTION}
-    )
-
-
-def _fitted(
-    seq_psb: Path, series: list[ClosedOrbitSeries], **kwargs
-) -> tuple[dict[str, float], ClosedOrbitFitter]:
-    fitter = ClosedOrbitFitter(
-        accelerator=PSB(ring=3, sequence_file=seq_psb, **KWARGS),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=series,
-        lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        knob_sigmas=dict.fromkeys(("dx", "dy"), TRUTH_HALF_WIDTH / np.sqrt(3)),
-        **kwargs,
-    )
-    try:
-        knobs = fitter.run().knobs
-    finally:
-        fitter.close()
-    return knobs, fitter
 
 
 def _fit(seq_psb: Path, series: list[ClosedOrbitSeries], **kwargs) -> dict[str, float]:
@@ -151,31 +99,10 @@ def _orbit_chi2(measured: pd.DataFrame, refit: pd.DataFrame, variance: float) ->
     return float((((refit[["X", "Y"]] - measured[["X", "Y"]]) ** 2) / variance).to_numpy().sum())
 
 
-def _truth(seq_psb: Path, seed: int = 0) -> dict[str, float]:
-    names = _knob_names(seq_psb, KWARGS)
-    rng = np.random.default_rng(seed)
-    return {
-        name: float(value)
-        for name, value in zip(
-            names, rng.uniform(-TRUTH_HALF_WIDTH, TRUTH_HALF_WIDTH, len(names)), strict=True
-        )
-    }
-
-
 def _knob_error(fitted: dict[str, float], truth: dict[str, float]) -> float:
     names = list(truth)
     difference = np.array([fitted[n] - truth[n] for n in names])
     return float(np.linalg.norm(difference) / np.linalg.norm([truth[n] for n in names]))
-
-
-def _absolute_series(seq_psb: Path, truth: dict[str, float], label: str) -> ClosedOrbitSeries:
-    machine_state = _quad_globals(seq_psb, STATES[label])
-    return ClosedOrbitSeries(
-        measurements=(ClosedOrbitMeasurement(_orbit(seq_psb, truth, machine_state)),),
-        machine_state=machine_state,
-        absolute_planes=("x", "y"),
-        label=label,
-    )
 
 
 def _relative_series(seq_psb: Path, truth: dict[str, float], label: str) -> ClosedOrbitSeries:
@@ -387,3 +314,77 @@ def test_difference_orbit_subtracts_values_and_combines_errors_in_quadrature() -
     np.testing.assert_allclose(delta["ERRX"], 5.0)
     pd.testing.assert_series_equal(delta["Y"], orbit["Y"])
     assert difference_orbit(orbit, None, ()) is orbit
+
+
+def test_series_with_different_bpms_fit_the_same_in_one_worker(seq_psb: Path) -> None:
+    """Two series each miss a different BPM: sharing a worker or a reference must not change the fit."""
+    truth = _truth(seq_psb)
+    series = []
+    for label, drop in (("focusing-up", 2), ("defocusing-down", 5)):
+        item = _relative_series(seq_psb, truth, label)
+        measurement = item.measurements[0]
+        missing = measurement.orbit.index[drop]
+        series.append(
+            replace(
+                item,
+                measurements=(
+                    ClosedOrbitMeasurement(
+                        measurement.orbit.drop(missing),
+                        reference=measurement.reference.drop(missing),
+                    ),
+                ),
+            )
+        )
+
+    fits = [
+        _fit(seq_psb, series, runtime=WorkerRuntime(num_workers=n), shared_reference=shared)
+        for n, shared in ((2, False), (1, False), (2, True))
+    ]
+    for other in fits[1:]:
+        np.testing.assert_allclose(
+            [other[name] for name in truth],
+            [fits[0][name] for name in truth],
+            rtol=0,
+            atol=1e-12,
+        )
+
+
+@pytest.mark.parametrize("shared_reference", [False, True])
+def test_workers_beyond_num_workers_do_not_compute_at_once(
+    seq_psb: Path, monkeypatch: pytest.MonkeyPatch, shared_reference: bool
+) -> None:
+    """Two BPM sets need two workers, a shared reference one more; with ``num_workers=1`` they take turns."""
+    truth = _truth(seq_psb)
+    series = []
+    for label, drop in (("focusing-up", 2), ("defocusing-down", 5)):
+        if shared_reference:
+            series.append(_relative_series(seq_psb, truth, label))
+            continue
+        item = _absolute_series(seq_psb, truth, label)
+        orbit = item.measurements[0].orbit
+        missing = orbit.drop(orbit.index[drop])
+        series.append(replace(item, measurements=(ClosedOrbitMeasurement(missing),)))
+    peaks = evaluations_in_flight(monkeypatch)
+    _fit(seq_psb, series, runtime=WorkerRuntime(num_workers=1), shared_reference=shared_reference)
+
+    assert peaks and max(peaks) == 1
+
+
+def test_every_run_of_a_fitter_logs_its_workers_in_its_own_run_log(
+    seq_psb: Path, tmp_path: Path
+) -> None:
+    truth = _truth(seq_psb)
+    _, fitter = _fitted(
+        seq_psb,
+        [_absolute_series(seq_psb, truth, "nominal")],
+        output_config=OutputConfig(run_log_root=tmp_path / "runs"),
+    )
+    time.sleep(1.1)  # run log directories are named to the second
+    try:
+        fitter.run()
+    finally:
+        fitter.close()
+
+    runs = sorted((tmp_path / "runs").iterdir())
+    assert len(runs) == 2
+    assert all(list((run / "workers").glob("python*.log")) for run in runs)

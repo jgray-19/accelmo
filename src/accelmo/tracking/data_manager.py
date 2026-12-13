@@ -20,10 +20,11 @@ import numpy as np
 import pandas as pd
 
 from accelmo.config import FILE_COLUMNS
-from accelmo.tracking.dispatch.turn_planner import WorkerTurnPlanner, group_turns_by_file
+from accelmo.tracking.dispatch.split import held_out_indices, sample_turns
+from accelmo.tracking.dispatch.turn_planner import group_turns_by_file, plan_turn_batches
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Hashable, Sequence
     from pathlib import Path
 
     from accelmo.config import TrackingDataConfig
@@ -259,17 +260,21 @@ class DataManager:
         first_bpms: list[str | None] | None = None,
         extra_markers: list[str] | None = None,
         shuffle_turns: ShuffleTurns | None = None,
+        settings: Sequence[Hashable] | None = None,
     ):
         """Create a data manager for one optimisation run.
 
         Args:
-            shuffle_turns: In-place turn ordering, also used by ``WorkerTurnPlanner``.
+            settings: Each file's machine setting, which validation files are held out
+                within. Default: one setting for every file.
+            shuffle_turns: In-place turn ordering.
                 Defaults to a shuffle seeded with :data:`TURN_SHUFFLE_SEED`, so
                 every run with the same data uses the same turns.
         """
         self.all_bpms = all_bpms
         self.tracking_data = tracking_data
         self.num_workers = num_workers
+        self.settings = list(settings or [None] * len(measurement_files))
         self.measurement_files = measurement_files
         self.tracking_plan = tracking_plan
         self.first_bpms = first_bpms or [None] * len(measurement_files)
@@ -379,104 +384,39 @@ class DataManager:
             len(self.available_turns),
         )
 
-        train_turns, validation_turns = self._split_validation_turns()
-        train_turns = self._sample_training_turns(train_turns)
-        self.validation_turn_batches = self._batches_per_file(validation_turns)
-
-        self.turn_batches = WorkerTurnPlanner(
-            self.tracking_plan,
-            self.tracking_data,
-            self.num_workers,
-            shuffle_turns=self.shuffle_turns,
-        ).build_turn_batches(
-            available_turns=train_turns,
-            file_map=self.file_map,
-            num_files=len(self.tracks),
-            workers_per_batch=workers_per_batch,
-        )
-
-        if not self.turn_batches:
-            raise ValueError(
-                f"Failed to create any training batches. Available turns: "
-                f"{len(self.available_turns)}, training turns after validation split + "
-                f"data_fraction={self.tracking_data.data_fraction}: {len(train_turns)}. "
-                "Consider raising data_fraction, lowering validation_fraction, or using "
-                "longer bunches."
+        validates = self.tracking_plan.enable_validation
+        usable = sorted({self.file_map[t] for t in self.available_turns})
+        held = {
+            usable[i]
+            for i in held_out_indices(
+                [self.settings[f] for f in usable],
+                self.tracking_data.validation_fraction if validates else 0.0,
             )
-
-        self.num_workers = len(self.turn_batches)
-        training_turns = sum(len(batch) for batch in self.turn_batches)
-        validation_used = sum(len(batch) for batch in self.validation_turn_batches)
-        LOGGER.debug(
-            "Created %d batches from %d files; up to %d workers each",
-            self.num_workers,
-            len(self.tracks),
-            workers_per_batch,
+        }
+        train_turns = [t for t in self.available_turns if self.file_map[t] not in held]
+        validation_turns = [t for t in self.available_turns if self.file_map[t] in held]
+        train_turns = sample_turns(
+            train_turns, self.file_map, self.tracking_data.data_fraction, self.shuffle_turns
+        )
+        self.validation_turn_batches = [
+            turns
+            for _, turns in sorted(group_turns_by_file(validation_turns, self.file_map).items())
+        ]
+        self.turn_batches = plan_turn_batches(
+            train_turns,
+            self.file_map,
+            num_workers=self.num_workers,
+            workers_per_batch=workers_per_batch,
+            num_batches=self.tracking_data.num_batches,
+            shuffle_turns=self.shuffle_turns,
         )
         LOGGER.debug(
-            "Turn usage: %d training, %d held-out validation, %d unused of %d available",
-            training_turns,
-            validation_used,
-            len(self.available_turns) - training_turns - validation_used,
+            "Turn usage: %d training, %d held-out validation of %d available",
+            sum(len(batch) for batch in self.turn_batches),
+            len(validation_turns),
             len(self.available_turns),
         )
-        if validation_used == 0 and self.tracking_plan.enable_validation:
+        if validates and not validation_turns and self.tracking_data.validation_fraction > 0:
             LOGGER.warning(
-                "No held-out validation turns were reserved (validation_fraction=%.3f, too "
-                "little data). Validation loss falls back to training loss and CANNOT "
-                "detect overfitting.",
-                self.tracking_data.validation_fraction,
+                "No machine setting has a second file to hold out: the fit has no validation loss"
             )
-
-    def _split_validation_turns(self) -> tuple[list[int], list[int]]:
-        """Partition available turns into disjoint (training, validation) sets.
-
-        Validation turns are reserved per file so every file keeps its share of
-        held-out data, and at least one training turn is always retained per file.
-        """
-        if held_files := set(self.tracking_data.validation_files):
-            if not self.tracking_plan.enable_validation:
-                raise ValueError("validation_files needs a plan with validation enabled")
-            held = [t for t in self.available_turns if self.file_map[t] in held_files]
-            kept = [t for t in self.available_turns if self.file_map[t] not in held_files]
-            return sorted(kept), sorted(held)
-        if (
-            not self.tracking_plan.enable_validation
-            or self.tracking_data.validation_fraction <= 0.0
-        ):
-            return sorted(self.available_turns), []
-
-        val_frac = self.tracking_data.validation_fraction
-        train_turns: list[int] = []
-        validation_turns: list[int] = []
-        for turns in self._shuffled_turns_by_file(self.available_turns):
-            n_val = max(0, min(round(val_frac * len(turns)), len(turns) - 1))
-            validation_turns.extend(turns[:n_val])
-            train_turns.extend(turns[n_val:])
-        return sorted(train_turns), sorted(validation_turns)
-
-    def _sample_training_turns(self, train_turns: list[int]) -> list[int]:
-        """Keep ``data_fraction`` of the training turns, stratified per file."""
-        frac = self.tracking_data.data_fraction
-        if frac >= 1.0:
-            return sorted(train_turns)
-
-        kept: list[int] = []
-        for turns in self._shuffled_turns_by_file(train_turns):
-            kept.extend(turns[: max(1, round(frac * len(turns)))])
-        return sorted(kept)
-
-    def _shuffled_turns_by_file(self, turns: list[int]) -> list[list[int]]:
-        """Group turns by file and shuffle each group in place."""
-        by_file = group_turns_by_file(turns, self.file_map)
-        groups = [list(by_file[idx]) for idx in sorted(by_file)]
-        for group in groups:
-            self.shuffle_turns(group)
-        return groups
-
-    def _batches_per_file(self, turns: list[int]) -> list[list[int]]:
-        """Group turns into one batch per measurement file."""
-        if not turns:
-            return []
-        by_file = group_turns_by_file(turns, self.file_map)
-        return [sorted(by_file[idx]) for idx in sorted(by_file) if by_file[idx]]

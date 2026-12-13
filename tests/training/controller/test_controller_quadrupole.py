@@ -10,20 +10,19 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import LHC
 from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions, tracking_lm_config
-from tests.training.controller_test_utils import (
+from accelmo.tracking.fitter import TrackingFitter, tracking_lm_config
+from accelmo.tracking.plans import ArcByArcTrackingPlan
+from tests.support.evaluation import evaluate_controller_worker_loss, relative_truth_errors
+from tests.support.fitters import make_fitter
+from tests.support.settings import (
     LM_TEST_ITERATIONS,
     QUAD_RUNTIME,
     QUAD_TRACKING_DATA,
-    _generate_nonoise_track,
     _make_optimiser_config_quad,
-    evaluate_controller_worker_loss,
-    relative_truth_errors,
 )
+from tests.support.tracks import _generate_nonoise_track
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -53,7 +52,7 @@ def _build_lhc_quad_controller(
     loaded_interface: MadInterface,
     start_marker: str,
     optimiser_config: OptimiserConfig | None = None,
-) -> tuple[ArcByArcFitter, dict[str, float]]:
+) -> tuple[TrackingFitter, dict[str, float]]:
     magnet_range = "BPM.13R1.B1/BPM.13L2.B1"
     bpm_start_points = [f"BPM.{i}R1.B1" for i in range(13, 14)]
     bpm_end_points = [f"BPM.{i}L2.B1" for i in range(13, 14)]
@@ -70,29 +69,17 @@ def _build_lhc_quad_controller(
         perturb_quads=True,
     )
 
-    ctrl = ArcByArcFitter(
-        LHC(
-            beam=1,
-            kinetic_energy=6800,
-            sequence_file=seq_b1,
-            errors={"quad": {"k1"}},
-        ),
-        optimiser_config or _make_optimiser_config_quad(),
-        QUAD_RUNTIME,
-        QUAD_TRACKING_DATA,
-        SequenceConfig(magnet_range=magnet_range),
-        single_measurement_config(
-            off_magnet_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
-        ),
-        bpm_start_points,
-        bpm_end_points,
-        options=FitterOptions(
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "engine_logfile.log",
-                write_run_log=False,
-            ),
-            true_strengths=magnet_strengths.copy(),
-        ),
+    ctrl = make_fitter(
+        ArcByArcTrackingPlan(bpm_start_points, bpm_end_points),
+        LHC(beam=1, kinetic_energy=6800, sequence_file=seq_b1, errors={"quad": {"k1"}}),
+        off_magnet_path,
+        log=tmp_path / "engine_logfile.log",
+        solver=optimiser_config or _make_optimiser_config_quad(),
+        machine_state=merge_machine_states(corrector_file, tune_knobs),
+        runtime=QUAD_RUNTIME,
+        tracking_data=QUAD_TRACKING_DATA,
+        magnet_range=magnet_range,
+        true_strengths=magnet_strengths.copy(),
     )
     return ctrl, magnet_strengths.copy()
 

@@ -23,33 +23,26 @@ import pandas as pd
 import pytest
 
 from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.fitting.uncertainty import sandwich_uncertainties
 from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
 from accelmo.tracking.config.models import MeasurementConfig
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions
-from tests.training.controller_test_utils import (
-    DPP_VALUE,
-    FLATTOP_TURNS,
-    POSITION_STD_DEV,
-    _generate_nonoise_track,
-    evaluate_controller_worker_losses,
-)
+from accelmo.tracking.plans import ArcByArcTrackingPlan
+from tests.support.arc_lhc import BPM_END_POINTS, BPM_START_POINTS, _start_rows
+from tests.support.energy import DPP_VALUE, FLATTOP_TURNS
+from tests.support.evaluation import evaluate_controller_worker_losses
+from tests.support.fitters import make_fitter
+from tests.support.tracks import POSITION_STD_DEV, _generate_nonoise_track
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
+    from accelmo.tracking.fitter import TrackingFitter
 
 pytestmark = [pytest.mark.slow, pytest.mark.serial]
 
 N_SEEDS = 20
 STEP = 1e-5
-BPM_START_POINTS = ["BPM.9R2.B1", "BPM.10R2.B1", "BPM.11R2.B1"]
-BPM_END_POINTS = ["BPM.9L3.B1", "BPM.10L3.B1", "BPM.11L3.B1"]
-# Forward workers start at the start points, backward workers at the end points.
-START_BPMS = [*BPM_START_POINTS, *BPM_END_POINTS]
 
 
 def _make_fitter(
@@ -58,41 +51,30 @@ def _make_fitter(
     corrector: Path | None,
     tune_knobs: Path | None,
     log: Path,
-) -> ArcByArcFitter:
-    return ArcByArcFitter(
+) -> TrackingFitter:
+    return make_fitter(
+        ArcByArcTrackingPlan(BPM_START_POINTS, BPM_END_POINTS),
         interface.accelerator.copy_with(optimise_energy=True),
-        OptimiserConfig(
-            max_epochs=1,
-            warmup_epochs=0,
-            warmup_lr_start=1e-8,
-            max_lr=2e-6,
-            min_lr=2e-7,
+        track,
+        log=log,
+        solver=OptimiserConfig(
+            max_epochs=1, warmup_epochs=0, warmup_lr_start=1e-08, max_lr=2e-06, min_lr=2e-07
         ),
-        WorkerRuntime(num_workers=3),
-        TrackingDataConfig(num_batches=2, optimise_momenta=False, validation_fraction=0.0),
-        SequenceConfig(magnet_range="BPM.9R2.B1/BPM.9L3.B1"),
-        single_measurement_config(track, machine_state=merge_machine_states(corrector, tune_knobs)),
-        BPM_START_POINTS,
-        BPM_END_POINTS,
-        options=FitterOptions(
-            output_config=OutputConfig(engine_logfile=log, write_run_log=False),
+        machine_state=merge_machine_states(corrector, tune_knobs),
+        runtime=WorkerRuntime(num_workers=3),
+        tracking_data=TrackingDataConfig(
+            num_batches=2, optimise_momenta=False, validation_fraction=0.0
         ),
+        magnet_range="BPM.9R2.B1/BPM.9L3.B1",
     )
 
 
-def _reported_sigma(ctrl: ArcByArcFitter, true_knobs: dict[str, float]) -> float:
+def _reported_sigma(ctrl: TrackingFitter, true_knobs: dict[str, float]) -> float:
     ctrl.start_session({**ctrl.machine.initial_model_values, **true_knobs}, enable_validation=False)
     knob_names = list(ctrl.machine.knob_names)
     ctrl.session.set_training_knobs(true_knobs)
     normal, noise = ctrl.session.stop_and_collect_uncertainty(len(knob_names)).primary
     return float(sandwich_uncertainties(normal, noise)[knob_names.index("pt")])
-
-
-def _start_rows(track: pd.DataFrame) -> np.ndarray:
-    rows = track["name"].str.upper().isin(START_BPMS).to_numpy()
-    # A start BPM missing from the data would silently leave its start noisy.
-    assert set(track.loc[rows, "name"].str.upper()) == set(START_BPMS)
-    return rows
 
 
 def _sigma_and_scatter(

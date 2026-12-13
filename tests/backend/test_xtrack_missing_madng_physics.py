@@ -17,13 +17,8 @@ import xtrack as xt
 import xtrack.tpsa as xtpsa
 from xtrack.tpsa._knobs import KnobParameters
 
-from tests.backend.test_mixed_plain_tracking import (
-    EXACT_TOL,
-    _assert_within,
-    _closure_diffs,
-    _forward_diffs,
-)
-from tests.backend.test_xtrack_backend import (
+from tests.support.mixed import EXACT_TOL, _assert_within, _closure_diffs, _forward_diffs
+from tests.support.xtrack import (
     _assert_observables,
     _both_tracks,
     _knob_names,

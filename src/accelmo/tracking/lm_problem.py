@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy.sparse import block_diag
+from scipy.sparse import block_diag, eye
 
 from accelmo.fitting.bpm_readout import without_bpm_readout
 from accelmo.fitting.lm_loop import LMPoint, LMProblem
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from accelmo.config import TrackingParameters
     from accelmo.fitting.priors import Priors
+    from accelmo.fitting.protocol import TrackingReply
+    from accelmo.tracking.kick_groups import KickGroups
     from accelmo.tracking.session import TrackingSession
 
 #: A refresh that moves no start coordinate by more than this (m, rad) leaves the objective unchanged.
@@ -81,8 +83,9 @@ def closure_pairs(windows: list[tuple[int, int, int]]) -> np.ndarray:
 class TrackingLMProblem(LMProblem):
     """Loss, gradient and Gauss-Newton Hessian of the tracking fit over every batch.
 
-    The parameters are the ``names`` (magnet knobs, then the BPM readout parameters, the
-    last ``n_readout``). With ``fit_start_coords`` every training particle's start (x, px, y, py)
+    ``names`` are the knobs (magnet knobs, then the BPM readout parameters, the last
+    ``n_readout``). The parameters are the knobs, or with ``kicks`` their
+    :attr:`~accelmo.tracking.kick_groups.KickGroups.names`, on which the priors act. With ``fit_start_coords`` every training particle's start (x, px, y, py)
     follows them in session particle order and is pushed to the workers before each
     evaluation. With ``starts_follow_gains`` the starts are the callback's
     :class:`StartGainMap` at the trial gains.
@@ -108,11 +111,16 @@ class TrackingLMProblem(LMProblem):
         | None,
         model_values: dict[str, float],
         closure: bool = False,
+        kicks: KickGroups | None = None,
     ) -> None:
         self.session = session
         self.names = names
         self.n_knobs = len(names)
-        self.gains = slice(self.n_knobs - n_readout, self.n_knobs)
+        self.kicks = kicks
+        self.n_params = len(names) if kicks is None else len(kicks.names)
+        #: The gains within the knobs and within the parameters.
+        self.knob_gains = slice(self.n_knobs - n_readout, self.n_knobs)
+        self.gains = slice(self.n_params - n_readout, self.n_params)
         self.n_batches = num_batches
         self.fit_starts = parameters.fit_start_coords
         self.follow = parameters.starts_follow_gains
@@ -152,33 +160,40 @@ class TrackingLMProblem(LMProblem):
 
     def initial_params(self, knobs: dict[str, float]) -> np.ndarray:
         """Knobs in ``names`` order; with fitted starts, the workers' measured starts follow."""
-        initial = np.array([knobs[name] for name in self.names], dtype=float)
+        if self.kicks is None:
+            initial = np.array([knobs[name] for name in self.names], dtype=float)
+        else:
+            initial = self.kicks.params(knobs)
         if not self.fit_starts:
             return initial
         *_, per_batch = self._gather(self.knobs(initial))
         starts = np.zeros((self.n_train, 4))
         for replies, row in zip(per_batch, self._start_slots(per_batch), strict=True):
             for reply, rows in zip(replies, row, strict=True):
-                starts[rows] = reply.extra["start"]
+                starts[rows] = reply.starts.start
         return np.concatenate([initial, starts.ravel()])
 
     def param_names(self) -> list[str]:
-        """``names`` then one ``start_param{i}`` per fitted start coordinate."""
+        """The parameter names, then one ``start_param{i}`` per fitted start coordinate."""
         n_starts = 4 * self.n_train if self.fit_starts else 0
-        return self.names + [f"start_param{i}" for i in range(n_starts)]
+        names = self.names if self.kicks is None else self.kicks.names
+        return names + [f"start_param{i}" for i in range(n_starts)]
 
     def starts(self, params: np.ndarray) -> np.ndarray:
         """The fitted ``(n_particles, 4)`` starts in ``params``; empty without fitted starts."""
-        return params[self.n_knobs :].reshape(-1, 4)
+        return params[self.n_params :].reshape(-1, 4)
 
     def knobs(self, params: np.ndarray) -> dict[str, float]:
-        """The ``names`` entries of ``params`` as a knob dict."""
-        return dict(zip(self.names, (float(v) for v in params[: self.n_knobs]), strict=True))
+        """The knobs at ``params``, as a dict by ``names``."""
+        values = params[: self.n_params]
+        if self.kicks is not None:
+            values = self.kicks.knobs(values)
+        return dict(zip(self.names, (float(v) for v in values), strict=True))
 
     def _push_starts(self, params: np.ndarray) -> None:
         """Send the workers the starts that go with ``params`` (fitted, or following the gains)."""
         if self.fit_starts:
-            self.session.send_init_condition_updates(params[self.n_knobs :].reshape(-1, 4))
+            self.session.send_init_condition_updates(self.starts(params))
         if self.start_map is not None:
             self.session.send_init_condition_updates(self.start_map.at(params[self.gains]))
 
@@ -195,7 +210,7 @@ class TrackingLMProblem(LMProblem):
             closure, *_ = self._closure_terms(per_batch, derivatives=False)
             self.closure_losses[params.tobytes()] = closure
             loss += closure
-        return loss + self.priors.loss(params[: self.n_knobs])
+        return loss + self.priors.loss(params[: self.n_params])
 
     def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
         """Push the starts for ``params``, evaluate every batch and chain/prior the result."""
@@ -209,14 +224,12 @@ class TrackingLMProblem(LMProblem):
                 hessian,
                 *self._start_blocks(per_batch),
                 self.start_map.jacobian[: self.n_train],
-                self.gains,
+                self.knob_gains,
             )
         data_loss = loss
-        if not lost:
-            terms = self.priors.terms(params[: self.n_knobs])
-            loss, grad, hessian = loss + terms[0], grad + terms[1], hessian + terms[2]
 
-        n, k = len(params), self.n_knobs
+        k = self.n_knobs
+        n = k + len(params) - self.n_params  # knobs, then the fitted starts
         full_grad, full_hess = np.zeros(n), np.zeros((n, n))
         full_grad[:k], full_hess[:k, :k] = grad, hessian
         if self.fit_starts and not lost:
@@ -233,6 +246,17 @@ class TrackingLMProblem(LMProblem):
             loss += closure
             full_grad += closure_grad
             full_hess += closure_hess
+        if self.kicks is not None:
+            transform = self.kicks.jacobian(params[: self.n_params])
+            if n > k:
+                transform = block_diag([transform, eye(n - k)], format="csr")
+            full_grad = transform.T @ full_grad
+            full_hess = transform.T @ (transform.T @ full_hess.T).T
+        if not lost:
+            prior_loss, prior_grad, prior_hess = self.priors.terms(params[: self.n_params])
+            loss += prior_loss
+            full_grad[: self.n_params] += prior_grad
+            full_hess[: self.n_params, : self.n_params] += prior_hess
         return LMPoint(loss, full_grad, full_hess, lost, extra=data_loss)
 
     def _closure_terms(
@@ -247,12 +271,13 @@ class TrackingLMProblem(LMProblem):
         states = np.zeros((self.n_train, 2, 4))
         dk = np.zeros((self.n_train, 2, 4, self.n_knobs))
         dc0 = np.zeros((self.n_train, 2, 4, 4))
-        for replies, row in zip(per_batch, self._start_slots(per_batch, "closure"), strict=True):
+        slots = self._start_slots(per_batch, lambda reply: len(reply.closure.states))
+        for replies, row in zip(per_batch, slots, strict=True):
             for reply, rows in zip(replies, row, strict=True):
-                states[rows] = reply.extra["closure"]
+                states[rows] = reply.closure.states
                 if derivatives:
-                    dk[rows] = reply.extra["closure_dk"]
-                    dc0[rows] = reply.extra["closure_dc0"]
+                    dk[rows] = reply.closure.dk
+                    dc0[rows] = reply.closure.dc0
         forward, backward = self.pairs.T
         weights = self.closure_weights
         residual = np.concatenate(
@@ -314,8 +339,7 @@ class TrackingLMProblem(LMProblem):
         """Each batch's worker replies and their reduction, evaluated with ``flags`` (see :class:`Evaluate`)."""
         channels = self.session.training.channels
         for batch in range(self.n_batches):
-            channels.send_all(Evaluate(knobs, batch, **flags))
-            replies = channels.recv_all()
+            replies = channels.request_all(Evaluate(knobs, batch, **flags))
             yield replies, reduce_replies(replies, self.n_knobs)
 
     def _gather(self, knobs: dict[str, float]) -> tuple[float, np.ndarray, np.ndarray, bool, list]:
@@ -332,8 +356,12 @@ class TrackingLMProblem(LMProblem):
             per_batch.append(replies)
         return loss, grad, hessian, lost, per_batch
 
-    def _start_slots(self, per_batch: list, key: str = "start") -> list[list[slice]]:
-        """Global particle rows of each (batch, worker) reply, counted by ``extra[key]``."""
+    def _start_slots(
+        self,
+        per_batch: list,
+        count: Callable[[TrackingReply], int] = lambda reply: len(reply.starts.start),
+    ) -> list[list[slice]]:
+        """Global particle rows of each (batch, worker) reply holding ``count`` particles."""
         counts = self.session.training.particle_counts
         worker_first = np.concatenate([[0], np.cumsum(counts)[:-1]])
         done = np.zeros(len(counts), dtype=int)
@@ -341,7 +369,7 @@ class TrackingLMProblem(LMProblem):
         for replies in per_batch:
             row = []
             for w, reply in enumerate(replies):
-                n = len(reply.extra[key])
+                n = count(reply)
                 row.append(slice(worker_first[w] + done[w], worker_first[w] + done[w] + n))
                 done[w] += n
             slots.append(row)
@@ -355,7 +383,7 @@ class TrackingLMProblem(LMProblem):
         for replies, row in zip(per_batch, self._start_slots(per_batch), strict=True):
             for reply, rows in zip(replies, row, strict=True):
                 cols = slice(4 * rows.start, 4 * rows.stop)
-                start_grad[cols] = reply.extra["grad"].ravel()
-                knob_start[:, cols] = reply.extra["knob_start"].reshape(self.n_knobs, -1)
-                blocks[rows] = reply.extra["start_start"]
+                start_grad[cols] = reply.starts.grad.ravel()
+                knob_start[:, cols] = reply.starts.knob_start.reshape(self.n_knobs, -1)
+                blocks[rows] = reply.starts.start_start
         return start_grad, knob_start, blocks

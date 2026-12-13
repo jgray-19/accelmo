@@ -2,209 +2,33 @@
 
 from __future__ import annotations
 
-import logging
-import re
+import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import pytest
-import xtrack as xt
 
 from accelmo.config import OptimiserConfig, TrackingDataConfig, TrackingParameters, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.machine.machine_state import merge_machine_states
 from accelmo.runlog import find_stages
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ACDMarkerFitter, FitterOptions, tracking_lm_config
-from tests.training.controller_test_utils import (
-    LM_TEST_ITERATIONS,
-    QUAD_RUNTIME,
-    QUAD_TRACKING_DATA,
-    UNIT_LOSS,
-    _load_mad_twiss_for_tracking,
-    evaluate_controller_worker_loss,
-    relative_truth_errors,
-    strip_inline_flags,
-)
+from accelmo.tracking.config.models import MeasurementConfig, MeasurementDetails
+from accelmo.tracking.fitter import TrackingFitter, tracking_lm_config
+from accelmo.tracking.plans import ACDTrackingPlan
+from tests.support.acd import _generate_acd_track, logger
+from tests.support.evaluation import evaluate_controller_worker_loss, relative_truth_errors
+from tests.support.fitters import make_fitter
+from tests.support.settings import LM_TEST_ITERATIONS, QUAD_RUNTIME, QUAD_TRACKING_DATA, UNIT_LOSS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
 
-from pymadng_utils.io.utils import save_knobs
-from xtrack_tools.monitors import get_monitor_names_at_pattern, process_tracking_data
-from xtrack_tools.tracking import run_tracking
 
-from tests.training.helpers import TRACK_COLUMNS, generate_xsuite_env_with_errors
-
-logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.serial
-
-PSB_HORIZONTAL_ACD_VOLTAGE = 7.65803463522e-05
-PSB_VERTICAL_ACD_VOLTAGE = 4.86557716491e-05
-
-
-def _generate_acd_track(
-    interface_with_beam: MadInterface,
-    flattop_turns: int,
-    destination: Path,
-    dpp_value: float,
-    bpm_pattern: str = r"(?i)br3\.bpm.*",
-    apply_orbit_correction: bool = True,
-    target_qx: float = 0.17,
-    target_qy: float = 0.23,
-    rel_error: float = 0.02,
-    ramp_up_turns: int = 3,
-    equal_qfo_pairs: bool = False,
-    extra_strengths: dict[str, float] | None = None,
-) -> tuple[Path | None, dict[str, float], Path | None]:
-    """Generate a parquet file with ACD-style tracking data (pre/post-kick markers)."""
-    corrector_file: Path | None = None
-    tune_knobs: Path | None = None
-    if apply_orbit_correction:
-        corrector_file = destination.parent / f"corrector_{destination.stem}.tfs"
-    tune_knobs = destination.parent / f"tune_knobs_{destination.stem}.txt"
-
-    env, magnet_strengths, matched_tunes, _ = generate_xsuite_env_with_errors(
-        interface_with_beam,
-        dpp_value=dpp_value,
-        corrector_file=corrector_file,
-        perturb_quads=True,
-        apply_orbit_correction=apply_orbit_correction,
-        target_qx=target_qx,
-        target_qy=target_qy,
-        rel_error=rel_error,
-        equal_qfo_pairs=equal_qfo_pairs,
-        extra_strengths=extra_strengths,
-    )
-    save_knobs(matched_tunes, tune_knobs)
-
-    accelerator = interface_with_beam.accelerator
-    acd_elem = accelerator.ac_dipole_name
-    acd_after = accelerator.acd_marker_name("after")
-    acd_before = accelerator.acd_marker_name("before")
-
-    seq_name = accelerator.seq_name.lower()
-    line: xt.Line = env[seq_name]
-
-    mad_twiss = _load_mad_twiss_for_tracking(interface_with_beam, dpp_value)
-    tws = line.twiss(method="4d")
-    tt = line.get_table()
-    s_acd = float(tt["s_center", acd_elem.lower()])
-    s_before = s_acd - 1e-9
-    s_after = s_acd + 1e-9
-
-    acd_line = line.copy()
-
-    elem_name_lower = acd_elem.lower()
-    # The PSB AC dipole loads as a zero-length xsuite Marker, which carries no
-    # `length` attribute at all; only the LHC element is a real thin kicker.
-    elem_length = float(getattr(acd_line.element_dict[elem_name_lower], "length", 0.0))
-    acd_line.env.elements[elem_name_lower + "_drift"] = xt.Drift(length=elem_length)
-    acd_line.replace(elem_name_lower, elem_name_lower + "_drift")
-
-    # MAD-X monitor elements load as zero-length Drifts in xsuite; merge_consecutive_drifts
-    # would absorb them. Convert BPMs to Markers so they survive the merge.
-    bpm_pattern_clean = strip_inline_flags(bpm_pattern)
-    for name in list(acd_line.element_names):
-        if re.match(rf"(?i:{bpm_pattern_clean})", name):
-            acd_line.env.element_dict[name] = xt.Marker()
-
-    acd_line.merge_consecutive_drifts()
-
-    # Insert thin marker at _before (pre-kick observation point)
-    acd_line.env.elements[acd_before] = xt.Marker()
-    acd_line.insert(acd_line.env.place(acd_before, at=s_before))
-
-    driven_tunes = (
-        0.16,
-        0.24,
-    )  # Choose driven tunes to be close to but distinct from the natural tunes
-    qxd_qx = driven_tunes[0] - tws["qx"] % 1
-    qyd_qx = driven_tunes[1] - tws["qy"] % 1
-    logger.info(f"Qxd/Qx: {qxd_qx}, Qyd/Qx: {qyd_qx}")
-
-    # Ramp the exciter up over a few turns before the flattop. The first physical
-    # turn always sees zero kick (the beam starts on the closed orbit) and the pre-kick
-    # 'before' marker lags a further turn behind, so these warm-up turns are discarded
-    # below; only the fully-driven flattop turns are kept.
-    ramp_profile = [
-        0,
-        ramp_up_turns,
-        ramp_up_turns + flattop_turns,
-        ramp_up_turns + flattop_turns + 1,
-    ]
-    acd_line.env.elements[f"{elem_name_lower}h"] = xt.ACDipole(
-        plane="x",
-        volt=PSB_HORIZONTAL_ACD_VOLTAGE,
-        freq=driven_tunes[0],
-        lag=0,
-        ramp=ramp_profile,
-    )
-    acd_line.env.elements[f"{elem_name_lower}v"] = xt.ACDipole(
-        plane="y",
-        volt=PSB_VERTICAL_ACD_VOLTAGE,
-        freq=driven_tunes[1],
-        lag=0,
-        ramp=ramp_profile,
-    )
-    acd_line.insert(f"{elem_name_lower}v", at=s_acd)
-    acd_line.insert(f"{elem_name_lower}h", at=s_acd)
-
-    # Insert thin marker at _after (post-kick observation point, just after the exciter)
-    acd_line.env.elements[acd_after] = xt.Marker()
-    acd_line.insert(acd_line.env.place(acd_after, at=s_after))
-
-    monitor_pattern = rf"(?i:{bpm_pattern_clean}|{re.escape(acd_before)}|{re.escape(acd_after)})"
-    monitor_names = get_monitor_names_at_pattern(acd_line, monitor_pattern)
-
-    start_elem = acd_line.element_names[0].upper()
-    co_row = mad_twiss.loc[start_elem] if start_elem in mad_twiss.index else mad_twiss.iloc[0]
-    particles: xt.Particles = acd_line.build_particles(
-        x=float(co_row["x"]),
-        px=float(co_row["px"]),
-        y=float(co_row["y"]),
-        py=float(co_row["py"]),
-        delta=dpp_value,
-    )
-
-    monitored_line = run_tracking(
-        line=acd_line,
-        particles=particles,
-        nturns=ramp_up_turns + flattop_turns,
-        monitor_names=monitor_names,
-    )
-    tracking_df = process_tracking_data(
-        monitored_line,
-        ramp_turns=ramp_up_turns,
-        flattop_turns=flattop_turns,
-        add_variance_columns=True,
-    )
-    tracking_df["bunch_number"] = 0
-    tracking_df = tracking_df.loc[:, TRACK_COLUMNS].copy()
-    tracking_df["name"] = tracking_df["name"].astype(str)
-
-    # process_tracking_data uppercases names; rename ACD markers back to lowercase
-    # to match MAD-NG's naming convention (acd_marker_name returns lowercase suffix)
-    tracking_df["name"] = tracking_df["name"].replace(
-        {
-            acd_before.upper(): acd_before,
-            acd_after.upper(): acd_after,
-        }
-    )
-
-    if acd_after not in set(tracking_df["name"]):
-        raise ValueError(f"ACD 'after' marker {acd_after!r} missing from tracking output")
-    if acd_before not in set(tracking_df["name"]):
-        raise ValueError(f"ACD 'before' marker {acd_before!r} missing from tracking output")
-
-    print(f"All BPMs in tracking data: {set(tracking_df['name'])}")
-
-    tracking_df.to_parquet(destination, index=False)
-    return corrector_file, magnet_strengths, tune_knobs
 
 
 def _build_acd_controller(
@@ -213,7 +37,7 @@ def _build_acd_controller(
     seq_psb: Path,
     loaded_psb_interface: MadInterface,
     flattop_turns: int = 10,
-) -> tuple[ACDMarkerFitter, dict[str, float]]:
+) -> tuple[TrackingFitter, dict[str, float]]:
     magnet_range = "$start/$end"
     off_magnet_path = tmp_path / "track_acd_off_magnet.parquet"
 
@@ -227,28 +51,24 @@ def _build_acd_controller(
 
     optimiser_config = tracking_lm_config(LM_TEST_ITERATIONS)
 
-    ctrl = ACDMarkerFitter(
-        PSB(
-            ring=3,
-            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-            sequence_file=seq_psb,
-            errors={"quad": {"k1"}},
-            dipole_fshift=False,
-        ),
-        optimiser_config,
-        QUAD_RUNTIME,
-        QUAD_TRACKING_DATA,
-        SequenceConfig(magnet_range=magnet_range),
-        single_measurement_config(
-            off_magnet_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
-        ),
-        options=FitterOptions(
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "engine_logfile_acd.log",
-                write_run_log=False,
-            ),
-            true_strengths=magnet_strengths.copy(),
-        ),
+    accelerator = PSB(
+        ring=3,
+        kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+        sequence_file=seq_psb,
+        errors={"quad": {"k1"}},
+        dipole_fshift=False,
+    )
+    ctrl = make_fitter(
+        ACDTrackingPlan(accelerator.ac_dipole_name),
+        accelerator,
+        off_magnet_path,
+        log=tmp_path / "engine_logfile_acd.log",
+        solver=optimiser_config,
+        machine_state=merge_machine_states(corrector_file, tune_knobs),
+        runtime=QUAD_RUNTIME,
+        tracking_data=QUAD_TRACKING_DATA,
+        magnet_range=magnet_range,
+        true_strengths=magnet_strengths.copy(),
     )
     return ctrl, magnet_strengths.copy()
 
@@ -312,27 +132,23 @@ def test_lm_gain_prior_does_not_depend_on_particles_per_worker(
     frame.to_parquet(data, index=False)
 
     def fitted_gains(num_workers: int) -> dict[str, float]:
-        ctrl = ACDMarkerFitter(
-            PSB(
-                ring=3,
-                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-                sequence_file=seq_psb,
-                errors={"quad": {"k1"}},
-            ),
-            tracking_lm_config(LM_TEST_ITERATIONS),
-            WorkerRuntime(num_workers=num_workers),
-            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
-            SequenceConfig(magnet_range="$start/$end"),
-            single_measurement_config(
-                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
-            ),
-            options=FitterOptions(
-                parameters=TrackingParameters(bpm_gain_sigma=0.01),
-                initial_knob_strengths=strengths,
-                output_config=OutputConfig(
-                    engine_logfile=tmp_path / "mad.log", write_run_log=False
-                ),
-            ),
+        accelerator = PSB(
+            ring=3,
+            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+        )
+        ctrl = make_fitter(
+            ACDTrackingPlan(accelerator.ac_dipole_name),
+            accelerator,
+            data,
+            log=tmp_path / "mad.log",
+            solver=tracking_lm_config(LM_TEST_ITERATIONS),
+            machine_state=merge_machine_states(corrector_file, tune_knobs),
+            runtime=WorkerRuntime(num_workers=num_workers),
+            tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            parameters=TrackingParameters(bpm_gain_sigma=0.01),
+            initial_knob_strengths=strengths,
         )
         return ctrl.run().extra
 
@@ -346,51 +162,70 @@ def test_lm_gain_prior_does_not_depend_on_particles_per_worker(
             assert few[name] == pytest.approx(many[name], rel=1e-6)
 
 
+#: Turns of one beat of the driven (0.16, 0.24) with the natural (0.17, 0.23) tunes.
+BEAT_TURNS = 100
+
+
 def test_lm_logs_held_out_validation_loss_on_the_training_scale(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
-    """Noise-free ACD data with BPM gains fitted from zero: at every accepted iteration the held-out
-    turns' chi-square per point is logged next to the training one. Both start at the same large
-    value (same data, other turns), fall by >1e3 and the fitted state is no worse on held-out turns."""
-    data = tmp_path / "track_acd_validation.parquet"
+    """Noise-free ACD data with BPM gains fitted from zero, two acquisitions of one machine (two
+    halves of a track, one beat each): the first is held out, and at every accepted iteration its chi-square per point is logged next to
+    the training one. Both start at the same large value, fall by >1e3 and the fitted state is no
+    worse on the held-out file."""
+    data = tmp_path / "track_acd_both.parquet"
     corrector_file, strengths, tune_knobs = _generate_acd_track(
-        loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
+        loaded_psb_interface, 2 * BEAT_TURNS, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
     )
     frame = pd.read_parquet(data)
     for bpm, gain in GAINS.items():
         frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
-    frame.to_parquet(data, index=False)
-    ctrl = ACDMarkerFitter(
-        PSB(
-            ring=3,
-            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-            sequence_file=seq_psb,
-            errors={"quad": {"k1"}},
-        ),
-        tracking_lm_config(LM_TEST_ITERATIONS),
-        WorkerRuntime(num_workers=2),
-        TrackingDataConfig(num_batches=1, validation_fraction=0.25),
-        SequenceConfig(magnet_range="$start/$end"),
-        single_measurement_config(
-            data, machine_state=merge_machine_states(corrector_file, tune_knobs)
-        ),
-        options=FitterOptions(
-            parameters=TrackingParameters(bpm_gain_sigma=1.0),
-            initial_knob_strengths=strengths,
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "mad.log", run_log_root=tmp_path / "runs"
-            ),
-        ),
+    files = [tmp_path / "track_acd_held_out.parquet", tmp_path / "track_acd_trained.parquet"]
+    frame[frame["turn"] <= BEAT_TURNS].to_parquet(files[0], index=False)
+    later = frame[frame["turn"] > BEAT_TURNS]
+    later.assign(turn=later["turn"] - BEAT_TURNS).to_parquet(files[1], index=False)
+    state = merge_machine_states(corrector_file, tune_knobs)
+    accelerator = PSB(
+        ring=3,
+        kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+        sequence_file=seq_psb,
+        errors={"quad": {"k1"}},
+    )
+    ctrl = make_fitter(
+        ACDTrackingPlan(accelerator.ac_dipole_name),
+        accelerator,
+        MeasurementConfig({data: MeasurementDetails(machine_state=state) for data in files}),
+        log=tmp_path / "mad.log",
+        solver=tracking_lm_config(LM_TEST_ITERATIONS),
+        tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.5),
+        run_log_root=tmp_path / "runs",
+        parameters=TrackingParameters(bpm_gain_sigma=1.0),
+        initial_knob_strengths=strengths,
+    )
+    reported = []
+    ctrl.options = replace(
+        ctrl.options,
+        loss_callback=lambda _iteration, loss, validation, *_: reported.append((loss, validation)),
     )
     ctrl.run()
     (stage,) = find_stages(tmp_path / "runs")
     history = stage.history()
     assert history["validation_loss"].notna().all()
+    # The callback gets both losses per point, so they compare directly.
+    loss, validation = reported[0]
+    assert validation == pytest.approx(loss, rel=0.01)
     first, last = history.iloc[0], history.iloc[-1]
     print(history[["loss", "train_data_loss", "validation_loss"]])
-    assert first["validation_loss"] == pytest.approx(first["train_data_loss"], rel=0.2)
+    for row in (first, last):
+        assert row["validation_loss"] == pytest.approx(row["train_data_loss"], rel=0.01)
     assert last["validation_loss"] < 1e-3 * first["validation_loss"]
     assert last["train_data_loss"] < 1e-3 * first["train_data_loss"]
+
+    time.sleep(1.1)  # run log directories are named to the second
+    ctrl.run()
+    runs = sorted((tmp_path / "runs").iterdir())
+    assert len(runs) == 2
+    assert all(list((run / "workers").glob("python*.log")) for run in runs)
 
 
 COMMON_Y_GAIN = 0.05
@@ -421,27 +256,22 @@ def test_zero_mean_y_gain_holds_the_fitted_y_gain_mean_at_zero(
     )
 
     def fitted_gains(planes: tuple[str, ...]) -> dict[str, np.ndarray]:
-        ctrl = ACDMarkerFitter(
-            PSB(
-                ring=3,
-                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-                sequence_file=seq_psb,
-                errors={"quad": {"k1"}},
-            ),
-            config,
-            WorkerRuntime(num_workers=2),
-            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
-            SequenceConfig(magnet_range="$start/$end"),
-            single_measurement_config(
-                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
-            ),
-            options=FitterOptions(
-                parameters=TrackingParameters(bpm_gain_sigma=0.1, zero_mean_gain_planes=planes),
-                initial_knob_strengths=strengths,
-                output_config=OutputConfig(
-                    engine_logfile=tmp_path / "mad.log", write_run_log=False
-                ),
-            ),
+        accelerator = PSB(
+            ring=3,
+            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+        )
+        ctrl = make_fitter(
+            ACDTrackingPlan(accelerator.ac_dipole_name),
+            accelerator,
+            data,
+            log=tmp_path / "mad.log",
+            solver=config,
+            machine_state=merge_machine_states(corrector_file, tune_knobs),
+            tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            parameters=TrackingParameters(bpm_gain_sigma=0.1, zero_mean_gain_planes=planes),
+            initial_knob_strengths=strengths,
         )
         extra = ctrl.run().extra
         return {
@@ -476,28 +306,24 @@ def test_lm_knob_prior_shifts_a_knob_by_the_gaussian_posterior_mean(
         loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
     )
 
-    def fitter(num_workers: int, prior: dict[str, float] | None) -> ACDMarkerFitter:
-        return ACDMarkerFitter(
-            PSB(
-                ring=3,
-                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-                sequence_file=seq_psb,
-                errors={"quad": {"k1"}},
-            ),
-            tracking_lm_config(LM_TEST_ITERATIONS),
-            WorkerRuntime(num_workers=num_workers),
-            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
-            SequenceConfig(magnet_range="$start/$end"),
-            single_measurement_config(
-                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
-            ),
-            options=FitterOptions(
-                parameters=TrackingParameters(knob_sigmas=prior),
-                initial_knob_strengths=strengths,
-                output_config=OutputConfig(
-                    engine_logfile=tmp_path / "mad.log", write_run_log=False
-                ),
-            ),
+    def fitter(num_workers: int, prior: dict[str, float] | None) -> TrackingFitter:
+        accelerator = PSB(
+            ring=3,
+            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+        )
+        return make_fitter(
+            ACDTrackingPlan(accelerator.ac_dipole_name),
+            accelerator,
+            data,
+            log=tmp_path / "mad.log",
+            solver=tracking_lm_config(LM_TEST_ITERATIONS),
+            machine_state=merge_machine_states(corrector_file, tune_knobs),
+            runtime=WorkerRuntime(num_workers=num_workers),
+            tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            parameters=TrackingParameters(knob_sigmas=prior),
+            initial_knob_strengths=strengths,
         )
 
     knobs = fitter(2, None).run().knobs
@@ -534,27 +360,22 @@ def test_sgd_and_lm_give_the_same_gain_uncertainties(
     )
 
     def gain_widths(solver) -> dict[str, float]:
-        ctrl = ACDMarkerFitter(
-            PSB(
-                ring=3,
-                kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-                sequence_file=seq_psb,
-                errors={"quad": {"k1"}},
-            ),
-            solver,
-            WorkerRuntime(num_workers=2),
-            TrackingDataConfig(num_batches=1, validation_fraction=0.0),
-            SequenceConfig(magnet_range="$start/$end"),
-            single_measurement_config(
-                data, machine_state=merge_machine_states(corrector_file, tune_knobs)
-            ),
-            options=FitterOptions(
-                parameters=TrackingParameters(bpm_gain_sigma=1e-4),
-                initial_knob_strengths=strengths,
-                output_config=OutputConfig(
-                    engine_logfile=tmp_path / "mad.log", write_run_log=False
-                ),
-            ),
+        accelerator = PSB(
+            ring=3,
+            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+        )
+        ctrl = make_fitter(
+            ACDTrackingPlan(accelerator.ac_dipole_name),
+            accelerator,
+            data,
+            log=tmp_path / "mad.log",
+            solver=solver,
+            machine_state=merge_machine_states(corrector_file, tune_knobs),
+            tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+            parameters=TrackingParameters(bpm_gain_sigma=0.0001),
+            initial_knob_strengths=strengths,
         )
         widths = ctrl.run().extra_uncertainties
         return {k: v for k, v in widths.items() if k.startswith("bpmgain.")}

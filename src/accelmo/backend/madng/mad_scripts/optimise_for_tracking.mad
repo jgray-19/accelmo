@@ -1,0 +1,117 @@
+-- Replace every deferred length and strength of loaded_sequence by its value, except those that follow a knob
+-- (knob_names) or a variable in live_variables. Dependence is found by moving all of them at once and seeing which
+-- values change. Then remove the elements which can never act.
+local ATTR = {"l", "lrad", "k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s", "knl", "ksl", "dknl", "dksl",
+              "kick", "hkick", "vkick", "ks", "ksi", "volt", "freq", "lag", "angle", "e1", "e2", "fint", "fintx", "hgap",
+              "dx", "dy", "ds", "dtheta", "dphi", "dpsi", "tilt"}
+
+local function values(v)
+    if type(v) == "number" then return v end
+    local out = {}
+    for i = 1, #v do out[i] = v[i] end
+    return out
+end
+
+local function is_number(v)
+    if type(v) == "number" then return true end
+    if type(v) ~= "table" then return false end
+    for i = 1, #v do if type(v[i]) ~= "number" then return false end end
+    return true
+end
+
+local function same(a, b)
+    if type(a) == "number" then return a == b end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+end
+
+local found = {}
+for i = 1, #loaded_sequence do
+    local e = loaded_sequence[i]
+    for _, a in ipairs(ATTR) do
+        local raw = e:var_get(a)
+        if type(raw) == "function" or (type(raw) == "table" and MAD.typeid.is_deferred(raw)) then
+            local v = e[a]
+            -- a TPSA value follows a knob, so it stays deferred
+            if is_number(v) then found[#found + 1] = {e, a, values(v)} end
+        end
+    end
+end
+
+local n_moved = 0
+local function delta()
+    n_moved = n_moved + 1
+    return 1e-3 * (1 + (n_moved * 0.6180339887498949) % 1)
+end
+
+local saved_variables, saved_knobs, saved_attributes = {}, {}, {}
+for _, name in ipairs(live_variables) do
+    local key = name:gsub("%.", "_")
+    local raw = MADX.__var[key]
+    if raw ~= nil then
+        saved_variables[key] = raw
+        MADX[name] = MADX[name] + delta()
+    else
+        local element, attribute = name:match("^(.*)%.([^%.]*)$")
+        local e = element and loaded_sequence[element:upper()]
+        if e and type(e[attribute]) == "number" then
+            saved_attributes[#saved_attributes + 1] = {e, attribute, e:var_get(attribute)}
+            e[attribute] = e[attribute] + delta()
+        end
+    end
+end
+for _, name in ipairs(knob_names) do
+    local raw = loaded_sequence[name]
+    if raw ~= nil then
+        saved_knobs[name] = raw
+        loaded_sequence[name] = raw + delta()
+    end
+end
+
+local constant = {}
+for _, entry in ipairs(found) do
+    local v = entry[1][entry[2]]
+    if is_number(v) and same(entry[3], values(v)) then constant[#constant + 1] = entry end
+end
+
+for key, raw in pairs(saved_variables) do MADX.__var[key] = raw end
+for name, raw in pairs(saved_knobs) do loaded_sequence[name] = raw end
+for _, entry in ipairs(saved_attributes) do entry[1][entry[2]] = entry[3] end
+for _, entry in ipairs(constant) do entry[1][entry[2]] = entry[3] end
+
+-- Markers and monitors are kept: ranges and observables refer to them by name.
+local REMOVABLE = {quadrupole=true, sextupole=true, octupole=true, decapole=true, dodecapole=true, multipole=true,
+                   sbend=true, rbend=true, solenoid=true, hkicker=true, vkicker=true, kicker=true, tkicker=true,
+                   drift=true, placeholder=true, instrument=true, collimator=true, rcollimator=true,
+                   ecollimator=true, rfcavity=true, rfmultipole=true}
+local STRENGTH = {"k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s", "knl", "ksl",
+                  "dknl", "dksl", "kick", "hkick", "vkick", "ks", "ksi", "volt", "angle"}
+
+local live_elements = {}
+for _, name in ipairs(live_variables) do
+    local element = name:match("^(.*)%.[^%.]*$")
+    if element then live_elements[element:upper()] = true end
+end
+
+local function zero(v)
+    if v == nil or v == false then return true end
+    if type(v) == "number" then return v == 0 end
+    if type(v) ~= "table" then return false end
+    for i = 1, #v do if not zero(v[i]) then return false end end
+    return true
+end
+
+local function never_acts(e)
+    if not REMOVABLE[e.kind] or e:is_observed() or live_elements[e.name:upper()] then return false end
+    for _, a in ipairs(STRENGTH) do
+        local raw = e:var_get(a)
+        if type(raw) == "function" or MAD.typeid.is_deferred(raw) or not zero(e[a]) then return false end
+    end
+    return true
+end
+
+-- remove needs increasing indexes: drop the (by-name) cycle around it
+local cycle = loaded_sequence.__cycle
+loaded_sequence:cycle(nil)
+loaded_sequence:remove {select=never_acts}
+loaded_sequence:cycle(cycle)

@@ -22,6 +22,8 @@ from accelmo.tracking.ranges import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from accelmo.config import TrackingDataConfig
     from accelmo.tracking.ranges import BpmRanges
 
@@ -79,15 +81,17 @@ class WorkerRangeSpec:
 
 
 class TrackingPlan:
-    """Mode-specific tracking policy; the base class is arc-by-arc BPM tracking.
+    """Mode-specific tracking policy.
 
     Subclasses override the class-level flags and the range-planning hooks below.
     """
 
+    #: Whether ranges start at markers (``start_points``) rather than at chosen BPMs.
+    marker_anchored: ClassVar[bool] = True
+
     enable_validation: ClassVar[bool] = True
     #: Turns tracked from each start; an arc range is one turn.
     turns_per_track: ClassVar[int] = 1
-    one_start_per_worker: ClassVar[bool] = False
     tracking_anchor_mode: ClassVar[str | None] = None
 
     @property
@@ -107,8 +111,13 @@ class TrackingPlan:
 
     @property
     def start_points(self) -> tuple[str, ...]:
-        """Fixed tracking start points of marker-anchored modes; empty means the caller's BPMs."""
+        """Fixed tracking start points of marker-anchored modes."""
         return ()
+
+    @property
+    def range_points(self) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+        """Start points, end points and whether each pairs with one fixed BPM."""
+        return self.start_points, (), False
 
     @property
     def first_bpm_fallback(self) -> str | None:
@@ -174,12 +183,7 @@ class TrackingPlan:
 
     def build_range_specs(self, ctx: BpmRanges) -> list[WorkerRangeSpec]:
         """Return the worker range specs for this plan."""
-        return [
-            WorkerRangeSpec(start_bpm, end_bpm, sdir)
-            for start_bpm, end_bpm, sdir in create_bpm_range_specs(
-                ctx.start_bpms, ctx.end_bpms, ctx.use_fixed_bpm, ctx.fixed_start, ctx.fixed_end
-            )
-        ]
+        raise NotImplementedError
 
     def get_range_bpm_names(
         self,
@@ -194,6 +198,43 @@ class TrackingPlan:
         bpm_names = extract_bpm_range_names(all_bpms, start_bpm, end_bpm, sdir)
         excluded = set(bad_bpms or [])
         return [bpm for bpm in bpm_names if bpm not in excluded]
+
+
+@dataclass(frozen=True)
+class ArcByArcTrackingPlan(TrackingPlan):
+    """Forward and backward over ranges between chosen BPMs, one turn each.
+
+    With ``use_fixed_bpm`` every start pairs with one fixed end and every end with one fixed
+    start, from ``magnet_range``; without it every start pairs with every end in both
+    directions (many more, more correlated ranges).
+    """
+
+    bpm_start_points: Sequence[str]
+    bpm_end_points: Sequence[str]
+    use_fixed_bpm: bool = True
+
+    marker_anchored = False
+
+    def __post_init__(self) -> None:
+        for name in ("bpm_start_points", "bpm_end_points"):
+            points = tuple(getattr(self, name))
+            if not points:
+                raise ValueError(f"Arc-by-arc tracking requires {name}.")
+            object.__setattr__(self, name, points)
+
+    @property
+    def range_points(self) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+        """The chosen BPMs."""
+        return self.bpm_start_points, self.bpm_end_points, self.use_fixed_bpm
+
+    def build_range_specs(self, ctx: BpmRanges) -> list[WorkerRangeSpec]:
+        """The ranges between the start and end BPMs."""
+        return [
+            WorkerRangeSpec(start_bpm, end_bpm, sdir)
+            for start_bpm, end_bpm, sdir in create_bpm_range_specs(
+                ctx.start_bpms, ctx.end_bpms, ctx.use_fixed_bpm, ctx.fixed_start, ctx.fixed_end
+            )
+        ]
 
 
 @dataclass(frozen=True)
@@ -350,7 +391,6 @@ class ACDMultiTurnTrackingPlan(_AcdPlan):
     track_backward: bool = False
 
     enable_validation = False
-    one_start_per_worker = True
 
     def __post_init__(self) -> None:
         if self.turns_per_track < 1:
@@ -409,12 +449,12 @@ class ACDMultiTurnTrackingPlan(_AcdPlan):
 
 
 @dataclass(frozen=True)
-class ACDArcByArcTrackingPlan(_AcdPlan):
+class ACDArcByArcTrackingPlan(ArcByArcTrackingPlan, _AcdPlan):
     """Arc-by-arc tracking of AC-dipole data over ordinary BPM ranges.
 
     Unlike :class:`ACDTrackingPlan` (which tracks bidirectionally from the AC-dipole
-    ``before``/``after`` markers), this plan tracks the caller's cartesian product of
-    ``bpm_start_points`` x ``bpm_end_points``. The exciter is a driven, turn-varying
+    ``before``/``after`` markers), this plan tracks the ranges between ``bpm_start_points``
+    and ``bpm_end_points``. The exciter is a driven, turn-varying
     element, so a range that crosses it would compare BPMs on opposite sides of a kick
     the free-oscillation model cannot reproduce.
 

@@ -67,6 +67,14 @@ floor, so a direction the data do not constrain gets a large, finite uncertainty
 :meth:`~accelmo.tracking.fitter.TrackingFitter.check_degeneracy` lists those directions
 before a fit.
 
+After a fit, :func:`~accelmo.analysis.analyse_correlations` takes ``FitResult.covariance`` and
+reports each knob's tie factor (its sigma over the sigma it would have with all other knobs
+known), strongly correlated pairs and the tightest knob combinations. Given the expected size of
+each knob's error it also reports each sigma over that size and the loosest (worst measured)
+combinations. :func:`~accelmo.analysis.plot_correlations` plots them.
+Exactly flat directions reach the covariance only through the eigenvalue floor, so read those
+from the degeneracy check.
+
 With ``TrackingParameters.fit_start_coords`` the start coordinates are fit parameters. Each
 particle's start is projected out of :math:`A` and of every reading's sensitivity (the Schur
 complement of the joint knob and start matrix), and the measured start variances are not used.

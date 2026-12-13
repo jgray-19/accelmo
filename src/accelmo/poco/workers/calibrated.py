@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.fitting.bpm_readout import PLANES, readout_matrices
-from accelmo.fitting.protocol import GradReply
+from accelmo.fitting.protocol import CalibratedReply, LossReply
 from accelmo.poco.calibration import (
     CalibrationBlocks,
     add_series,
@@ -43,7 +43,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
     either state) gets no gain knob and is never scaled.
 
     The knob dict it receives carries the gains next to the magnet knobs (names from :mod:`accelmo.poco.calibration`);
-    the engine never sees them. Its reply carries the blocks' header (sizes and chi²) in :attr:`~accelmo.fitting.protocol.GradReply.extra`, followed on the pipe by the blocks' arrays.
+    the engine never sees them. Its reply carries the blocks' header (sizes and chi²) in :attr:`~accelmo.fitting.protocol.CalibratedReply.blocks`, followed on the pipe by the blocks' arrays.
     """
 
     def _make_engine(self, knobs: dict[str, float]):
@@ -55,6 +55,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
+            live_variables=self._live_variables(),
         )
 
     def _gain_knobs(self) -> list[str]:
@@ -97,7 +98,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
                 scaled.append((name, kick, gain, corrector_gain_knob_name(corrector)))
         self.engine.scale_globals(scaled)
 
-    def evaluate(self, message: Evaluate) -> GradReply:
+    def evaluate(self, message: Evaluate) -> LossReply:
         """Loss, gradient and calibration blocks at ``message.knobs``."""
         if message.loss_only:
             return self._loss_only(message.knobs)
@@ -109,12 +110,12 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         blocks = CalibrationBlocks(self.n_q, n_g, n_b, k, buffer)
         for series in self.series:
             if not self._evaluate_calibrated(series, knob_updates, spec, blocks):
-                return GradReply(self.worker_id, float("nan"), np.zeros(1), extra={})
+                return LossReply(self.worker_id, float("nan"))
         blocks.symmetrise()
         payload = blocks.to_payload()
         payload["shared_memory"] = self._shared_block().name
         # The fitter reads the arrays from the shared block and everything else from the payload.
-        return GradReply(self.worker_id, blocks.loss, np.zeros(1), extra=payload)
+        return CalibratedReply(self.worker_id, blocks.loss, payload)
 
     _shared: shared_memory.SharedMemory | None = None
 
@@ -136,7 +137,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
             self._shared.unlink()
             self._shared = None
 
-    def _loss_only(self, knob_updates: dict[str, float]) -> GradReply:
+    def _loss_only(self, knob_updates: dict[str, float]) -> LossReply:
         """Data loss alone, from plain closed-orbit solves (no knob parameters, no Jacobian, no Hessian).
 
         The same chi² as the blocks' ``loss`` of a full evaluation.
@@ -146,9 +147,9 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         for series in self.series:
             part = self._evaluate_calibrated_loss(series, knob_updates)
             if part is None:
-                return GradReply(self.worker_id, float("nan"), np.zeros(1), extra={})
+                return LossReply(self.worker_id, float("nan"))
             total += part
-        return GradReply(self.worker_id, total, np.zeros(1))
+        return LossReply(self.worker_id, total)
 
     @staticmethod
     def _readout(spec: CalibrationSpec, knob_updates: dict[str, float], names: list[str]):

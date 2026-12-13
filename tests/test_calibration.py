@@ -3,13 +3,16 @@ import pytest
 from scipy.linalg import block_diag
 
 from accelmo.fitting.bpm_readout import readout_matrices
+from accelmo.fitting.priors import ZERO_MEAN_SIGMA, Priors, mean_prior
 from accelmo.poco.calibration import (
     CalibrationBlocks,
     add_series,
     apply_prior,
     back_substitute,
     calibration_priors,
+    full_system,
     joint_covariance,
+    prior_loss,
     reduce_blocks,
 )
 
@@ -164,35 +167,59 @@ def test_schur_step_equals_dense_step(per_bpm):
     assert np.allclose(db, dense[n_u:])
 
 
+@pytest.mark.parametrize("sigma", [0.1, ZERO_MEAN_SIGMA], ids=["loose", "tight"])
 @pytest.mark.parametrize("per_bpm", [2, 3])
 @pytest.mark.parametrize("planes", [(1,), (0, 1), (2,), (1, 2)], ids=["y", "xy", "roll", "y-roll"])
-def test_zero_mean_gain_step_equals_dense_constrained_step(per_bpm, planes):
-    """With each plane's gain (or roll) sum held at 0, the Schur step is the dense KKT step and the covariance has no variance along it."""
+def test_mean_prior_step_equals_dense_step(per_bpm, planes, sigma):
+    """A mean prior on a gain (or roll) couples every BPM: the Schur step and covariance are the dense ones."""
     if max(planes) >= per_bpm:
         pytest.skip("rolls need per_bpm 3")
     q, g, b = point(per_bpm)
     blocks = blocks_at(q, g, b)
-    apply_prior(
-        blocks, np.concatenate([q, g]), b, calibration_priors(N_Q, N_G, 0.01), np.full(len(b), 1e4)
-    )
-    blocks.zero_mean_b = [np.arange(plane, len(b), per_bpm) for plane in planes]
     n_u, n_b = N_Q + N_G, len(b)
-    constraint = np.zeros((len(planes), n_b))
-    for row, group in zip(constraint, blocks.zero_mean_b, strict=True):
-        row[group] = 1.0
+    groups = [np.arange(plane, n_b, per_bpm) for plane in planes]
+    b_priors = Priors([mean_prior("mean", group, n_b, sigma) for group in groups], n_b)
+    apply_prior(
+        blocks,
+        np.concatenate([q, g]),
+        b,
+        calibration_priors(N_Q, N_G, 0.01),
+        np.full(n_b, 1e4),
+        b_priors=b_priors,
+    )
+    rows = np.zeros((len(groups), n_b))
+    for row, group in zip(rows, groups, strict=True):
+        row[group] = 1.0 / len(group)
     hess = np.block([[blocks.hess_uu, blocks.hess_ub], [blocks.hess_ub.T, dense_bb(blocks)]])
+    hess[n_u:, n_u:] += 2.0 * rows.T @ rows / sigma**2
+    # The prior's gradient and loss are already in the blocks.
     grad = np.concatenate([blocks.grad_u, blocks.grad_b])
-    a = np.hstack([np.zeros((len(planes), n_u)), constraint])
-    kkt = np.block([[hess, a.T], [a, np.zeros((len(planes),) * 2)]])
-    dense = np.linalg.solve(kkt, np.concatenate([-grad, np.zeros(len(planes))]))[: n_u + n_b]
+    dense = np.linalg.solve(hess, -grad)
     g_r, h_r = reduce_blocks(blocks)
     du = np.linalg.solve(h_r, -g_r)
     db = back_substitute(blocks, du)
-    assert np.allclose(du, dense[:n_u])
-    assert np.allclose(db, dense[n_u:])
-    assert np.allclose(constraint @ db, 0.0, atol=1e-12)
+    np.testing.assert_allclose(du, dense[:n_u], rtol=1e-8, atol=1e-12)
+    np.testing.assert_allclose(db, dense[n_u:], rtol=1e-8, atol=1e-12)
     _, joint = joint_covariance(blocks)
-    assert np.allclose(joint[n_u:, n_u:] @ constraint.T, 0.0, atol=1e-10)
+    cov = np.linalg.inv(hess / 2.0)
+    np.testing.assert_allclose(joint, cov, rtol=1e-8, atol=1e-10 * np.abs(cov).max())
+    full_grad, full_hess = full_system(blocks)
+    np.testing.assert_allclose(full_grad, grad, rtol=1e-14)
+    np.testing.assert_allclose(full_hess, hess, rtol=1e-12)
+
+
+def test_mean_prior_adds_its_loss_and_gradient():
+    q, g, b = point(2)
+    base, with_prior = blocks_at(q, g, b), blocks_at(q, g, b)
+    group = np.arange(0, len(b), 2)
+    b_priors = Priors([mean_prior("mean", group, len(b), 0.1)], len(b))
+    u, free = np.concatenate([q, g]), Priors([], N_Q + N_G)
+    apply_prior(with_prior, u, b, free, np.zeros(len(b)), b_priors=b_priors)
+    mean = b[group].mean()
+    assert with_prior.loss - base.loss == pytest.approx((mean / 0.1) ** 2)
+    expected = np.zeros(len(b))
+    expected[group] = 2.0 * mean / 0.1**2 / len(group)
+    np.testing.assert_allclose(with_prior.grad_b - base.grad_b, expected, atol=1e-12)
 
 
 def test_quad_prior_matches_finite_difference_and_leaves_zero_sigma_free():
@@ -211,10 +238,8 @@ def test_quad_prior_matches_finite_difference_and_leaves_zero_sigma_free():
     assert np.allclose(d_hess, np.diag(2 / np.where(free, np.inf, sigma_q) ** 2))
 
 
-def test_apply_prior_loss_only_matches_the_full_prior_loss():
-    """A loss-only trial evaluation adds exactly the loss the full evaluation adds (no gradient/Hessian blocks needed)."""
-    from types import SimpleNamespace
-
+def test_prior_loss_matches_what_apply_prior_adds():
+    """A loss-only trial evaluation adds exactly the loss the full evaluation adds."""
     rng = np.random.default_rng(3)
     n_q, n_g, n_b = 5, 3, 8
     u, b = rng.normal(size=n_q + n_g), rng.normal(size=n_b)
@@ -223,10 +248,10 @@ def test_apply_prior_loss_only_matches_the_full_prior_loss():
     full = CalibrationBlocks(n_q, n_g, n_b)
     full.loss = 12.5
     priors = calibration_priors(n_q, n_g, 0.02, sigma_q, zero_mean=np.array([0, 2]))
-    apply_prior(full, u, b, priors, ridge_b)
-    shell = SimpleNamespace(loss=12.5)
-    apply_prior(shell, u, b, priors, ridge_b, loss_only=True)
-    assert shell.loss == pytest.approx(full.loss, rel=1e-14)
+    b_priors = Priors([mean_prior("mean", np.arange(0, n_b, 2), n_b, 0.1)], n_b)
+    apply_prior(full, u, b, priors, ridge_b, b_priors=b_priors)
+    added = prior_loss(u, b, priors, ridge_b, b_priors=b_priors)
+    assert 12.5 + added == pytest.approx(full.loss, rel=1e-14)
 
 
 def test_knob_sigma_array_resolves_names_then_terminal_attributes() -> None:

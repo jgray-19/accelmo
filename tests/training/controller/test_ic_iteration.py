@@ -5,34 +5,26 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import pytest
 
-from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
-from accelmo.machine.accelerators import PSB
 from accelmo.machine.accelerators.magnet_grouping import expand_psb_grouped_quadrupole_knobs
-from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config import MeasurementConfig
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ACDMultiTurnFitter, FitterOptions, tracking_lm_config
 from accelmo.tracking.ic_iteration import State, Step, cold_joint, fit_step, joint
-from tests.training.controller.test_controller_acd import (
+from tests.support.acd import (
     PSB_HORIZONTAL_ACD_VOLTAGE,
     PSB_VERTICAL_ACD_VOLTAGE,
-    _generate_acd_track,
 )
-from tests.training.controller.test_controller_acd_multiturn import (
-    ACD_BEFORE,
+from tests.support.multiturn import (
     DRIVE_TUNES,
     FLATTOP_TURNS,
+    GAINS,
+    IC_ERRORS,
     RAMP_TURNS,
-    START_OFFSET,
+    _setup,
     _truth_acd_knobs,
     kick_error,
     kick_knobs,
 )
-from tests.training.controller_test_utils import UNIT_LOSS
+from tests.support.settings import UNIT_LOSS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -42,92 +34,9 @@ if TYPE_CHECKING:
 pytest.importorskip("xtrack_tools")
 pytestmark = pytest.mark.serial
 
-IC_ERRORS = {"acd": {"volt"}}
 K_ERRORS = {"quad": {"k1"}}
 WINDOW = 10
 DROP_TURNS = 7
-
-
-def _setup(
-    tmp_path: Path,
-    seq_psb: Path,
-    iface: MadInterface,
-    drop_turns: int = 0,
-    gains: dict[str, float] | None = None,
-    gain_sigma: float | None = None,
-    rolls: dict[str, float] | None = None,
-    roll_sigma: float | None = None,
-    group_qfo: bool = False,
-    optimise_momenta: bool = False,
-):
-    """xtrack truth with offset measured start; returns factory, truth strengths, truth start.
-
-    ``drop_turns`` > 0 adds a second file: the first without its first ``drop_turns`` turns.
-    """
-    data = tmp_path / "acd_multiturn.parquet"
-    correctors, strengths, tune_knobs = _generate_acd_track(
-        iface,
-        FLATTOP_TURNS,
-        data,
-        dpp_value=0.0,
-        ramp_up_turns=RAMP_TURNS,
-        equal_qfo_pairs=group_qfo,
-    )
-    frame = pd.read_parquet(data)
-    start_row = (frame["name"] == ACD_BEFORE) & (frame["turn"] == 1)
-    truth_start = frame.loc[start_row, list(START_OFFSET)].to_numpy()[0]
-    for column, offset in START_OFFSET.items():
-        frame.loc[start_row, column] += offset
-    for bpm, theta in (rolls or {}).items():  # (x, y)_read = R(theta) (x, y), R = [[c, s], [-s, c]]
-        rows = frame["name"] == bpm
-        x, y = frame.loc[rows, "x"].copy(), frame.loc[rows, "y"].copy()
-        frame.loc[rows, "x"] = np.cos(theta) * x + np.sin(theta) * y
-        frame.loc[rows, "y"] = -np.sin(theta) * x + np.cos(theta) * y
-    for bpm, gain in (gains or {}).items():  # the BPMs report (1 + g) x position
-        frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
-    frame.to_parquet(data, index=False)
-    measurement = single_measurement_config(
-        data, machine_state=merge_machine_states(correctors, tune_knobs)
-    )
-    if drop_turns:
-        later = tmp_path / "acd_multiturn_later.parquet"
-        frame[frame["turn"] > drop_turns].to_parquet(later, index=False)
-        details = next(iter(measurement.measurements.values()))
-        measurement = MeasurementConfig({data: details, later: details})
-
-    def make_fitter(step: Step) -> ACDMultiTurnFitter:
-        accelerator = PSB(
-            ring=3,
-            kinetic_energy=iface.accelerator.kinetic_energy,
-            sequence_file=seq_psb,
-            errors=step.errors,
-            group_quadrupoles_by_cell=group_qfo and "quad" in step.errors,
-            acd_drive_tunes=(DRIVE_TUNES,) * (2 if drop_turns else 1),
-            dipole_fshift=False,
-        )
-        return ACDMultiTurnFitter(
-            accelerator,
-            tracking_lm_config(200),
-            WorkerRuntime(num_workers=1),
-            TrackingDataConfig(num_batches=1, optimise_momenta=optimise_momenta),
-            SequenceConfig(),
-            measurement,
-            min(step.n_turns or FLATTOP_TURNS, FLATTOP_TURNS - 1),
-            options=FitterOptions(
-                parameters=TrackingParameters(
-                    fit_start_coords=step.fit_start_coords,
-                    bpm_gain_sigma=gain_sigma,
-                    bpm_roll_sigma=roll_sigma,
-                ),
-                initial_knob_strengths=step.knobs,
-                initial_starts=step.starts,
-                output_config=OutputConfig(
-                    engine_logfile=tmp_path / "mad.log", write_run_log=False
-                ),
-            ),
-        )
-
-    return make_fitter, strengths, truth_start
 
 
 def _kick_start(scale: float = 0.9) -> dict[str, float]:
@@ -293,9 +202,6 @@ def test_cold_joint_recovers_quads(
     assert k_error < 2e-5
     assert kick_err < 2e-6
     assert start_error < 1e-5
-
-
-GAINS = {"BR3.BPM1L3": 0.03, "BR3.BPM4L3": -0.02, "BR3.BPM7L3": 0.05}
 
 
 def test_lm_recovers_bpm_gains(

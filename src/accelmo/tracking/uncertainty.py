@@ -14,6 +14,7 @@ import psutil
 
 from accelmo.fitting.protocol import STOP, SetUncertaintyMode, UncertaintyProgress, WorkerChannels
 from accelmo.tracking.dispatch.setup import KickPlane
+from accelmo.tracking.normal_blocks import knob_block, start_blocks
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -105,6 +106,89 @@ def noise_matrix(part: UncertaintyPart) -> np.ndarray:
     """``B = Σ_e σ_e² G_e G_eᵀ`` for a merged part; readings without a finite variance add nothing."""
     variances = np.where(np.isfinite(part.variances), part.variances, 0.0)
     return (part.sensitivities * variances[:, None]).T @ part.sensitivities
+
+
+@dataclass
+class BatchReading:
+    """One observable of a batch: derivatives, weights and the identity of its readings."""
+
+    jacobian: np.ndarray  # (particles, knobs, points)
+    start_jacobian: np.ndarray  # (particles, 4, points)
+    weight: np.ndarray  # (particles, points)
+    reading_ids: np.ndarray  # (particles, points)
+    variances: np.ndarray  # (particles, points)
+
+
+class UncertaintyBuilder:
+    """Accumulates one worker's :class:`UncertaintyPart` over its batches.
+
+    With ``r = m − y`` and loss weights ``w = 1/σ²`` (masked):
+    ``A = Σ w J Jᵀ``; an observed reading moves the gradient by ``−w J``; a start
+    coordinate by ``Σ_n w J ∂m/∂c0``. :func:`merge_uncertainty_parts` adds these
+    over every worker using the same reading. Only rows that can carry noise are
+    built: observations with a non-zero weight and starts with a finite variance.
+
+    With ``fit_starts`` each particle's start is a fit parameter: its direction is
+    projected out (``J → J − A_ks A_ss⁻¹ ∂m/∂c0`` per particle, ``A`` its Schur complement)
+    and the measured start variances do not enter.
+    """
+
+    def __init__(self, n_knobs: int, *, fit_starts: bool) -> None:
+        self.fit_starts = fit_starts
+        self.normal = np.zeros((n_knobs, n_knobs))
+        self.ids: list[np.ndarray] = []
+        self.sensitivities: list[np.ndarray] = []
+        self.variances: list[np.ndarray] = []
+
+    def add_batch(
+        self,
+        readings: list[BatchReading],
+        n_particles: int,
+        start_ids: np.ndarray,
+        start_variances: np.ndarray,
+        residual_blocks: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    ) -> None:
+        """Add a batch; ``residual_blocks`` is ``Σ w r ∂²m`` as ``(kk, start, start_start)``."""
+        n_knobs = len(self.normal)
+        start = np.zeros((n_particles, 4, n_knobs))
+        start_start = np.zeros((n_particles, 4, 4))
+        for reading in readings:
+            cross, own = start_blocks(reading.jacobian, reading.start_jacobian, reading.weight)
+            start += cross
+            start_start += own
+        if residual_blocks is not None:
+            extra_knobs, extra_start, extra_start_start = residual_blocks
+            self.normal += extra_knobs
+            start += extra_start
+            start_start += extra_start_start
+        for reading in readings:
+            self.normal += knob_block(reading.jacobian, reading.weight)
+        if self.fit_starts:
+            self.normal, projection = eliminate_fitted_starts(self.normal, start, start_start)
+        for reading in readings:
+            jacobian = reading.jacobian
+            if self.fit_starts:
+                jacobian = jacobian - np.einsum("pkc,pcn->pkn", projection, reading.start_jacobian)
+            weighted = jacobian * reading.weight[:, None, :]
+            noisy = reading.weight != 0.0
+            self.ids.append(reading.reading_ids[noisy])
+            self.sensitivities.append(-weighted.transpose(0, 2, 1)[noisy])
+            self.variances.append(reading.variances[noisy])
+        if self.fit_starts:
+            return
+        noisy_start = np.isfinite(start_variances)  # (particles, 4)
+        self.ids.append(start_ids[noisy_start])
+        self.sensitivities.append(start[noisy_start])
+        self.variances.append(start_variances[noisy_start])
+
+    def part(self) -> UncertaintyPart:
+        """The part of every batch added."""
+        return UncertaintyPart(
+            normal=self.normal,
+            reading_ids=np.concatenate(self.ids),
+            sensitivities=np.concatenate(self.sensitivities),
+            variances=np.concatenate(self.variances),
+        )
 
 
 def memory_budget() -> float:
@@ -318,6 +402,7 @@ def _concurrency(
         largest = max(largest, n_hessians * rows * (n_knobs + 2) * 8 + mad)
     budget = memory_budget()
     concurrency = max(1, min(len(pool), int(budget // max(largest, 1))))
+    concurrency = min(concurrency, pool.max_busy or concurrency)
     LOGGER.info(
         "Uncertainty stage: largest worker <= %.1f MiB (part and second-order maps), "
         "%.1f MiB budget, %d worker(s) at once",
