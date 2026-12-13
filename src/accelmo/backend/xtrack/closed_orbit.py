@@ -1,13 +1,8 @@
-"""Closed orbit of the xtrack backend: chord-Newton from a predicted start.
+"""Closed orbit of the xtrack backend: ``Line.find_closed_orbit`` from a predicted start.
 
-``Line.find_closed_orbit`` is a finite-difference Newton on six variables. It needs 13 to 22
-one-turn tracks and only skips them when the guess is within 1e-11 of the orbit. Here the start
-is predicted from the last solve of the same state as ``x + S (k - K)``, with ``S = (1 - R)^-1 P``
-from its parametric track, and refined by ``x <- x + (1 - R)^-1 (M(x) - x)`` with that solve's
-one-turn matrix ``R``: one plain turn per iteration, and ``R`` changes so little between solves
-that two or three iterations reach ``REFINE_TOL``. The parametric track then runs at the
-converged orbit, so the Jacobian is exact. A state without a stored solve, or a refinement that
-does not converge, uses xtrack's own search.
+The start is predicted from the last solve of the same state as ``x + S (k - K)``, with
+``S = (1 - R)^-1 P`` from its parametric track. That track runs at the orbit found, and its
+values and Jacobian are corrected to first order to the fixed point.
 """
 
 from __future__ import annotations
@@ -29,9 +24,6 @@ LOGGER = logging.getLogger(__name__)
 
 COORDS = ("x", "px", "y", "py")
 COORD_INDEX = {name: i for i, name in enumerate(COORDS)}
-#: Largest Newton step [m] of the refinement, as xtrack's own search tolerance.
-REFINE_TOL = 1e-11
-MAX_REFINE = 8
 
 
 @dataclass
@@ -43,7 +35,6 @@ class _Solved:
     pt: float
     knobs: np.ndarray
     sensitivity: np.ndarray | None = None  # (4, n_knobs) d start / d knob
-    one_turn: np.ndarray | None = None  # (4, 4)
 
 
 class ClosedOrbitSolver:
@@ -60,11 +51,11 @@ class ClosedOrbitSolver:
     def solve(self, observables: Sequence[str], *, jacobian: bool) -> ClosedSolution | None:
         """Orbit values (and Jacobian) of ``observables`` at the BPMs; ``None`` if the orbit is lost."""
         state = self._solved.get(self.key)
-        if state is not None and (state.pt != self.pt or state.one_turn is None):
+        if state is not None and state.pt != self.pt:
             state = None
         names = list(self.model.all_bpms)
         observed = [name.lower() for name in names]
-        orbit = self._closed_orbit(state, observed)
+        orbit = self._closed_orbit(state)
         if orbit is None:
             return None
         if jacobian:
@@ -73,21 +64,18 @@ class ClosedOrbitSolver:
         if data is None:
             return None
         values = np.array([data[0][0, 0, COORD_INDEX[name]] for name in observables])
-        self._remember(
-            orbit, state.sensitivity if state else None, state.one_turn if state else None
-        )
+        self._remember(orbit, state.sensitivity if state else None)
         return ClosedSolution(names, values, None)
 
     # ------------------------------------------------------------------ closed orbit
 
-    def _closed_orbit(self, state: _Solved | None, observed: list[str]) -> xt.Particles | None:
+    def _closed_orbit(self, state: _Solved | None) -> xt.Particles | None:
         """The closed-orbit particle at the current knobs and momentum."""
         if state is None:
             return self._search(None)
         guess = self._predicted(state)
         self.params.plain()
-        orbit = self._refine(guess, state.one_turn, observed)
-        return orbit if orbit is not None else self._search(guess)
+        return self._search(guess)
 
     def _predicted(self, state: _Solved) -> xt.Particles:
         """The closed orbit of the last solve moved to the current knobs to first order."""
@@ -95,19 +83,6 @@ class ClosedOrbitSolver:
         if state.sensitivity is not None:
             start += state.sensitivity @ (np.asarray(self.params.values) - state.knobs)
         return _with_start(state.orbit, start)
-
-    def _refine(self, orbit: xt.Particles, one_turn: np.ndarray, observed: list[str]):
-        """Chord-Newton with a fixed one-turn matrix; ``None`` if it has not converged."""
-        inverse = np.eye(4) - one_turn
-        for _ in range(MAX_REFINE):
-            data = self._track_plain(orbit, observed)
-            if data is None:
-                return None
-            step = np.linalg.solve(inverse, data[1] - _start(orbit))
-            orbit = _with_start(orbit, _start(orbit) + step)
-            if np.abs(step).max() <= REFINE_TOL:
-                return orbit
-        return None
 
     def _search(self, guess: xt.Particles | None) -> xt.Particles | None:
         """xtrack's 4D closed-orbit search at ``ptau = pt``; ``None`` when none is found."""
@@ -134,9 +109,9 @@ class ClosedOrbitSolver:
         data = np.asarray(self.model.line.tracker.record_multi_element_last_track.data)
         return data, _start(particle)
 
-    def _remember(self, orbit: xt.Particles, sensitivity, one_turn) -> None:
+    def _remember(self, orbit: xt.Particles, sensitivity) -> None:
         self._solved[self.key] = _Solved(
-            _start(orbit), orbit, self.pt, np.array(self.params.values), sensitivity, one_turn
+            _start(orbit), orbit, self.pt, np.array(self.params.values), sensitivity
         )
 
     # ------------------------------------------------------------------ with Jacobian
@@ -183,7 +158,7 @@ class ClosedOrbitSolver:
         step = np.linalg.solve(inverse, particle.const_part[:4] - _start(orbit))
         values = (record[:, rows, 0] + record[:, rows, 1:5] @ step).T
         jacobian = (record[:, rows, 1:5] @ sensitivity + record[:, rows, 5:]).transpose(1, 0, 2)
-        self._remember(_with_start(orbit, _start(orbit) + step), sensitivity, one_turn)
+        self._remember(_with_start(orbit, _start(orbit) + step), sensitivity)
         return ClosedSolution(names, values, jacobian)
 
 

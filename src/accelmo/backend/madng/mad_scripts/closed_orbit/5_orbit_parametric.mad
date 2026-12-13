@@ -1,0 +1,73 @@
+-- Closed orbit and its knob derivatives without ``twiss``, which also normalises the parametric one-turn map and tracks
+-- the normal form to fill every optical-function column, none of which an orbit observable reads. One parametric track:
+--
+--   1. ``cofind`` with the knobs as plain numbers finds the closed orbit X0.
+--   2. ``track`` of the parametric map from X0, with a hook recording at each BPM s the value, R_s = dM_s/dz (transverse
+--      4 columns) and P_s = dM_s/dk. After the turn the map itself is the one-turn map (R, P).
+--   3. The closed orbit moves with the knobs: X*(k) = M(X*(k), k) gives dX*/dk = S = (I - R)^-1 P on the transverse block
+--      (pt is pinned, so t/pt do not enter). By the chain rule d(orbit_s)/dk = R_s S + P_s. No ``normal`` and no second track.
+local tcoords = { 'x', 'px', 'y', 'py' }
+
+local function save_orbit_chain(elm, mflw, _, slc)
+    if slc ~= -4 or not elm:is_observed() then return end
+    orbit_n = orbit_n + 1
+    orbit_names[orbit_n] = elm.name
+    for _, coord in ipairs(orbit_coords) do
+        local tpsa = mflw[1][coord]
+        orbit_val[coord]:seti(orbit_n, tpsa:get0())
+        orbit_R[coord]:setrow(orbit_n, tpsa:getvec(2, orbit_row4))
+        orbit_jac[coord]:setrow(orbit_n, knob_row(tpsa))
+    end
+end
+
+-- dX*/dk = (I - R)^-1 P on x, px, y, py, from the one-turn map
+local function turn_sensitivity(turn)
+    local R, P = matrix(4, 4), matrix(4, jac_cols)
+    for r, coord in ipairs(tcoords) do
+        R:setrow(r, turn[coord]:getvec(2, orbit_row4))
+        P:setrow(r, knob_row(turn[coord]))
+    end
+    return (matrix(4, 4):eye() - R):solve(P)
+end
+
+function compute_closed_orbit()
+    knobs_to_plain()
+    local ok, plain = pcall(plain_cofind)
+    knobs_to_param()  -- whatever happened: the worker's knob updates need the parameters
+    if not ok or plain.status ~= 'stable' then
+        log_failure('cofind_error', ok and plain.status or plain)
+        python:send(false, true)
+        return
+    end
+    local x0 = plain:get0()
+    reset_orbit()
+    orbit_names = {}
+    -- Fresh copy each call: ``nocopy`` makes the tracked map the one-turn map, which must not leak into x0map.
+    local turn = x0map:copy()
+    turn.nocopy = true
+    turn:set0(x0)
+    local _, mflw = track{
+        sequence = loaded_sequence,
+        observe  = 1,
+        X0       = turn,
+        method   = orbit_method,
+        save     = false,
+        atexit   = save_orbit_chain,
+    }
+    if mflw[1].status == 'lost' or orbit_n ~= nbpms then
+        log_failure('final_track', mflw[1].status .. ' n=' .. orbit_n)
+        python:send(false, true)
+        return
+    end
+    local sok, S = pcall(turn_sensitivity, turn)
+    if not sok then
+        log_failure('solve_error', S)
+        python:send(false, true)
+        return
+    end
+    for _, coord in ipairs(orbit_coords) do orbit_jac[coord] = orbit_R[coord] * S + orbit_jac[coord] end
+    knobs_to_plain()
+    remember(x0, S)
+    knobs_to_param()
+    python:send(true, true)
+end

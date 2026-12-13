@@ -468,6 +468,33 @@ The first and third rows come from the configuration, not the code: ``dipole_fsh
 ``quadrupole_fringe`` to enable the quadrupole edges.
 
 
+Static sequence (MAD-NG)
+------------------------
+
+Each MAD-NG engine calls ``make_sequence_static`` once the machine state and knobs are installed.
+It replaces every deferred strength of the loaded sequence (``k1 := kqf``) by its current value,
+so tracking reads numbers instead of evaluating expressions.
+
+Kept deferred:
+
+* values that follow a fitted knob;
+* values that follow a variable named in ``live_variables``, the closed-orbit engine's list of
+  everything later passed to ``set_vars`` (the POCO workers pass every name of their series'
+  machine and reference states). Dependence is found by changing all of them at once and seeing
+  which values move.
+
+Consequences:
+
+* Changing any other variable has no effect on the sequence. ``set_vars`` and ``scale_globals``
+  raise ``ValueError`` for a name outside ``live_variables``. Code writing ``MADX`` variables
+  directly (tune matching, for example) must run before the engine is built.
+* The elements are shared with the ``MADX`` environment, so they are static there too.
+* To change something else later, add it to ``live_variables`` and build a new engine.
+
+The xtrack backend keeps its expressions: xtrack evaluates them when a variable is set, not while
+tracking.
+
+
 Speed-ups and their evidence
 ----------------------------
 
@@ -482,15 +509,12 @@ cs-ccr-optics1, one thread, MAD-NG 1.2.0, PSB ring 3 and LHC beam 1
    * - Speed-up
      - Change when switched off
      - Gain
-   * - Zero-field magnet removal (MAD-NG and xtrack)
-     - PSB none; LHC tracking 1e-13 relative
-     - LHC closed orbit 0.17 s instead of 0.20-0.23 s
+   * - Static sequence (MAD-NG, see below)
+     - None (identical values and Jacobians)
+     - LHC closed orbit 22 % (37 % loss-only), one pass 14 % (28 %) on cs-ccr-dev3; PSB less
    * - Loss-only plain tracking (``track_plain``)
      - None
      - PSB ACD 25 %; LHC one pass 2.4x
-   * - Closed-orbit predicted start ``X + S (k - K)``, Newton-iterated to a step of 1e-10
-     - 1e-14 against a cold ``cofind``
-     - PSB 0.008 s instead of 0.026-0.05 s; LHC 0.16 s instead of 0.24 s
    * - Orbit-only closed orbit (``cofind`` and one parametric track, no ``twiss``)
      - 4e-15 in the Jacobian
      - PSB 4x, LHC 28x

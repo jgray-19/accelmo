@@ -250,8 +250,9 @@ class ClosedOrbitEngine:
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
         observe_end: bool = False,
+        live_variables: Sequence[str] = (),
     ) -> None:
-        del worker_id, logfile
+        del worker_id, logfile, live_variables  # expressions cost nothing when tracking
         if observe_end:
             raise NotImplementedError("xtrack backend: no tune row (observe_end)")
         if extra_knobs is not None:
@@ -259,9 +260,6 @@ class ClosedOrbitEngine:
         if optics_names:
             raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
         self.model = _model(config, init_knobs)
-        LOGGER.debug(
-            "xtrack backend: %d zero-field magnets removed", self.model.remove_zero_field_magnets()
-        )
         for configure in (
             self.model.line.configure_sextupole_model,
             self.model.line.configure_octupole_model,

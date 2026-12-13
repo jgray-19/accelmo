@@ -15,6 +15,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - A tracking trial point that fails in MAD-NG is rejected, and a dead MAD-NG process is restarted.
 
 ### Changed
+- MAD-NG engines make the sequence static; `ClosedOrbitEngine` takes `live_variables` and `set_vars` refuses other names.
 - `ACDSinusoidFitter` and `ACDSinusoidTrackingPlan` are now `ACDMultiTurnFitter` and `ACDMultiTurnTrackingPlan`.
 - Tracking plans are imported from `tracking` (module `tracking.plans`), no longer from `tracking.config`.
 - `fitting.bpm_gains` is now `fitting.bpm_readout`; `backend.madng.interface` is now `backend.madng.session`.
@@ -25,6 +26,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - Require `pymadng-utils>=0.0.5`; MAD-NG 1.2.0 is supported.
 
 ### Removed
+- Zero-field magnet removal (MAD-NG and xtrack): it removed magnets that a later machine state switches on.
+- The Newton loops of the MAD-NG and xtrack closed-orbit solves.
 - `backend.madng.accelerator_hooks`.
 - `Accelerator.get_bend_lengths` and `Accelerator.normalise_true_strengths`.
 

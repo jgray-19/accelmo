@@ -188,6 +188,17 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
+            live_variables=self._live_variables(),
+        )
+
+    def _live_variables(self) -> list[str]:
+        """Every name a series of this worker sets after the engine is built."""
+        return sorted(
+            {
+                name
+                for series in self.series
+                for name in (*series.data.machine_state, *series.data.reference_state)
+            }
         )
 
     def on_start(self, knobs: dict[str, float]) -> None:

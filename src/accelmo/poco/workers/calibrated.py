@@ -55,6 +55,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
+            live_variables=self._live_variables(),
         )
 
     def _gain_knobs(self) -> list[str]:

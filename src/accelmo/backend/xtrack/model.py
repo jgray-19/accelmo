@@ -24,7 +24,6 @@ from accelmo.backend.xtrack.ac_kickers import (
     set_ac_drive,
 )
 from accelmo.backend.xtrack.sequence import load_environment, madx_element_kinds, range_indices
-from accelmo.backend.xtrack.zero_field import zero_field_magnets
 from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors
 from accelmo.machine.knobs import Element, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
@@ -366,26 +365,6 @@ class XtrackModel:
             names[index : index + 1] = [half, centre, half]
             index += 1
         self.line = self._make_line(names[index:] + names[:index])
-
-    def remove_zero_field_magnets(self) -> int:
-        """Replace thick zero-field magnets by exact drifts and merge neighbouring drifts; returns how many removed.
-
-        As the MAD-NG ``build_zero_field_removal_script``: call it once machine state and knobs are
-        installed: a magnet whose strength comes from a variable later changed (not a knob) would
-        stay a drift. A magnet carrying a knob, or misaligned, is kept.
-        """
-        line = self.line
-        knobbed = {knob.rpartition(".")[0] for knob in self.knob_names}
-        off = zero_field_magnets(line, knobbed)
-        for name in off:
-            self.env.new(f"{name}_off", "Drift", length=float(line[name].length), model="exact")
-        names = [f"{name}_off" if name in off else name for name in line.element_names]
-        self.line = self._make_line(names)
-        self.line.discard_tracker()
-        self.line.merge_consecutive_drifts(keep=[bpm.lower() for bpm in self.all_bpms])
-        self.line.build_tracker()
-        self.names = list(self.line.element_names)
-        return len(off)
 
     def close(self) -> None:
         """Nothing to release: the line lives in this process."""
