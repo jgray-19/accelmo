@@ -19,7 +19,7 @@ from pymadng_utils.mad.ac_kickers import (
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_ORBIT_SCRIPT,
-    MAKE_SEQUENCE_STATIC,
+    OPTIMISE_FOR_TRACKING,
     PARTICLE_MAPS,
     PYTHON_IN_MAD,
     SCALE_GLOBALS,
@@ -51,12 +51,26 @@ END_MARKER = "$end"
 FIRST_AC_TURN = 1
 #: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
 SECOND_DERIVATIVES = True
+#: LuaJIT limits raised from their defaults so more of MAD-NG's tracking loop compiles (maxmcode KB).
+JIT_LIMITS = (
+    "maxrecord=16000",
+    "maxirconst=8000",
+    "maxsnap=2000",
+    "maxtrace=20000",
+    "maxmcode=65536",
+    "loopunroll=60",
+)
+
+
+def raise_jit_limits(mad: MAD) -> None:
+    """Apply :data:`JIT_LIMITS` to a worker's MAD-NG process."""
+    mad.send(f"jit.opt.start({', '.join(repr(limit) for limit in JIT_LIMITS)})")
 
 
 def make_sequence_static(mad: MAD, live_variables: Sequence[str]) -> None:
-    """Turn every deferred value that follows no knob and no name in ``live_variables`` into a number."""
+    """Make numbers of deferred values following no knob or live variable; drop elements that never act."""
     mad["live_variables"] = list(live_variables)
-    mad.send(MAKE_SEQUENCE_STATIC.read_text())
+    mad.send(OPTIMISE_FOR_TRACKING.read_text())
 
 
 class TrackingEngine:
@@ -74,6 +88,7 @@ class TrackingEngine:
         self.plan = plan
         self.worker_id = worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile, plan.geometry)
+        raise_jit_limits(self.session.mad)
         self.knob_names = self.session.knob_names
         self.nbpms = self.session.worker_nbpms
         mad = self.session.mad
@@ -310,6 +325,7 @@ class ClosedOrbitEngine:
     ) -> None:
         del worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile)
+        raise_jit_limits(self.session.mad)
         mad = self.session.mad
         if observe_end:
             self.session.observe_element(END_MARKER, unobserve_first=False)

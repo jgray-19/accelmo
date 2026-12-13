@@ -1,6 +1,7 @@
--- Replace every deferred strength of loaded_sequence by its value, except those that follow a knob (knob_names) or a
--- variable in live_variables. Dependence is found by moving all of them at once and seeing which values change.
-local ATTR = {"k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s", "knl", "ksl", "dknl", "dksl",
+-- Replace every deferred length and strength of loaded_sequence by its value, except those that follow a knob
+-- (knob_names) or a variable in live_variables. Dependence is found by moving all of them at once and seeing which
+-- values change. Then remove the elements which can never act.
+local ATTR = {"l", "lrad", "k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s", "knl", "ksl", "dknl", "dksl",
               "kick", "hkick", "vkick", "ks", "ksi", "volt", "freq", "lag", "angle", "e1", "e2", "fint", "fintx", "hgap",
               "dx", "dy", "ds", "dtheta", "dphi", "dpsi", "tilt"}
 
@@ -77,3 +78,40 @@ for key, raw in pairs(saved_variables) do MADX.__var[key] = raw end
 for name, raw in pairs(saved_knobs) do loaded_sequence[name] = raw end
 for _, entry in ipairs(saved_attributes) do entry[1][entry[2]] = entry[3] end
 for _, entry in ipairs(constant) do entry[1][entry[2]] = entry[3] end
+
+-- Markers and monitors are kept: ranges and observables refer to them by name.
+local REMOVABLE = {quadrupole=true, sextupole=true, octupole=true, decapole=true, dodecapole=true, multipole=true,
+                   sbend=true, rbend=true, solenoid=true, hkicker=true, vkicker=true, kicker=true, tkicker=true,
+                   drift=true, placeholder=true, instrument=true, collimator=true, rcollimator=true,
+                   ecollimator=true, rfcavity=true, rfmultipole=true}
+local STRENGTH = {"k0", "k0s", "k1", "k1s", "k2", "k2s", "k3", "k3s", "k4", "k4s", "k5", "k5s", "knl", "ksl",
+                  "dknl", "dksl", "kick", "hkick", "vkick", "ks", "ksi", "volt", "angle"}
+
+local live_elements = {}
+for _, name in ipairs(live_variables) do
+    local element = name:match("^(.*)%.[^%.]*$")
+    if element then live_elements[element:upper()] = true end
+end
+
+local function zero(v)
+    if v == nil or v == false then return true end
+    if type(v) == "number" then return v == 0 end
+    if type(v) ~= "table" then return false end
+    for i = 1, #v do if not zero(v[i]) then return false end end
+    return true
+end
+
+local function never_acts(e)
+    if not REMOVABLE[e.kind] or e:is_observed() or live_elements[e.name:upper()] then return false end
+    for _, a in ipairs(STRENGTH) do
+        local raw = e:var_get(a)
+        if type(raw) == "function" or MAD.typeid.is_deferred(raw) or not zero(e[a]) then return false end
+    end
+    return true
+end
+
+-- remove needs increasing indexes: drop the (by-name) cycle around it
+local cycle = loaded_sequence.__cycle
+loaded_sequence:cycle(nil)
+loaded_sequence:remove {select=never_acts}
+loaded_sequence:cycle(cycle)
