@@ -10,7 +10,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - BPM rolls as fit parameters in tracking and POCO fits (`bpm_roll_sigma`, `zero_mean_roll`).
 - `mixed` backend: MAD-NG for derivatives, plain xtrack for the loss-only trial points of tracking fits.
 - `joint.JointFitter`: one Levenberg-Marquardt fit over several fitters.
-- Tracking options `validation_files`, `equal_kicks`, `hold_kick_scale`, `held_knobs` and `zero_mean_gain_sigma`.
+- Tracking options `kick_groups` (one shared AC-kick amplitude per group and plane), `held_knobs` and `zero_mean_gain_sigma`.
 - AC-kicker (`acd`) fits and quadrupole tilts for the LHC.
 - PSB options `group_bends_by_cell` and `differential_cell_dy`.
 - Accelerator options `quadrupole_fringe` (on by default for PSB) and `dipole_fshift`.
@@ -28,6 +28,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - `TrackingDataConfig.optimise_momenta` defaults to `False`.
 - `WorkerRuntime.logging_level` defaults to `INFO`.
 - `WorkerRuntime.num_workers` is optional and limits how many workers compute at once; it no longer has to cover one worker per file.
+- `TrackingDataConfig.validation_fraction` is the fraction of files of each machine setting held out, not a fraction of turns. A setting with one file has no validation.
 - Require `pymadng-utils>=0.0.5`; MAD-NG 1.2.0 is supported.
 - `CalibratedClosedOrbitFitter` holds zero-mean BPM gains and rolls with a `ZERO_MEAN_SIGMA` prior, as a joint fit does, not as a hard constraint.
 
