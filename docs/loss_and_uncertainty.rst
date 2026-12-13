@@ -1,8 +1,7 @@
 Loss, Weights and Uncertainties
 ===============================
 
-This page gives the formulas a tracking fit uses. The POCO fitters use the same weights and
-uncertainty estimate.
+Formulas of the tracking fit. The POCO fitters use the same weights and uncertainties.
 
 Loss
 ----
@@ -21,7 +20,7 @@ that lost its particles returns NaN and is left out.
 * Levenberg-Marquardt minimises :math:`\chi^2` plus the priors.
 * Adam and L-BFGS minimise :math:`\chi^2 / N`, with :math:`N` the number of training points with
   a non-zero weight. The validation loss is the held-out :math:`\chi^2` divided by its own
-  :math:`N`, so the two are on one scale.
+  :math:`N`.
 
 Weights
 -------
