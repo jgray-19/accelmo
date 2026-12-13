@@ -1,21 +1,7 @@
 Fit Families
 ============
 
-A fit changes **knobs** until a model reproduces a measurement. This page lists what can be
-measured, which fitter reads it, what is fitted and which solver runs.
-
-What every fit does
--------------------
-
-1. Load the machine (sequence, beam, energy) and create one knob per fitted magnet
-   attribute.
-2. Split the measurement across worker processes. Each worker owns one MAD-NG instance.
-3. Send the current knobs to every worker. Each worker returns the model prediction at the
-   BPMs and its derivative with respect to every knob.
-4. Sum the weighted squared residuals into a loss and a gradient.
-5. Update the knobs with the optimiser. Repeat from step 3.
-6. Return the best knobs, their 1-sigma uncertainties and why the fit stopped
-   (:class:`~accelmo.fitting.results.FitResult`).
+Measurements, fitters, fitted parameters and solvers.
 
 Two engines
 -----------

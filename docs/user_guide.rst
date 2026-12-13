@@ -4,13 +4,10 @@ User Guide
 Tracking fits
 -------------
 
-A tracking fit recovers knob strengths by tracking measured initial conditions
-through the MAD-NG model and comparing the result with the measured turn-by-turn
-data. A fit is defined by an accelerator, four configuration objects and an optional
-:class:`~accelmo.tracking.fitter.FitterOptions`. ``fitter.run()`` returns a
-:class:`~accelmo.fitting.results.FitResult`: the fitted knobs, their 1-sigma
-uncertainties under the same knob names, and ``diagnostics`` (why and after how many
-epochs the fit stopped).
+A tracking fit tracks measured start coordinates through the MAD-NG model and fits the
+knobs to the measured turn-by-turn data. ``fitter.run()`` returns a
+:class:`~accelmo.fitting.results.FitResult`: knobs, 1-sigma uncertainties under the same
+names, and ``diagnostics`` (stop reason and epoch).
 
 .. list-table::
    :header-rows: 1
@@ -38,39 +35,11 @@ epochs the fit stopped).
      - Starting knobs, true strengths, output and checkpoint settings, callbacks, and the
        :class:`~accelmo.config.TrackingParameters` (BPM gains, starts, prior widths).
 
-Fitters
-~~~~~~~
+Plans
+~~~~~
 
-:class:`~accelmo.tracking.fitter.TrackingFitter` takes a tracking plan as its first argument.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 22 30 48
-
-   * - Plan
-     - Initial conditions
-     - Tracking
-   * - :class:`~accelmo.tracking.plans.ArcByArcTrackingPlan`,
-       :class:`~accelmo.tracking.plans.ACDArcByArcTrackingPlan`
-     - BPM at the start of each range
-     - Forward and backward over the ranges between ``bpm_start_points`` and ``bpm_end_points``.
-       Use ``ACDArcByArcTrackingPlan`` for AC-dipole data.
-   * - :class:`~accelmo.tracking.plans.ACDTrackingPlan`
-     - AC-dipole ``before``/``after`` markers
-     - Bidirectional; the whole ring is observed.
-   * - :class:`~accelmo.tracking.plans.KickerTrackingPlan`
-     - Kicker marker
-     - One worker, forward only, ``turns_per_track`` turns.
-   * - :class:`~accelmo.tracking.plans.ACDMultiTurnTrackingPlan`
-     - Before-marker, every ``turns_per_track`` turns
-     - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers; optionally also backward, with the start closure.
-
-All fit families, the knob families of each machine and the solvers are listed in
-:doc:`fit_families`.
-
-``KickerTrackingPlan`` takes the ``kicker_name`` and ``turns_per_track``.
-The measurement data must contain ``x``, ``px``, ``y`` and ``py`` at the kicker
-marker, and the sequence must contain the kicker element.
+:class:`~accelmo.tracking.fitter.TrackingFitter` takes a tracking plan as its first
+argument. The plans, knob families and solvers are listed in :doc:`fit_families`.
 
 Example
 ~~~~~~~
@@ -147,90 +116,63 @@ taking the first ones in the order given. A setting with several files holds out
 and trains at least one; a setting with one file has no validation. ``data_fraction`` is
 applied to the training turns. Kicker and multi-turn ACD fits have no validation.
 
-Closed-twiss fits
------------------
+Closed-orbit and closed-twiss fits
+----------------------------------
 
-The closed-twiss and closed-orbit fitters live in :mod:`accelmo.poco` and return the
-same :class:`~accelmo.fitting.results.FitResult` as the tracking fitters.
-
-:class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` with
-``series=closed_twiss_series(measurements, observables)``
-(:func:`~accelmo.poco.closed_orbit.closed_twiss_series`) fits knobs so that the periodic model
-optics match a measured closed twiss. Closed orbit, beta, phase and
-dispersion are all obtained from one parametric MAD-NG ``twiss``, so they are fitted
-simultaneously and no starting point is taken from the measurement. The solver is
-Levenberg-Marquardt, configured by
-:class:`~accelmo.optimisers.levenberg_marquardt.LevenbergMarquardtConfig`.
-
-``measurements`` maps each measurement's ``pt`` to a measured optics dataframe; each is one
-absolute series. Parameters are
-weighted by the inverse measurement variance; ``use_errors=False`` normalises every
-observable family identically instead. ``knob_sigmas`` adds a Gaussian prior of absolute widths.
-
-Closed-orbit fits
------------------
-
-:class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` fits knobs to one or
-more :class:`~accelmo.poco.closed_orbit.ClosedOrbitSeries`.
+:class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` fits knobs to one or more
+:class:`~accelmo.poco.closed_orbit.ClosedOrbitSeries` with Levenberg-Marquardt
+(:class:`~accelmo.optimisers.levenberg_marquardt.LevenbergMarquardtConfig`) and returns a
+:class:`~accelmo.fitting.results.FitResult`.
 
 ``machine_state``
     MAD-X globals (quadrupole strengths, corrector kicks, tune knobs) at which a
-    series was measured. They are fixed inputs and may differ between series.
-    Varying the quadrupole strengths between series makes quadrupole misalignments
-    observable. Accepted forms are a dictionary, a knobs file or a TFS corrector
-    table; :func:`accelmo.machine.machine_state.merge_machine_states` combines several. Setting
-    ``machine_state`` on the fitter provides a default inherited by every series.
+    series was measured. Fixed; may differ between series. A dictionary, knobs file or
+    TFS corrector table (:func:`accelmo.machine.machine_state.merge_machine_states`
+    combines several). Set on the fitter, it is the default for every series.
 ``absolute_planes``
-    Planes fitted as absolute orbits. The remaining planes are fitted as the change
-    from the fitter's own ``machine_state`` to the series' state: the fitter subtracts
-    each measurement's ``reference`` orbit (errors added in quadrature), which is
-    required for those planes. Measured orbits are always passed in absolute.
+    Planes fitted as absolute orbits. The other planes are fitted as the change from the
+    fitter's ``machine_state`` to the series' state and need a ``reference`` orbit
+    (errors added in quadrature). Measured orbits are always passed in absolute.
 ``observables``
-    Fitted quantities: ``x``, ``y``, and the phase advances ``mu1``, ``mu2``
-    (``mu1``/``mu2`` are set per series).
+    ``x``, ``y``, and the phase advances ``mu1``, ``mu2`` (set per series).
 
-Accepted iterations are stored in ``fitter.history``. Call ``fitter.close()`` to shut
-down the MAD-NG process once the fit is complete.
+Accepted iterations are stored in ``fitter.history``. ``fitter.close()`` shuts down MAD-NG.
 
-:class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter` extends this with BPM gains and corrector kick
-calibrations as additional parameters, with Gaussian priors ``sigma_bpm`` and
-``sigma_corrector``. Every ``k_<corrector>`` kick a series' ``machine_state`` sets gets a gain; a
-series may set several or none (an off-momentum orbit). ``fit_corrector_gains=False`` fits the BPM
-gains alone, which is the mode for absolute orbits.
+For closed-twiss fits (orbit, beta, phase, dispersion), use
+``series=closed_twiss_series(measurements, observables)``
+(:func:`~accelmo.poco.closed_orbit.closed_twiss_series`), where ``measurements`` maps
+``pt`` to a measured optics dataframe. Weights are the inverse measurement variances;
+``use_errors=False`` normalises every observable family equally. ``knob_sigmas`` adds a
+Gaussian prior.
+
+:class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter` also fits BPM gains
+(prior ``sigma_bpm``) and one gain per ``k_<corrector>`` kick in a ``machine_state``
+(prior ``sigma_corrector``). ``fit_corrector_gains=False`` fits BPM gains only.
 
 Degeneracy analysis
 -------------------
 
-:mod:`accelmo.analysis.degeneracy_checker` evaluates the eigenspectrum of the
-Gauss-Newton normal matrix at the initial knobs. Near-zero eigenvalues identify knob
-combinations that the data cannot constrain, so the problem can be regularised or the
-knob set reduced before running the fit. Use
-:meth:`~accelmo.tracking.fitter.TrackingFitter.check_degeneracy` on a tracking fitter.
+:meth:`~accelmo.tracking.fitter.TrackingFitter.check_degeneracy` lists the knob
+combinations the data do not constrain: near-zero eigenvalues of the Gauss-Newton matrix
+at the initial knobs (:mod:`accelmo.analysis.degeneracy_checker`).
 
 Terminal dashboard and logs
 ---------------------------
 
-A tracking fit draws a live terminal dashboard (:class:`~accelmo.dashboard.FitDashboard`):
-a strip of stages (data, model, workers, fit, uncertainty), progress with ETA, the loss
-history, the best epoch so far and the last warnings. It does nothing when the output is
-not a terminal; the run log has the numbers then.
+A tracking fit draws a live terminal dashboard (:class:`~accelmo.dashboard.FitDashboard`)
+when the output is a terminal.
 
-Call :func:`accelmo.logs.configure_logging` once at the top of a script to print WARNING
-and above to the terminal and, with ``file=``, write INFO and above to a file. The
-dashboard hides the console handler while it is on screen and shows warnings in its own
-strip.
+:func:`accelmo.logs.configure_logging` prints WARNING and above to the terminal and, with
+``file=``, writes INFO and above to a file.
 
-Each worker process writes every record at ``WorkerRuntime.logging_level`` (default INFO;
-the fitter option ``debug`` raises it to DEBUG) to ``workers/python_worker_<id>.log`` in the run log directory. Only WARNING
-and above are relayed to the main process, tagged with the worker name, so they reach the
-dashboard and the main log. A worker with its own ``python_logfile`` keeps it.
+Workers log at ``WorkerRuntime.logging_level`` (default INFO; ``debug`` sets DEBUG) to
+``workers/python_worker_<id>.log`` in the run log directory, or to their own
+``python_logfile``. WARNING and above are relayed to the main process.
 
 .. note::
 
-   Workers are forked processes, and the warning relay reaches them only by fork (Linux, the
-   default start method up to Python 3.13). The ``spawn`` and ``forkserver`` start methods, the
-   default on macOS, Windows and Python 3.14, are not supported: a spawned worker would write its
-   own log file but its warnings would not reach the main process or the dashboard.
+   Only the ``fork`` start method is supported. With ``spawn`` or ``forkserver`` (default on
+   macOS, Windows and Python 3.14), worker warnings do not reach the main process.
 
 Monitoring a fit
 ----------------

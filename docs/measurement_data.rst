@@ -1,8 +1,7 @@
 Measurement Data
 ================
 
-This page describes the files a tracking fit reads and the machine state a model is put in.
-The fitters that read them are listed in :doc:`fit_families`.
+Input files and machine state. Fitters are listed in :doc:`fit_families`.
 
 Measurement files
 -----------------

@@ -20,8 +20,7 @@ $$
 with $d_{pm}$ the measured reading, $w_{pm} = 1/\sigma_{pm}^2$ and $b(m)$ the BPM of point $m$
 (`TrackingWorker`, curvature path).
 
-When the starts are reconstructed from the same gained readings (ACD markers rebuilt from the readings
-divided by $1 + g$), they are functions $s(g)$ of the gains. The objective is then
+Starts reconstructed from the gained readings (ACD markers) are functions $s(g)$ of the gains:
 
 $$
 \tilde L(k, g) = L\bigl(k, g, s(g)\bigr).

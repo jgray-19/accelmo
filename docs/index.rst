@@ -85,7 +85,7 @@ dependency group, so ``uv sync`` installs both.
 
 The measurement and campaign workflows built on this package are maintained in
 separate repositories (``lhc_measurements``, ``psb_md``, ``psb_loco``, ``lhc_loco``
-and ``fcc_loco``) and are not documented here.
+and ``fcc_loco``).
 
 .. toctree::
    :maxdepth: 2

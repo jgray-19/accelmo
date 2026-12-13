@@ -4,10 +4,8 @@ Architecture
 Process model
 -------------
 
-Each fitter runs in a main process and a set of worker processes. A worker is a
-``multiprocessing.Process`` that owns one MAD-NG instance. Workers do the expensive
-work (tracking or closed-orbit solves, and the derivatives with respect to the knobs);
-the main process sums their replies and updates the knobs.
+A worker is a ``multiprocessing.Process`` that owns one MAD-NG instance and computes the
+model and its knob derivatives. The main process sums the replies and updates the knobs.
 
 There are two fitting engines, built the same way:
 
@@ -60,9 +58,8 @@ Every fit writes a run log (:mod:`accelmo.runlog`) under
 
 Workers log to ``workers/python_worker_<id>.log`` in the same directory
 (:mod:`accelmo.fitting.worker_logging`); their warnings are relayed to the main process.
-The fitters feed a live terminal view, :class:`~accelmo.dashboard.FitDashboard`. The worker pool
-assumes the ``fork`` start method; the warning relay is handed to workers through the forked
-process state (:func:`~accelmo.fitting.worker_logging.start_relay` runs before the fork).
+The fitters feed :class:`~accelmo.dashboard.FitDashboard`. The worker pool requires the
+``fork`` start method (:func:`~accelmo.fitting.worker_logging.start_relay` runs before the fork).
 
 Optics are not stored. :mod:`accelmo.monitor` recomputes them from the knobs on demand,
 caches them, and serves live plots of a running or finished fit
@@ -74,9 +71,8 @@ twiss it) and any machine-specific panels, bundled in a
 Run lifecycle
 -------------
 
-:func:`~accelmo.fitting.lifecycle.run_with_workers` gives every fitter the same shape: run the
-body; on Ctrl-C return the best result so far; always stop the workers and close the
-run log. For a tracking fit the body is:
+:func:`~accelmo.fitting.lifecycle.run_with_workers` returns the best result so far on Ctrl-C
+and always stops the workers and closes the run log. A tracking fit:
 
 1. Load the data (:class:`~accelmo.tracking.data_manager.DataManager`), split the turns into training and held-out
    validation batches with a seeded shuffle, and clamp ``num_batches`` to the data.

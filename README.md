@@ -56,13 +56,6 @@ group, so `uv sync` installs it.
 
 ## Usage
 
-A tracking fit is configured with an accelerator and four configuration objects,
-then run with `fitter.run()`. It returns a `FitResult`: the fitted knob values,
-their 1-sigma uncertainties under the same knob names, and `diagnostics` saying why
-and after how many epochs the fit stopped. Optional settings (starting knobs, true
-strengths for diagnostics, output and checkpoint settings, callbacks) go in a
-`FitterOptions`.
-
 ```python
 from pathlib import Path
 
@@ -99,48 +92,8 @@ result = fitter.run()
 print(result.knobs, result.uncertainties, result.diagnostics.reason)
 ```
 
-Further examples are in `tests/training/`, which exercise each fitter end to end.
-
-### Tracking modes
-
-`TrackingFitter` takes a plan from `accelmo.tracking` as its first argument:
-
-| Plan | Initial conditions | Tracking |
-|---|---|---|
-| `ArcByArcTrackingPlan(starts, ends)`, `ACDArcByArcTrackingPlan(acd_name, starts, ends)` | BPM at the start of each range | Forward and backward over the configured BPM ranges |
-| `ACDTrackingPlan(acd_name)` | AC-dipole `before`/`after` markers | Bidirectional, whole ring observed |
-| `KickerTrackingPlan(kicker_name, turns_per_track)` | Kicker marker | Single worker, forward only, `turns_per_track` turns |
-
-For the kicker plan, the measurement data must contain `x`, `px`, `y`, `py` at the kicker marker, and the
-sequence must include the kicker element.
-
-### Closed-twiss fits
-
-The closed-twiss and closed-orbit fitters live in `accelmo.poco` (Parametric
-Optimisation of Closed Orbits) and return the same `FitResult` as the tracking fitters.
-
-`ClosedOrbitFitter(series=closed_twiss_series(measurements, observables))` fits knobs so that
-the model's periodic optics match measured closed orbit, beta, phase and dispersion
-simultaneously, using a single parametric MAD-NG `twiss`. `measurements` maps the measurement
-momentum `pt` to a measured optics dataframe; each becomes one absolute series. The solver is
-Levenberg-Marquardt, configured by `LevenbergMarquardtConfig`.
-
-### Closed-orbit fits
-
-`ClosedOrbitFitter` fits knobs to one or more `ClosedOrbitSeries`. Each series
-carries a `machine_state`: the MAD-X globals (quadrupole strengths, corrector kicks,
-tune knobs) at which its orbits were measured. These are fixed inputs and may differ
-between series. Varying the quadrupole strengths between series makes quadrupole
-misalignments observable.
-
-Measured orbits are always absolute. A plane in `absolute_planes` is fitted as is; every
-other plane is fitted as the change from the fitter's own `machine_state` to the series'
-state, the fitter subtracting each measurement's `reference` orbit. `machine_state` accepts a
-dictionary, a knobs file or a TFS corrector table; `accelmo.machine.machine_state.merge_machine_states`
-combines several. Accepted iterations are recorded in `fitter.history`, and
-`fitter.close()` shuts down the MAD-NG process.
-
-See `tests/training/test_closed_orbit_machine_state.py`.
+See the [user guide](https://jgray-19.github.io/accelmo/user_guide.html) for the other fitters.
+`tests/training/` holds end-to-end examples.
 
 ## Tests
 
