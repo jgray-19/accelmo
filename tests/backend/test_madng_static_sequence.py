@@ -10,9 +10,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from pymadng import MAD
 from pymadng_utils.io.utils import read_knobs
 
 from accelmo.backend import get_backend
+from accelmo.backend.madng.engines import make_sequence_static
+from accelmo.backend.madng.machine_state import set_vars
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import LHC
 
@@ -60,3 +63,19 @@ def test_a_live_variable_set_later_acts_as_in_the_machine_state(
 def test_setting_a_static_variable_is_refused(seq_b1: Path, tune_knobs: Path) -> None:
     with pytest.raises(ValueError, match="live_variables"):
         _orbit(seq_b1, read_knobs(tune_knobs), [], {SKEW: STRENGTH})
+
+
+def test_a_strength_following_a_live_element_attribute_stays_deferred() -> None:
+    with MAD() as mad:
+        mad.send("""
+            local sequence, quadrupole in MAD.element
+            loaded_sequence = sequence 'live' { l=4, refer='entry',
+                quadrupole 'Q1' { at=0, l=1, k1=0.1 },
+                quadrupole 'Q2' { at=2, l=1, k1 := 2 * loaded_sequence.Q1.k1 },
+            }
+            knob_names = {}
+        """)
+        make_sequence_static(mad, ["q1.k1"])
+        set_vars(mad, {"q1.k1": 0.3})
+        mad.send("py:send(loaded_sequence.Q1.k1):send(loaded_sequence.Q2.k1)")
+        assert (mad.recv(), mad.recv()) == (0.3, 0.6)

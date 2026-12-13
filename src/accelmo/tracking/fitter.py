@@ -271,6 +271,7 @@ class TrackingFitter:
         self.diagnostics = None
         self.fitted_starts = np.zeros((0, 4))
         self.lm_hessian = np.zeros((0, 0))
+        self.solved_knobs: dict[str, float] | None = None
         checkpoint_config = self.options.checkpoint_config
         run_log = self.machine.make_run_log(
             "tracking_opt",
@@ -305,6 +306,7 @@ class TrackingFitter:
                 final_knobs = self._solve_lm(session, run_log, self.lm_config, priors)
             else:
                 final_knobs = self._solve_sgd(session, run_log, priors)
+            self.solved_knobs = final_knobs
             log_pulls(priors, self._vector(final_knobs))
 
             # Workers still hold the last batch's knobs; the uncertainty must be
@@ -348,6 +350,8 @@ class TrackingFitter:
         self, interrupt: KeyboardInterrupt, start_knobs: dict[str, float]
     ) -> dict[str, float]:
         """The best knobs of a fit stopped by Ctrl-C, the start if there are none yet."""
+        if self.solved_knobs is not None:
+            return self.solved_knobs
         if self.loop is not None:
             return self.loop.best.value or start_knobs
         if not isinstance(interrupt, FitInterrupted) or interrupt.best is None:

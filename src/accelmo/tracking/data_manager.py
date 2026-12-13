@@ -385,9 +385,14 @@ class DataManager:
         )
 
         validates = self.tracking_plan.enable_validation
-        held = held_out_indices(
-            self.settings, self.tracking_data.validation_fraction if validates else 0.0
-        )
+        usable = sorted({self.file_map[t] for t in self.available_turns})
+        held = {
+            usable[i]
+            for i in held_out_indices(
+                [self.settings[f] for f in usable],
+                self.tracking_data.validation_fraction if validates else 0.0,
+            )
+        }
         train_turns = [t for t in self.available_turns if self.file_map[t] not in held]
         validation_turns = [t for t in self.available_turns if self.file_map[t] in held]
         train_turns = sample_turns(

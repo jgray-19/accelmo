@@ -243,10 +243,6 @@ class WorkerChannels:
             payload.raise_error(worker)
         return payload
 
-    def send_to(self, index: int, message: object) -> None:
-        """Send one message to the worker at ``index``."""
-        self.parent_conns[index].send(message)
-
     def recv_all(
         self, on_progress: Callable[[UncertaintyProgress], None] | None = None
     ) -> list[Any]:
@@ -298,19 +294,32 @@ class WorkerChannels:
 
         return results
 
-    def request_each(self, messages: list[object]) -> list[Any]:
-        """One message and reply per worker, at most ``max_busy`` computing; replies in order."""
+    def request_each(
+        self,
+        messages: list[object],
+        leader: int | None = None,
+        relay: Callable[[Any], object] | None = None,
+    ) -> list[Any]:
+        """One message and reply per worker, at most ``max_busy`` computing; replies in order.
+
+        A ``leader`` starts first, and ``relay(its reply)`` is then sent to every other worker.
+        """
         if len(messages) != self._count:
             raise ValueError(f"{len(messages)} messages for {self._count} workers")
         results: list[object] = [None] * self._count
-        waiting = iter(range(self._count))
+        order = sorted(range(self._count), key=lambda i: i != leader)
+        waiting = iter(order)
         busy: dict[Connection, int] = {}
+        relayed: list[object] = []
 
         def dispatch() -> None:
             index = next(waiting, None)
             if index is not None:
-                self.parent_conns[index].send(messages[index])
-                busy[self.parent_conns[index]] = index
+                conn = self.parent_conns[index]
+                conn.send(messages[index])
+                busy[conn] = index
+                if relayed and index != leader:
+                    conn.send(relayed[0])
 
         for _ in range(self.max_busy):
             dispatch()
@@ -318,6 +327,10 @@ class WorkerChannels:
             for conn in cast("list[Connection]", wait(list(busy))):
                 index = busy.pop(conn)
                 results[index] = self._recv(conn, self.workers[index])
+                if index == leader and relay is not None:
+                    relayed.append(relay(results[index]))
+                    for other in busy:
+                        other.send(relayed[0])
                 dispatch()
         return results
 

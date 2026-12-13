@@ -8,6 +8,7 @@ import pytest
 
 from accelmo.poco.calibrated import _CalibratedProblem
 from accelmo.poco.fitter import _KnobProblem
+from accelmo.tracking import fitter as fitter_module
 from accelmo.tracking.fitter import tracking_lm_config
 from accelmo.tracking.lm_problem import TrackingLMProblem
 from accelmo.tracking.sgd.loop import SGDLoop
@@ -144,3 +145,21 @@ def test_calibrated_rerun_interrupted_during_setup_reports_nothing_from_the_firs
     assert not any(result.extra.values())
     assert result.diagnostics is None
     assert result.covariance is None
+
+
+def test_lm_fit_interrupted_during_uncertainty_returns_the_solved_knobs(
+    tmp_path: Path, seq_psb: Path, loaded_psb_interface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctrl, _ = _build(tmp_path, seq_psb, loaded_psb_interface, solver=tracking_lm_config(200))
+    solve, solved = ctrl._solve_lm, []
+
+    def record(*args):
+        solved.append(solve(*args))
+        return solved[-1]
+
+    monkeypatch.setattr(ctrl, "_solve_lm", record)
+    monkeypatch.setattr(fitter_module, "collect_uncertainty", _interrupt)
+    knobs = ctrl.run().knobs
+
+    assert knobs != ctrl.machine.worker_start_knobs
+    assert knobs == {name: solved[0][name] for name in knobs}

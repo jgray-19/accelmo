@@ -207,6 +207,21 @@ def test_prepare_turn_batches_has_no_validation_with_one_file_per_setting() -> N
     assert _batch_turn_set(data_manager.turn_batches) == set(data_manager.available_turns)
 
 
+def test_prepare_turn_batches_never_holds_out_the_only_usable_file() -> None:
+    """File 1 has a single turn, so it is no track and file 0 is its setting's only data."""
+    data_manager = _three_file_manager([0, 0, 1])
+    data_manager.bunch_turns_by_file[1] = {0: [100]}
+    data_manager.available_turns = [
+        t for t in data_manager.available_turns if t == 100 or data_manager.file_map[t] != 1
+    ]
+
+    data_manager.prepare_turn_batches(workers_per_batch=1)
+
+    assert data_manager.validation_turn_batches == []
+    training = _batch_turn_set(data_manager.turn_batches)
+    assert {data_manager.file_map[t] for t in training} == {0, 2}
+
+
 @pytest.mark.parametrize("bad_data_fraction", [0.0, -0.1, 1.5])
 def test_tracking_data_config_rejects_invalid_data_fraction(bad_data_fraction: float) -> None:
     with pytest.raises(ValueError, match="data_fraction must be in"):

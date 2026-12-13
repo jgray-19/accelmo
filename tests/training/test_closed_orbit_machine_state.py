@@ -58,7 +58,6 @@ from pymadng_utils.io.utils import save_knobs
 
 from accelmo.config import WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
-from accelmo.fitting.protocol import WorkerChannels
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
     ClosedOrbitFitter,
@@ -80,6 +79,7 @@ from tests.support.closed_orbit import (
     _truth,
 )
 from tests.support.closed_twiss import assert_map_of_noise_free_data
+from tests.support.in_flight import evaluations_in_flight
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -349,28 +349,25 @@ def test_series_with_different_bpms_fit_the_same_in_one_worker(seq_psb: Path) ->
         )
 
 
+@pytest.mark.parametrize("shared_reference", [False, True])
 def test_workers_beyond_num_workers_do_not_compute_at_once(
-    seq_psb: Path, monkeypatch: pytest.MonkeyPatch
+    seq_psb: Path, monkeypatch: pytest.MonkeyPatch, shared_reference: bool
 ) -> None:
-    """Two BPM sets need two workers; with ``num_workers=1`` they take turns."""
+    """Two BPM sets need two workers, a shared reference one more; with ``num_workers=1`` they take turns."""
     truth = _truth(seq_psb)
     series = []
     for label, drop in (("focusing-up", 2), ("defocusing-down", 5)):
+        if shared_reference:
+            series.append(_relative_series(seq_psb, truth, label))
+            continue
         item = _absolute_series(seq_psb, truth, label)
         orbit = item.measurements[0].orbit
         missing = orbit.drop(orbit.index[drop])
         series.append(replace(item, measurements=(ClosedOrbitMeasurement(missing),)))
-    rounds = []
-    request_each = WorkerChannels.request_each
+    peaks = evaluations_in_flight(monkeypatch)
+    _fit(seq_psb, series, runtime=WorkerRuntime(num_workers=1), shared_reference=shared_reference)
 
-    def record(self, messages):
-        rounds.append((len(self.workers), self.max_busy))
-        return request_each(self, messages)
-
-    monkeypatch.setattr(WorkerChannels, "request_each", record)
-    _fit(seq_psb, series, runtime=WorkerRuntime(num_workers=1))
-
-    assert rounds and set(rounds) == {(2, 1)}
+    assert peaks and max(peaks) == 1
 
 
 def test_every_run_of_a_fitter_logs_its_workers_in_its_own_run_log(

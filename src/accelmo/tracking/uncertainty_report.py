@@ -56,7 +56,7 @@ def parameter_covariance(
     if jacobian is not None:
         normal, noise = jacobian.T @ normal @ jacobian, jacobian.T @ noise @ jacobian
     if chained_hessian is not None:
-        return sandwich_covariance(0.5 * chained_hessian, noise)
+        return sandwich_covariance(0.5 * chained_hessian, noise + prior_precision)
     return sandwich_covariance(normal + prior_precision, noise + prior_precision)
 
 

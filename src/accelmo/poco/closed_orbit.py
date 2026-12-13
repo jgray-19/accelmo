@@ -239,16 +239,17 @@ class ClosedOrbitFitter(LMFitter):
         """As the base class; the reference worker's published orbit is relayed to the signal workers first."""
         if self._reference_worker is None:
             return super()._evaluate_workers(channels, knobs, loss_only=loss_only)
-        channels.send_all(Evaluate(knobs, loss_only=loss_only))
-        (reply,) = channels.recv_some([self._reference_worker])
-        if not isinstance(reply, LossReply):
-            raise RuntimeError(f"Unexpected reference worker reply: {reply!r}")
-        # None if the reference worker lost the closed orbit or its trial failed.
-        reference = reply.reference if isinstance(reply, ReferenceReply) else None
-        signal = [i for i in range(len(channels.workers)) if i != self._reference_worker]
-        for index in signal:
-            channels.send_to(index, reference)
-        return channels.recv_some(signal)
+        leader = self._reference_worker
+
+        def reference(reply: object) -> object:
+            if not isinstance(reply, LossReply):
+                raise RuntimeError(f"Unexpected reference worker reply: {reply!r}")
+            # None if the reference worker lost the closed orbit or its trial failed.
+            return reply.reference if isinstance(reply, ReferenceReply) else None
+
+        evaluate = [Evaluate(knobs, loss_only=loss_only)] * len(channels.workers)
+        replies = channels.request_each(evaluate, leader=leader, relay=reference)
+        return [reply for i, reply in enumerate(replies) if i != leader]
 
     def _spread_payloads(self, payloads):
         """Spread the series over ``n_workers`` processes, each series whole in one.

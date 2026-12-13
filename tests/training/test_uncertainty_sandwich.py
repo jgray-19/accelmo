@@ -10,10 +10,12 @@ from accelmo.fitting.uncertainty import (
     sandwich_uncertainties,
 )
 from accelmo.tracking.uncertainty import (
+    UncertaintyCollection,
     UncertaintyPart,
     merge_uncertainty_parts,
     noise_matrix,
 )
+from accelmo.tracking.uncertainty_report import parameter_covariance
 
 
 def test_sandwich_uncertainties_are_finite_and_non_negative_for_an_indefinite_normal_matrix() -> (
@@ -100,3 +102,13 @@ def test_sandwich_reduces_to_inverse_normal_matrix_for_independent_readings() ->
     sigmas = sandwich_uncertainties(merged.normal, noise_matrix(merged))
 
     np.testing.assert_allclose(sigmas, np.sqrt(np.diag(np.linalg.inv(part.normal))))
+
+
+def test_priors_count_as_measurements_with_a_chained_hessian() -> None:
+    """With matched noise (B = A) the covariance is the posterior (A + P)^-1, P alone without data."""
+    normal = np.array([[4.0, 1.0], [1.0, 3.0]])
+    precision = np.diag([1e4, 25.0])
+    for data in (normal, np.zeros((2, 2))):
+        collection = UncertaintyCollection({"true": (data, data)})
+        cov = parameter_covariance(collection, precision, chained_hessian=2.0 * (data + precision))
+        np.testing.assert_allclose(cov, np.linalg.inv(data + precision), rtol=1e-12)

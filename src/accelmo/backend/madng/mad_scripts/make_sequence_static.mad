@@ -43,13 +43,20 @@ local function delta()
     return 1e-3 * (1 + (n_moved * 0.6180339887498949) % 1)
 end
 
-local saved_variables, saved_knobs = {}, {}
+local saved_variables, saved_knobs, saved_attributes = {}, {}, {}
 for _, name in ipairs(live_variables) do
     local key = name:gsub("%.", "_")
     local raw = MADX.__var[key]
     if raw ~= nil then
         saved_variables[key] = raw
         MADX[name] = MADX[name] + delta()
+    else
+        local element, attribute = name:match("^(.*)%.([^%.]*)$")
+        local e = element and loaded_sequence[element:upper()]
+        if e and type(e[attribute]) == "number" then
+            saved_attributes[#saved_attributes + 1] = {e, attribute, e:var_get(attribute)}
+            e[attribute] = e[attribute] + delta()
+        end
     end
 end
 for _, name in ipairs(knob_names) do
@@ -68,4 +75,5 @@ end
 
 for key, raw in pairs(saved_variables) do MADX.__var[key] = raw end
 for name, raw in pairs(saved_knobs) do loaded_sequence[name] = raw end
+for _, entry in ipairs(saved_attributes) do entry[1][entry[2]] = entry[3] end
 for _, entry in ipairs(constant) do entry[1][entry[2]] = entry[3] end
