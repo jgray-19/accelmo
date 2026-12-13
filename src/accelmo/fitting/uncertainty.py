@@ -73,6 +73,11 @@ def warn_if_singular(
     return n_weak
 
 
+def standard_deviations(cov: np.ndarray) -> np.ndarray:
+    """``sqrt(diag(cov))``, with the round-off negatives of the diagonal clipped to 0."""
+    return np.sqrt(np.clip(np.diag(cov), 0.0, None))
+
+
 def sandwich_covariance(
     normal_matrix: np.ndarray,
     noise_matrix: np.ndarray,
@@ -94,8 +99,9 @@ def sandwich_uncertainties(
     min_eigenvalue: float = HESSIAN_MIN_EIGENVALUE,
 ) -> np.ndarray:
     """1-sigma uncertainties ``sqrt(diag(A⁻¹ B A⁻¹))``."""
-    sandwich = sandwich_covariance(normal_matrix, noise_matrix, min_eigenvalue=min_eigenvalue)
-    return np.sqrt(np.clip(np.diag(sandwich), 0.0, None))
+    return standard_deviations(
+        sandwich_covariance(normal_matrix, noise_matrix, min_eigenvalue=min_eigenvalue)
+    )
 
 
 def hessian_uncertainties(
@@ -121,5 +127,4 @@ def hessian_uncertainties(
     non-negative uncertainties rather than blowing up or turning negative through
     accumulated numerical noise.
     """
-    variances = np.diag(covariance(normal_matrix, min_eigenvalue=min_eigenvalue))
-    return np.sqrt(np.clip(variances, 0.0, None))
+    return standard_deviations(covariance(normal_matrix, min_eigenvalue=min_eigenvalue))

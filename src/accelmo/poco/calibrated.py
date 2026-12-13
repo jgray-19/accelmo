@@ -6,25 +6,30 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
+from accelmo.config import WorkerRuntime
 from accelmo.fitting.bpm_readout import (
-    ROLL_PREFIX,
     ReadoutLayout,
-    zero_mean_gain_groups,
-    zero_mean_roll_group,
+    readout_sigmas,
 )
-from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+from accelmo.fitting.lm_loop import FitInterrupted, LMPoint, LMProblem, run_levenberg_marquardt
 from accelmo.fitting.objective import FitObjective
 from accelmo.fitting.pool import WorkerPool
-from accelmo.fitting.priors import ZERO_MEAN_SIGMA, inverse_variances, mean_prior
+from accelmo.fitting.priors import (
+    ZERO_MEAN_SIGMA,
+    Priors,
+    inverse_variances,
+    mean_prior,
+    readout_mean_priors,
+)
 from accelmo.fitting.protocol import Evaluate, distribute
-from accelmo.fitting.reduction import reduce_replies
+from accelmo.fitting.reduction import total_loss
 from accelmo.fitting.shared_reference import attach_shared_block
+from accelmo.fitting.uncertainty import standard_deviations
 from accelmo.machine.machine_state import resolve_machine_state
 from accelmo.poco.calibration import (
     CalibrationBlocks,
@@ -35,6 +40,7 @@ from accelmo.poco.calibration import (
     corrector_gain_name,
     full_system,
     joint_covariance,
+    prior_loss,
     reduce_blocks,
 )
 from accelmo.poco.closed_orbit import CLOSED_ORBIT_OBSERVABLES, ClosedOrbitFitter
@@ -45,7 +51,6 @@ if TYPE_CHECKING:
     from multiprocessing import shared_memory
     from pathlib import Path
 
-    from accelmo.config import WorkerRuntime
     from accelmo.fitting.config import OutputConfig, SequenceConfig
     from accelmo.fitting.priors import Prior
     from accelmo.machine.accelerators import Accelerator
@@ -55,7 +60,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 ZERO_MEAN_GAIN_WARNING = (
-    "zero_mean_gain_planes %s: the mean BPM gain of these planes is held at 0, a convention: the BPM and corrector "
+    "zero_mean_gain_planes %s: a prior holds the mean BPM gain of these planes at 0, a convention: the BPM and corrector "
     "gains of a plane share a scale the data cannot fix, so that plane's corrector gains absorb it."
 )
 
@@ -75,7 +80,7 @@ class _CalibratedProblem(LMProblem):
         b_names: list[str],
         sigma_q: np.ndarray,
         zero_mean: np.ndarray | None,
-        zero_mean_b: list[np.ndarray],
+        b_priors: Priors,
     ) -> None:
         self.fitter = fitter
         self.channels = channels
@@ -85,14 +90,12 @@ class _CalibratedProblem(LMProblem):
         self.priors = calibration_priors(
             self.n_q, self.n_g, fitter.sigma_corrector, sigma_q, zero_mean
         )
-        self.zero_mean_b = zero_mean_b
+        self.b_priors = b_priors
         self.loss_only_trials = fitter.loss_only_trials
         self.b = np.zeros(len(b_names))
-        sigma_b = [
-            fitter.sigma_bpm_roll if name.startswith(f"{ROLL_PREFIX}.") else fitter.sigma_bpm
-            for name in b_names
-        ]
-        self.ridge_b = inverse_variances(np.array(sigma_b))
+        self.ridge_b = inverse_variances(
+            readout_sigmas(b_names, fitter.sigma_bpm, fitter.sigma_bpm_roll)
+        )
         self.best_b = np.zeros(len(b_names))
         self.best_blocks: CalibrationBlocks | None = None
 
@@ -100,24 +103,18 @@ class _CalibratedProblem(LMProblem):
         values = np.concatenate([params, self.b]).tolist()
         return dict(zip(self.names, values, strict=True))
 
-    def _apply_prior(self, blocks, params: np.ndarray, **kwargs) -> None:
-        apply_prior(blocks, params, self.b, self.priors, self.ridge_b, **kwargs)
-
     def trial_loss(self, params: np.ndarray) -> float | None:
         loss = self.fitter.collect_loss_only(self.channels, self._knobs_at(params))
         if loss is None:
             return None
-        shell = SimpleNamespace(loss=loss)
-        self._apply_prior(shell, params, loss_only=True)
-        return shell.loss
+        return loss + prior_loss(params, self.b, self.priors, self.ridge_b, b_priors=self.b_priors)
 
     def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
         n = self.n_q + self.n_g
         blocks = self.fitter.collect_calibrated(self.channels, self._knobs_at(params))
         if blocks is None:
             return LMPoint(float("nan"), np.zeros(n), np.zeros((n, n)), failed=True)
-        blocks.zero_mean_b = self.zero_mean_b
-        self._apply_prior(blocks, params)
+        apply_prior(blocks, params, self.b, self.priors, self.ridge_b, b_priors=self.b_priors)
         grad, hess = reduce_blocks(blocks)
         return LMPoint(blocks.loss, grad, hess, extra=blocks)
 
@@ -180,8 +177,9 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
     be given a gain. ``corrector_gain_pattern`` (regex, full match on the upper-case corrector name) gives a gain only to the
     correctors it matches; the others' kicks are taken as exact. ``zero_mean_gain_pattern`` holds the mean gain of the fitted
     correctors it matches at 0, removing the common scale those correctors share with the BPM gains (it goes to the BPMs).
-    ``zero_mean_gain_planes`` holds the mean BPM gain of each named plane at 0 instead (a hard constraint; the scale goes to
-    that plane's correctors) and logs a warning at every fit. ``zero_mean_roll`` holds the mean BPM roll at 0 (hard constraint).
+    ``zero_mean_gain_planes`` holds the mean BPM gain of each named plane at 0 instead (the scale goes to
+    that plane's correctors) and logs a warning at every fit. ``zero_mean_roll`` holds the mean BPM roll at 0.
+    All zero means are priors of width :data:`~accelmo.fitting.priors.ZERO_MEAN_SIGMA`.
     """
 
     worker_class = CalibratedClosedOrbitWorker
@@ -211,6 +209,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         zero_mean_gain_pattern: str | None = None,
         zero_mean_gain_planes: tuple[str, ...] = (),
         zero_mean_roll: bool = False,
+        b2_errors: Path | None = None,
         debug: bool = False,
     ) -> None:
         self.kick_prefix = kick_prefix
@@ -231,6 +230,8 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         self.calibration_result: dict[str, float] = {}
         self.calibration_uncertainty: dict[str, float] = {}
         self.calibration_spec: CalibrationSpec | None = None
+        #: Threads summing the workers' blocks.
+        self.sum_threads = min(16, (runtime or WorkerRuntime()).worker_limit)
         # The gains are grouped into every worker's batch, so the shared-reference worker never applies.
         super().__init__(
             accelerator,
@@ -245,6 +246,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             knob_sigmas=knob_sigmas,
             output_config=output_config,
             runtime=runtime,
+            b2_errors=b2_errors,
             debug=debug,
         )
 
@@ -294,9 +296,9 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         """Sum every worker's blocks; ``None`` if any worker lost its closed orbit."""
         channels.send_all(Evaluate(knobs))
         replies = channels.recv_all()
-        if reduce_replies(replies, 1).particle_lost:
+        if total_loss(replies) is None:
             return None
-        payloads = [reply.extra for reply in replies]
+        payloads = [reply.blocks for reply in replies]
         first = payloads[0]
         shape = (first["n_q"], first["n_g"], first["n_b"], first["per_bpm"])
         parts = [
@@ -319,15 +321,19 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             for name in CalibrationBlocks.ARRAYS
             for i in range(0, getattr(total, name).shape[0], step)
         ]
-        with ThreadPoolExecutor(max_workers=16) as pool:
+        with ThreadPoolExecutor(max_workers=self.sum_threads) as pool:
             list(pool.map(lambda job: add_rows(*job), jobs))
         return total
 
     def collect_loss_only(self, channels, knobs: dict[str, float]) -> float | None:
         """Sum every worker's chi² (no derivatives); ``None`` if any worker lost its closed orbit."""
         channels.send_all(Evaluate(knobs, loss_only=True))
-        reduced = reduce_replies(channels.recv_all(), 1)
-        return None if reduced.particle_lost else reduced.loss
+        return total_loss(channels.recv_all())
+
+    def _reset_results(self) -> None:
+        super()._reset_results()
+        self.calibration_result = {}
+        self.calibration_uncertainty = {}
 
     def _extra_result(self) -> dict[str, float]:
         return dict(self.calibration_result)
@@ -349,6 +355,12 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             )
         return group
 
+    def _bpm_mean_priors(self, names: list[str]) -> list[Prior]:
+        """The zero-mean BPM gain and roll priors over the parameters ``names``."""
+        return readout_mean_priors(
+            names, self.zero_mean_gain_planes, ZERO_MEAN_SIGMA, roll=self.zero_mean_roll
+        )
+
     @contextmanager
     def joint_objective(self) -> Iterator[FitObjective]:
         """This fit's part of a joint fit (:class:`~accelmo.joint.JointFitter`), workers running."""
@@ -359,27 +371,19 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         g_names = [corrector_gain_name(c) for c in spec.correctors]
         b_names = spec.readout.names
         names = knob_names + g_names + b_names
-        n, n_q, n_u = len(names), len(knob_names), len(knob_names) + len(g_names)
+        n, n_q = len(names), len(knob_names)
         widths = np.concatenate(
             [
                 self.knob_sigma,
                 np.full(len(g_names), self.sigma_corrector),
-                [
-                    self.sigma_bpm_roll if b.startswith(f"{ROLL_PREFIX}.") else self.sigma_bpm
-                    for b in b_names
-                ],
+                readout_sigmas(b_names, self.sigma_bpm, self.sigma_bpm_roll),
             ]
         )
         priors: list[Prior] = []
         correctors = self._zero_mean_correctors(spec.correctors)
         if correctors is not None:
             priors.append(mean_prior("corrector gain mean", n_q + correctors, n, ZERO_MEAN_SIGMA))
-        planes = self.zero_mean_gain_planes
-        for plane, group in zip(planes, zero_mean_gain_groups(b_names, planes), strict=True):
-            priors.append(mean_prior(f"BPM {plane} gain mean", n_u + group, n, ZERO_MEAN_SIGMA))
-        if self.zero_mean_roll:
-            group = n_u + zero_mean_roll_group(b_names)
-            priors.append(mean_prior("BPM roll mean", group, n, ZERO_MEAN_SIGMA))
+        priors += self._bpm_mean_priors(names)
         initial = np.array([float(self.machine.initial_knobs.get(name, 0.0)) for name in names])
         pool = WorkerPool()
         try:
@@ -388,6 +392,16 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             yield FitObjective(problem, names, initial, widths, priors)
         finally:
             pool.stop()
+
+    def _record_calibration(self, problem: _CalibratedProblem, u: np.ndarray) -> None:
+        """Fill :attr:`calibration_result` with the gains of ``u`` and the BPM readout of the best point."""
+        values = [*u[problem.n_q :].tolist(), *problem.final_bpm_readout().tolist()]
+        self.calibration_result = dict(zip(problem.names[problem.n_q :], values, strict=True))
+
+    def _interrupted_knobs(self, interrupt: FitInterrupted) -> dict[str, float]:
+        problem, best = interrupt.problem, interrupt.best
+        self._record_calibration(problem, best)
+        return dict(zip(problem.knob_names, best[: problem.n_q].tolist(), strict=True))
 
     def _solve(self, channels, run_log):
         spec = self.calibration_spec
@@ -402,14 +416,12 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         u[:n_q] = [float(self.machine.initial_knobs[name]) for name in knob_names]
         zero_mean = self._zero_mean_correctors(spec.correctors)
 
-        zero_mean_b = zero_mean_gain_groups(b_names, self.zero_mean_gain_planes)
-        if zero_mean_b:
+        b_priors = Priors(self._bpm_mean_priors(b_names), len(b_names))
+        if self.zero_mean_gain_planes:
             LOGGER.warning(ZERO_MEAN_GAIN_WARNING, self.zero_mean_gain_planes)
-        if self.zero_mean_roll:
-            zero_mean_b.append(zero_mean_roll_group(b_names))
 
         problem = _CalibratedProblem(
-            self, channels, knob_names, g_names, b_names, self.knob_sigma, zero_mean, zero_mean_b
+            self, channels, knob_names, g_names, b_names, self.knob_sigma, zero_mean, b_priors
         )
         self.begin_dashboard_fit(knob_names + g_names, u, gain_names=g_names)
         optimiser, self.diagnostics = run_levenberg_marquardt(
@@ -421,14 +433,12 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             dashboard=self.dashboard,
         )
         best_u = optimiser.best.value
-        self.calibration_result = dict(zip(g_names, best_u[n_q:].tolist(), strict=True))
-        best_b = problem.final_bpm_readout()
-        self.calibration_result.update(zip(b_names, best_b.tolist(), strict=True))
+        self._record_calibration(problem, best_u)
         normal = None
         if problem.best_blocks is not None and self.machine.output_config.include_uncertainty:
             normal, joint = joint_covariance(problem.best_blocks)
             names = knob_names + g_names + b_names
             self.posterior_covariance = pd.DataFrame(joint, names, names)
-            sigma = np.sqrt(np.clip(np.diag(joint), 0.0, None))
+            sigma = standard_deviations(joint)
             self.calibration_uncertainty = dict(zip(g_names + b_names, sigma[n_q:], strict=True))
         return dict(zip(knob_names, best_u[:n_q].tolist(), strict=True)), normal

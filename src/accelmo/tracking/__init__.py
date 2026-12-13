@@ -1,9 +1,8 @@
-"""Tracking fits: magnet knobs from turn-by-turn BPM data by mini-batch gradient descent.
+"""Tracking fits: magnet knobs from turn-by-turn BPM data, by gradient descent or LM.
 
-The public entry points are the three tracking fitters -- :class:`ArcByArcFitter`,
-:class:`ACDMarkerFitter` and :class:`KickerFitter`. They share the machine setup,
-worker pool and results of :mod:`accelmo.fitting` with the closed-orbit and
-closed-twiss fitters of :mod:`accelmo.poco`.
+:class:`TrackingFitter` takes a plan (:mod:`accelmo.tracking.plans`) saying what is tracked. It
+shares the machine setup, worker pool and results of :mod:`accelmo.fitting` with the closed-orbit
+and closed-twiss fitters of :mod:`accelmo.poco`.
 """
 
 from accelmo.tracking.config import (
@@ -13,18 +12,12 @@ from accelmo.tracking.config import (
     single_measurement_config,
 )
 from accelmo.tracking.data_manager import DataManager, FileTracks
-from accelmo.tracking.fitter import (
-    ACDMarkerFitter,
-    ACDMultiTurnFitter,
-    ArcByArcFitter,
-    FitterOptions,
-    KickerFitter,
-    TrackingFitter,
-)
+from accelmo.tracking.fitter import FitterOptions, TrackingFitter
 from accelmo.tracking.plans import (
     ACDArcByArcTrackingPlan,
     ACDMultiTurnTrackingPlan,
     ACDTrackingPlan,
+    ArcByArcTrackingPlan,
     KickerTrackingPlan,
     TrackingPlan,
     WorkerRangeSpec,
@@ -36,17 +29,14 @@ from accelmo.tracking.sgd.scheduler import LRScheduler
 
 __all__ = [
     "ACDArcByArcTrackingPlan",
-    "ACDMarkerFitter",
-    "ACDMultiTurnFitter",
     "ACDMultiTurnTrackingPlan",
     "ACDTrackingPlan",
-    "ArcByArcFitter",
+    "ArcByArcTrackingPlan",
     "CheckpointConfig",
     "DataManager",
     "EpochState",
     "FileTracks",
     "FitterOptions",
-    "KickerFitter",
     "KickerTrackingPlan",
     "LRScheduler",
     "MeasurementConfig",

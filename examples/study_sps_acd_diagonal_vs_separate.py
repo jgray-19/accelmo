@@ -2,6 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["accelmo[tracking]>=0.0.2", "matplotlib", "xtrack>=0.118.6", "xtrack-tools"]
 # [tool.uv.sources]
+# accelmo = { path = "..", editable = true }
 # xtrack-tools = { git = "https://github.com/jgray-19/xtrack_tools", rev = "0e6779d35546db12182a99d25c1cba60d395c90e" }
 # ///
 """SPS AC-dipole study: both planes driven together vs each plane separately.
@@ -14,7 +15,7 @@ compares two ways of exciting the beam for a quadrupole-error fit:
 
 Both cases track the same perturbed SPS lattice with xsuite, record the true
 AC-dipole ``before``/``after`` states, and fit the quadrupole errors with
-:class:`ACDMarkerFitter`. The AC dipole sits at ZKHA.21991 (``SPS.ac_dipole_name``).
+:class:`TrackingFitter`. The AC dipole sits at ZKHA.21991 (``SPS.ac_dipole_name``).
 
 Outputs: ``summary.csv`` / ``summary.json`` (knob recovery and residual beta-beating
 per case), ``beta_beating.png`` and ``quadrupole_errors.png``.
@@ -53,7 +54,8 @@ from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.logs import configure_logging
 from accelmo.machine.accelerators import SPS
 from accelmo.tracking.config.models import MeasurementConfig, MeasurementDetails
-from accelmo.tracking.fitter import ACDMarkerFitter, FitterOptions
+from accelmo.tracking.fitter import FitterOptions, TrackingFitter
+from accelmo.tracking.plans import ACDTrackingPlan
 
 SEQUENCE_FILE = Path(__file__).resolve().parents[1] / "tests" / "data" / "sequences" / "sps.seq"
 KINETIC_ENERGY = 450.0
@@ -176,7 +178,7 @@ def _track_acquisition(
 
 def build_fitter(
     data: StudyData, case: str, output_dir: Path, *, max_epochs: int
-) -> ACDMarkerFitter:
+) -> TrackingFitter:
     """Return the quadrupole fit of one case's acquisitions."""
     accelerator = SPS(
         sequence_file=SEQUENCE_FILE, kinetic_energy=KINETIC_ENERGY, errors={"quad": {"k1"}}
@@ -186,9 +188,10 @@ def build_fitter(
     measurements = {
         path: MeasurementDetails(machine_state=data.tune_knobs_file) for path in data.files[case]
     }
-    return ACDMarkerFitter(
-        accelerator,
-        OptimiserConfig(
+    return TrackingFitter(
+        ACDTrackingPlan(accelerator.ac_dipole_name),
+        accelerator=accelerator,
+        solver=OptimiserConfig(
             max_epochs=max_epochs,
             # The ~0.1 mm ACD orbit puts the loss near 1e-17 and the per-knob gradients
             # near 1e-12, far below Adam's default eps, so eps is dropped and each knob
@@ -200,12 +203,10 @@ def build_fitter(
             optimiser_type="adam",
             adam_eps=1e-30,
         ),
-        # Noise-free tracking needs no held-out turns, so the loss-change stop follows
-        # the training loss.
-        WorkerRuntime(num_workers=8),
-        TrackingDataConfig(num_batches=2, validation_fraction=0.0),
-        SequenceConfig(magnet_range="$start/$end"),
-        MeasurementConfig(measurements),
+        runtime=WorkerRuntime(num_workers=8),
+        tracking_data=TrackingDataConfig(num_batches=2, validation_fraction=0.0),
+        sequence_config=SequenceConfig(magnet_range="$start/$end"),
+        measurement_config=MeasurementConfig(measurements),
         options=FitterOptions(
             output_config=OutputConfig(engine_logfile=fit_dir / "mad.log", write_run_log=False),
             true_strengths=data.magnet_strengths.copy(),

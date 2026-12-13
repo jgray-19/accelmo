@@ -17,11 +17,10 @@ from dataclasses import dataclass
 from multiprocessing import Process
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
-import numpy as np
 from threadpoolctl import threadpool_limits
 
 from accelmo.backend import get_backend
-from accelmo.fitting.protocol import Command, ErrorReply, Evaluate, GradReply, Stop
+from accelmo.fitting.protocol import Command, ErrorReply, Evaluate, LossReply, Stop
 from accelmo.fitting.worker_logging import attach_in_worker
 
 if TYPE_CHECKING:
@@ -29,7 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.config import WorkerRuntime
-    from accelmo.fitting.protocol import Ack, LossReply
+    from accelmo.fitting.protocol import Ack
     from accelmo.machine.accelerators import Accelerator
     from accelmo.machine.machine_state import MachineState
 
@@ -119,13 +118,16 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
         """Build ``self.engine`` from the :class:`~accelmo.fitting.protocol.Start` knobs."""
 
     @abstractmethod
-    def evaluate(self, message: Evaluate) -> GradReply:
+    def evaluate(self, message: Evaluate) -> LossReply:
         """Answer one :class:`~accelmo.fitting.protocol.Evaluate` message."""
+
+    def on_ready(self) -> None:
+        """Called once, after the first :meth:`on_start`."""
 
     def replay_state(self) -> None:
         """Re-apply what the parent changed since :class:`Start` to a rebuilt ``self.engine``."""
 
-    def evaluate_or_reject(self, message: Evaluate) -> GradReply:
+    def evaluate_or_reject(self, message: Evaluate) -> LossReply:
         """:meth:`evaluate`; a loss-only trial that fails MAD-NG is answered with a NaN loss.
 
         The caller rejects a NaN loss as a failed step. A MAD-NG that died is restarted first;
@@ -145,7 +147,7 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
             )
             if died:
                 self.restart_engine()
-            return GradReply(self.worker_id, float("nan"), np.zeros(0))
+            return LossReply(self.worker_id, float("nan"))
 
     def restart_engine(self) -> None:
         """Replace the dead engine by a fresh one built from the :class:`Start` knobs."""
@@ -191,6 +193,7 @@ class AbstractWorker(Process, ABC, Generic[WorkerDataType, ConfigType]):
                 return
             self.start_knobs = message.knobs
             self.on_start(self.start_knobs)
+            self.on_ready()
             failed = False
             while True:
                 message = self.conn.recv()

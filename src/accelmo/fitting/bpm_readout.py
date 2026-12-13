@@ -60,6 +60,14 @@ def bpm_roll_name(bpm: str) -> str:
     return f"{ROLL_PREFIX}.{bpm}"
 
 
+def readout_sigmas(
+    names: list[str], gain_sigma: float | None, roll_sigma: float | None
+) -> np.ndarray:
+    """Prior width of each readout parameter of ``names``; 0 where its kind has none."""
+    rolls = set(roll_names(names))
+    return np.array([(roll_sigma if name in rolls else gain_sigma) or 0.0 for name in names])
+
+
 def is_bpm_readout(name: str) -> bool:
     """True if ``name`` is a BPM gain or roll parameter."""
     return name.startswith((f"{GAIN_PREFIX}.", f"{ROLL_PREFIX}."))
@@ -94,9 +102,8 @@ def zero_mean_gain_groups(names: list[str], planes: tuple[str, ...]) -> list[np.
 
 def zero_mean_roll_group(names: list[str]) -> np.ndarray:
     """The indices into ``names`` of the BPM rolls, the group whose mean a ``zero_mean_roll`` fit holds at 0."""
-    group = np.array(
-        [i for i, name in enumerate(names) if name.startswith(f"{ROLL_PREFIX}.")], dtype=int
-    )
+    rolls = set(roll_names(names))
+    group = np.array([i for i, name in enumerate(names) if name in rolls], dtype=int)
     if not len(group):
         raise ValueError("zero_mean_roll: no fitted BPM rolls")
     return group

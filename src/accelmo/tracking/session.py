@@ -207,7 +207,7 @@ class TrackingSession:
         validation: bool,
     ) -> WorkerPool[TrackingWorkerConfig]:
         """Start one worker per payload, send it the initial knobs and record its config."""
-        pool: WorkerPool[TrackingWorkerConfig] = WorkerPool()
+        pool: WorkerPool[TrackingWorkerConfig] = WorkerPool(max_busy=self.runtime.worker_limit)
         for worker_id, (data, config) in enumerate(payloads, start=first_id):
             pool.spawn(
                 TrackingWorker,
@@ -218,7 +218,7 @@ class TrackingSession:
                 self.tracking_data,
                 self.parameters,
                 validation,
-            ).send(Start(initial_knobs))
+            )
             pool.metadata.append(config)
             pool.particle_counts.append(len(data.init_coords))
             LOGGER.debug(
@@ -233,13 +233,13 @@ class TrackingSession:
                 len(config.bpm_names),
                 len(data.init_coords),
             )
+        if pool:
+            pool.channels.ack_all(Start(initial_knobs))
         return pool
 
     def training_losses(self, knobs: dict[str, float]) -> list[float]:
         """Each training worker's chi-square at ``knobs``."""
-        channels = self.training.channels
-        channels.send_all(TotalChi2(knobs))
-        replies = channels.recv_all()
+        replies = self.training.channels.request_all(TotalChi2(knobs))
         for reply in replies:
             if not isinstance(reply, LossReply):
                 raise RuntimeError(f"Unexpected loss reply from worker: {reply!r}")
@@ -271,11 +271,11 @@ class TrackingSession:
 
         offset = 0
         for pool in pools:
-            for conn, n in zip(pool.conns, pool.particle_counts):
-                chunk = new_coords[offset : offset + n]
-                conn.send(UpdateInitCoords(chunk))
+            updates = []
+            for n in pool.particle_counts:
+                updates.append(UpdateInitCoords(new_coords[offset : offset + n]))
                 offset += n
-            pool.channels.recv_all()
+            pool.channels.request_each(updates)
 
     def build_update_coords(self, tracks: dict[int, FileTracks]) -> np.ndarray:
         """The combined ``x, px, y, py`` start coordinates of the running workers, from ``tracks``.
@@ -298,9 +298,7 @@ class TrackingSession:
         if not self.validation:
             return None
 
-        channels = self.validation.channels
-        channels.send_all(TotalChi2(knobs))
-        results = channels.recv_all()
+        results = self.validation.channels.request_all(TotalChi2(knobs))
         for result in results:
             if not isinstance(result, LossReply):
                 raise RuntimeError(f"Unexpected validation reply from worker: {result!r}")

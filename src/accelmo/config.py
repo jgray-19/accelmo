@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import resource
 from dataclasses import dataclass, field
 
 from accelmo.fitting.priors import ZERO_MEAN_SIGMA
@@ -12,6 +14,33 @@ OPTIMISER_TYPES = ("adam", "lbfgs")
 
 #: Hessians :class:`TrackingParameters` can use for the uncertainty.
 UNCERTAINTY_HESSIANS = ("true", "gauss_newton")
+
+LOGGER = logging.getLogger(__name__)
+
+#: pymadng waits on each MAD process with ``select()``, which rejects fd numbers >= 1024.
+FD_SETSIZE = 1024
+#: Descriptors a forked worker leaves open in every later worker (pipe pair, both ends).
+FDS_PER_WORKER = 4
+#: Descriptors the main process and each MAD-NG process need before any worker exists.
+FD_RESERVE = 64
+
+
+def open_file_worker_limit() -> int:
+    """Most worker processes that can be alive at once before MAD-NG pipes pass ``FD_SETSIZE``."""
+    soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    fd_room = min(FD_SETSIZE, soft if soft != resource.RLIM_INFINITY else FD_SETSIZE)
+    return max(1, (fd_room - FD_RESERVE) // FDS_PER_WORKER)
+
+
+def machine_worker_limit() -> tuple[int, str]:
+    """Most MAD-NG workers this machine can run at once, and what limits it.
+
+    CPU count is the working limit; the open-file bound only matters on a host with
+    more cores than ``FD_SETSIZE`` allows workers.
+    """
+    cpus = len(os.sched_getaffinity(0))
+    open_files = open_file_worker_limit()
+    return (cpus, "cpus") if cpus <= open_files else (open_files, "open files")
 
 
 @dataclass(frozen=True)
@@ -69,7 +98,8 @@ class OptimiserConfig:
 class WorkerRuntime:
     """How the worker processes run: how many, their log level and BLAS threads."""
 
-    num_workers: int
+    # Most workers computing at once; None (default) is the machine limit.
+    num_workers: int | None = None
 
     # Level of each worker's own log file; WARNING and above also reach the main process.
     logging_level: int = field(default=logging.INFO)
@@ -83,8 +113,23 @@ class WorkerRuntime:
     blas_threads: int | None = field(default=1)
 
     def __post_init__(self):
-        if self.num_workers < 1:
+        if self.num_workers is not None and self.num_workers < 1:
             raise ValueError(f"WorkerRuntime.num_workers must be >= 1, got {self.num_workers}")
+
+    @property
+    def worker_limit(self) -> int:
+        """``num_workers`` clipped to the machine limit."""
+        limit, limited_by = machine_worker_limit()
+        if self.num_workers is None:
+            return limit
+        if self.num_workers > limit:
+            LOGGER.warning(
+                "num_workers=%d exceeds the machine limit %d (%s)",
+                self.num_workers,
+                limit,
+                limited_by,
+            )
+        return min(self.num_workers, limit)
 
 
 @dataclass(frozen=True)
@@ -95,21 +140,12 @@ class TrackingDataConfig:
     # whatever is set here: each worker holds a single track.
     num_batches: int
 
-    # Fraction of the post-validation-split training data to use and
-    # distribute among the workers. 1.0 (default) uses every available training
-    # turn; smaller values keep that fraction of each file's turns (per-file
-    # stratified sampling). Must be in (0, 1].
+    # Fraction of each file's training turns to use. Must be in (0, 1].
     data_fraction: float = field(default=1.0)
 
-    # Fraction of the available turns held out per file as a disjoint validation
-    # set used only to measure generalisation. These turns are removed from
-    # training, so the validation loss is out-of-sample. `data_fraction` is applied to the remaining training
-    # turns. Must be in [0, 1); 0.0 disables held-out validation.
+    # Fraction of the files (shots) of each machine setting held out for the validation loss.
+    # A setting with one file has none. Must be in [0, 1); 0.0 disables validation.
     validation_fraction: float = field(default=0.1)
-
-    # Indices into the measurement files held out whole as the validation set (a file is a
-    # shot); the other files train. Replaces the per-file turn split of `validation_fraction`.
-    validation_files: tuple[int, ...] = ()
 
     # Whether to include momenta (px, py) in loss function
     # When False, only positions (x, y) are used for optimisation
@@ -139,7 +175,7 @@ class TrackingParameters:
     # Gaussian prior of this width in rad. None fits no rolls; rolls need bpm_gain_sigma.
     bpm_roll_sigma: float | None = field(default=None)
 
-    # LM only: zero-centred Gaussian prior widths, as POCO's knob_sigmas: keyed by knob
+    # Zero-centred Gaussian prior widths, as POCO's knob_sigmas: keyed by knob
     # name or terminal attribute (e.g. dk1l); a BPM gain named here overrides bpm_gain_sigma.
     knob_sigmas: dict[str, float] | None = field(default=None)
 
@@ -151,15 +187,11 @@ class TrackingParameters:
     # Gauss-Newton blocks include the path through the starts (docs/start_gain_chain_rule.md).
     starts_follow_gains: bool = field(default=False)
 
-    # AC kicks driven at one setting: hold their amplitudes equal, over every file and both planes
-    # ("all") or per plane ("planes"), with relative width equal_kick_sigma; the phases stay free.
-    equal_kicks: str | None = field(default=None)
-    equal_kick_sigma: float = field(default=1e-3)
+    # AC-kick files driven at one setting, as groups of file indices (the ``volt_f<i>`` knobs):
+    # each group has one amplitude per plane and every file its own drive phase. Needs LM.
+    kick_groups: list[list[int]] | None = field(default=None)
 
-    # With equal_kicks: also hold the kick scale (mean |v|^2 of each group) at its start value.
-    hold_kick_scale: bool = field(default=False)
-
-    # LM only: fitted parameters (by name) held at their start values with these absolute Gaussian
+    # Fitted parameters (by name) held at their start values with these absolute Gaussian
     # widths; the other parameters stay free. Used to score held-out files at frozen optics.
     held_knobs: dict[str, float] | None = field(default=None)
 
@@ -186,16 +218,14 @@ class TrackingParameters:
             )
         if self.bpm_roll_sigma is not None and self.bpm_gain_sigma is None:
             raise ValueError("bpm_roll_sigma needs fitted gains (bpm_gain_sigma)")
-        if self.equal_kicks not in (None, "all", "planes"):
-            raise ValueError(f"equal_kicks must be 'all' or 'planes', got {self.equal_kicks!r}")
-        if self.hold_kick_scale and self.equal_kicks is None:
-            raise ValueError("hold_kick_scale needs equal_kicks")
+        if self.kick_groups is not None:
+            files = [file for group in self.kick_groups for file in group]
+            if not self.kick_groups or not all(self.kick_groups) or len(files) != len(set(files)):
+                raise ValueError("kick_groups must be non-empty groups of distinct file indices")
         if self.zero_mean_gain_planes and self.bpm_gain_sigma is None:
             raise ValueError("zero_mean_gain_planes needs fitted gains (bpm_gain_sigma)")
         if self.zero_mean_gain_sigma <= 0:
             raise ValueError(f"zero_mean_gain_sigma must be > 0, got {self.zero_mean_gain_sigma}")
-        if self.equal_kick_sigma <= 0:
-            raise ValueError(f"equal_kick_sigma must be > 0, got {self.equal_kick_sigma}")
 
 
 # Global schema constant for data files (this is appropriate as a global)

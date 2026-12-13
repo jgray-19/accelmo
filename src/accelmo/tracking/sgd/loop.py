@@ -208,8 +208,8 @@ class SGDLoop:
         start_knobs = knobs
         particle_lost = False
         for batch in range(self.num_batches):
-            channels.send_all(Evaluate(knobs, batch))
-            reduced = reduce_replies(channels.recv_all(), len(self.knob_names))
+            replies = channels.request_all(Evaluate(knobs, batch))
+            reduced = reduce_replies(replies, len(self.knob_names))
             prior = self._prior_terms(knobs)
             particle_lost = particle_lost or reduced.particle_lost
             if particle_lost:
@@ -223,9 +223,9 @@ class SGDLoop:
             grad += batch_grad
             knobs = self._step(knobs, batch_grad * self.num_batches / n_points, lr)
             if self.gain_names:
-                assert reduced.extra_sum is not None
+                assert reduced.readout_sums is not None
                 readout_prior = (prior_grad[m:], prior_hess[m:, m:])
-                knobs = {**knobs, **self._readout_step(knobs, reduced.extra_sum, readout_prior)}
+                knobs = {**knobs, **self._readout_step(knobs, reduced.readout_sums, readout_prior)}
 
         if particle_lost:
             LOGGER.warning(
