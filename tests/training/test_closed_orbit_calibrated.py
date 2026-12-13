@@ -21,73 +21,18 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.fitting.config import OutputConfig, SequenceConfig
-from accelmo.machine.accelerators import PSB
+from accelmo.fitting.config import OutputConfig
 from accelmo.poco import (
     ClosedOrbitMeasurement,
     ClosedOrbitSeries,
-    LevenbergMarquardtConfig,
 )
-from accelmo.poco.calibrated import CalibratedClosedOrbitFitter
-
-from .test_closed_orbit_machine_state import KWARGS, STATES, TRIM, _orbit, _quad_globals, _truth
+from tests.support.calibrated_orbit import _fitter, _series
+from tests.support.closed_orbit import STATES, TRIM, _orbit, _quad_globals, _truth
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
-
-#: Corrector variables of the PSB sequence, renamed ``k_<corrector>`` in the copy.
-RENAMED = {"kbr3dhz2l4": "k_dhz2l4", "kbr3dhz8l1": "k_dhz8l1"}
-#: Vertical correctors renamed the same way, for the BPM y gain tests.
-RENAMED_VERTICAL = {"kbr3dvt2l4": "k_dvt2l4", "kbr3dvt8l1": "k_dvt8l1"}
-
-
-@pytest.fixture(scope="module")
-def seq_k(seq_psb: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    text = seq_psb.read_text()
-    for old, new in RENAMED.items():
-        assert old in text
-        text = text.replace(old, new)
-    path = tmp_path_factory.mktemp("psb_k") / seq_psb.name
-    path.write_text(text)
-    return path
-
-
-@pytest.fixture(scope="module")
-def seq_kv(seq_psb: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    text = seq_psb.read_text()
-    for old, new in RENAMED_VERTICAL.items():
-        assert old in text
-        text = text.replace(old, new)
-    path = tmp_path_factory.mktemp("psb_kv") / seq_psb.name
-    path.write_text(text)
-    return path
-
-
-def _series(
-    seq_k: Path, truth: dict[str, float], label: str, corrector: str, gain: float = 0.0
-) -> ClosedOrbitSeries:
-    """The orbit change from the model's own state to quadrupole state ``label`` with ``corrector`` trimmed.
-
-    The machine puts ``(1 + gain) * TRIM`` into the lattice; the series' state records the requested ``TRIM``.
-    """
-    state = {**_quad_globals(seq_k, STATES[label]), corrector: TRIM}
-    signal = _orbit(seq_k, truth, {**state, corrector: (1.0 + gain) * TRIM})
-    reference = _orbit(seq_k, truth, {})
-    return ClosedOrbitSeries(
-        (ClosedOrbitMeasurement(signal, reference=reference),), machine_state=state, label=label
-    )
-
-
-def _fitter(seq_k: Path, series: list[ClosedOrbitSeries], **kwargs) -> CalibratedClosedOrbitFitter:
-    return CalibratedClosedOrbitFitter(
-        accelerator=PSB(ring=3, sequence_file=seq_k, **KWARGS),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=series,
-        lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        **kwargs,
-    )
 
 
 def test_unit_gains_are_recovered_as_zero(seq_k: Path) -> None:

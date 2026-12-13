@@ -141,40 +141,6 @@ def test_prepare_turn_batches_num_batches_does_not_inflate_worker_groups() -> No
     assert len(data_manager.turn_batches) == 30
 
 
-def test_prepare_turn_batches_holds_out_disjoint_validation_turns() -> None:
-    """Validation turns must be reserved from training, never overlapping it."""
-    # 42 input turns -> 40 available after boundary removal; 25% held out = 10.
-    turns = list(range(42))
-    data_manager = DataManager(
-        bpms_in_range=["BPM.1"],
-        all_bpms=["BPM.1"],
-        tracking_data=TrackingDataConfig(
-            num_batches=1, validation_fraction=0.25, data_fraction=1.0
-        ),
-        num_workers=4,
-        measurement_files=["file0.parquet"],
-        tracking_plan=_DEFAULT_TRACKING_PLAN,
-        shuffle_turns=lambda turns: None,
-    )
-    data_manager.tracks = {0: None}
-    data_manager.available_turns = list(turns)
-    data_manager.bunch_turns_by_file = _single_bunch_by_file(turns)
-    data_manager.file_map = dict.fromkeys(turns, 0)
-
-    data_manager.prepare_turn_batches(workers_per_batch=1)
-
-    training_turns = _batch_turn_set(data_manager.turn_batches)
-    validation_turns = _batch_turn_set(data_manager.validation_turn_batches)
-    available = set(data_manager.available_turns)
-
-    assert data_manager.validation_turn_batches  # some data was held out
-    assert len(validation_turns) == 10  # 25% of the 40 available turns
-    assert len(training_turns) == 30
-    # The whole point: training and validation never share a turn.
-    assert training_turns.isdisjoint(validation_turns)
-    assert training_turns | validation_turns == available
-
-
 def test_prepare_turn_batches_data_fraction_samples_training_turns() -> None:
     """data_fraction keeps only that fraction of the (post-holdout) training turns."""
     # 22 input turns -> 20 available after boundary removal; data_fraction 0.5 -> 10.
@@ -200,105 +166,45 @@ def test_prepare_turn_batches_data_fraction_samples_training_turns() -> None:
     assert data_manager.validation_turn_batches == []
 
 
-def test_prepare_turn_batches_holds_out_disjoint_validation_across_files() -> None:
-    """The disjoint train/validation invariant holds across multiple files.
-
-    Each file is split independently (stratified), so every file contributes to
-    both sets, the two sets never share a turn, and together they reconstruct the
-    full set of available turns when data_fraction=1.0.
-    """
-    file0_turns = list(range(42))
-    file1_turns = list(range(100, 142))
-    data_manager = DataManager(
-        bpms_in_range=["BPM.1"],
-        all_bpms=["BPM.1"],
-        tracking_data=TrackingDataConfig(
-            num_batches=1, validation_fraction=0.25, data_fraction=1.0
-        ),
-        num_workers=8,
-        measurement_files=["file0.parquet", "file1.parquet"],
-        tracking_plan=_DEFAULT_TRACKING_PLAN,
-        shuffle_turns=lambda turns: None,
-    )
-    data_manager.tracks = dict.fromkeys(range(2))
-    data_manager.available_turns = file0_turns + file1_turns
-    data_manager.bunch_turns_by_file = _single_bunch_by_file(file0_turns, file1_turns)
-    data_manager.file_map = dict.fromkeys(file0_turns, 0) | dict.fromkeys(file1_turns, 1)
-
-    data_manager.prepare_turn_batches(workers_per_batch=1)
-
-    training_turns = _batch_turn_set(data_manager.turn_batches)
-    validation_turns = _batch_turn_set(data_manager.validation_turn_batches)
-    available = set(data_manager.available_turns)
-
-    # 40 available turns per file after boundary removal; 25% held out each.
-    assert len(validation_turns) == 20
-    assert len(training_turns) == 60
-    assert training_turns.isdisjoint(validation_turns)
-    assert training_turns | validation_turns == available
-    # Both files contribute to validation (stratified holdout, one batch per file).
-    assert len(data_manager.validation_turn_batches) == 2
-    assert {data_manager.file_map[turn] for turn in validation_turns} == {0, 1}
-
-
-def test_prepare_turn_batches_holds_out_whole_validation_files() -> None:
-    """validation_files removes those files from training entirely; no turn of them trains."""
+def _three_file_manager(settings: list[int]) -> DataManager:
     file_turns = [list(range(100 * i, 100 * i + 42)) for i in range(3)]
     data_manager = DataManager(
         bpms_in_range=["BPM.1"],
         all_bpms=["BPM.1"],
-        tracking_data=TrackingDataConfig(num_batches=1, validation_files=(1,)),
+        tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.25),
         num_workers=4,
         measurement_files=[f"file{i}.parquet" for i in range(3)],
         tracking_plan=_DEFAULT_TRACKING_PLAN,
-        shuffle_turns=lambda turns: None,
+        settings=settings,
     )
     data_manager.tracks = dict.fromkeys(range(3))
     data_manager.available_turns = [t for turns in file_turns for t in turns]
     data_manager.bunch_turns_by_file = _single_bunch_by_file(*file_turns)
     data_manager.file_map = {t: i for i, turns in enumerate(file_turns) for t in turns}
+    return data_manager
+
+
+def test_prepare_turn_batches_holds_out_whole_files() -> None:
+    """A held-out file is validation data: all of it, and none of it trains."""
+    data_manager = _three_file_manager([0, 0, 1])
 
     data_manager.prepare_turn_batches(workers_per_batch=1)
 
     training_turns = _batch_turn_set(data_manager.turn_batches)
     validation_turns = _batch_turn_set(data_manager.validation_turn_batches)
-    assert {data_manager.file_map[t] for t in validation_turns} == {1}
-    assert {data_manager.file_map[t] for t in training_turns} == {0, 2}
-    assert len(validation_turns) == 40  # every available turn of file 1
-    assert len(data_manager.validation_turn_batches) == 1
+    assert {data_manager.file_map[t] for t in validation_turns} == {0}
+    assert {data_manager.file_map[t] for t in training_turns} == {1, 2}
+    assert len(validation_turns) == 40  # every available turn of file 0
     assert training_turns | validation_turns == set(data_manager.available_turns)
 
 
-def test_prepare_turn_batches_keeps_all_turns_when_too_little_to_hold_out() -> None:
-    """A file with too few post-boundary turns holds out none and keeps them all.
-
-    A 3-turn bunch loses its first and last turn to boundary filtering, leaving a
-    single available turn. ``round(0.25 * 1) == 0`` clamped to keep >=1 training
-    turn means nothing is held out: validation is empty, prepare_turn_batches does
-    not crash, and the lone training turn survives.
-    """
-    turns = [0, 1, 2]
-    data_manager = DataManager(
-        bpms_in_range=["BPM.1"],
-        all_bpms=["BPM.1"],
-        tracking_data=TrackingDataConfig(
-            num_batches=1, validation_fraction=0.25, data_fraction=1.0
-        ),
-        num_workers=1,
-        measurement_files=["file0.parquet"],
-        tracking_plan=_DEFAULT_TRACKING_PLAN,
-        shuffle_turns=lambda turns: None,
-    )
-    data_manager.tracks = {0: None}
-    data_manager.available_turns = list(turns)
-    data_manager.bunch_turns_by_file = _single_bunch_by_file(turns)
-    data_manager.file_map = dict.fromkeys(turns, 0)
+def test_prepare_turn_batches_has_no_validation_with_one_file_per_setting() -> None:
+    data_manager = _three_file_manager([0, 1, 2])
 
     data_manager.prepare_turn_batches(workers_per_batch=1)
 
-    assert data_manager.available_turns == [1]  # only the interior turn survives
     assert data_manager.validation_turn_batches == []
-    assert _batch_turn_set(data_manager.turn_batches) == {1}
+    assert _batch_turn_set(data_manager.turn_batches) == set(data_manager.available_turns)
 
 
 @pytest.mark.parametrize("bad_data_fraction", [0.0, -0.1, 1.5])
@@ -390,13 +296,13 @@ def test_load_track_data_requires_bunch_number_column(tmp_path) -> None:
         data_manager.load_track_data()
 
 
-def _shuffled_batches() -> tuple[list[list[int]], list[list[int]]]:
-    """Training and validation batches of 40 turns with the default turn shuffle."""
+def _shuffled_batches() -> list[list[int]]:
+    """Training batches of 40 turns with the default turn shuffle."""
     turns = list(range(40))
     data_manager = DataManager(
         bpms_in_range=["BPM.1"],
         all_bpms=["BPM.1"],
-        tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.25),
+        tracking_data=TrackingDataConfig(num_batches=1),
         num_workers=4,
         measurement_files=["file0.parquet"],
         tracking_plan=_DEFAULT_TRACKING_PLAN,
@@ -406,7 +312,7 @@ def _shuffled_batches() -> tuple[list[list[int]], list[list[int]]]:
     data_manager.bunch_turns_by_file = _single_bunch_by_file(turns)
     data_manager.file_map = dict.fromkeys(turns, 0)
     data_manager.prepare_turn_batches(workers_per_batch=1)
-    return data_manager.turn_batches, data_manager.validation_turn_batches
+    return data_manager.turn_batches
 
 
 def test_default_turn_shuffle_is_seeded_and_independent_of_global_random_state() -> None:
@@ -418,6 +324,6 @@ def test_default_turn_shuffle_is_seeded_and_independent_of_global_random_state()
 
     assert first == second
     # The turns are shuffled, not left in file order.
-    assert sorted(turn for batch in first[0] for turn in batch) != [
-        turn for batch in first[0] for turn in batch
+    assert sorted(turn for batch in first for turn in batch) != [
+        turn for batch in first for turn in batch
     ]

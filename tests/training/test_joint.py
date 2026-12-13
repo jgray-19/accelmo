@@ -18,9 +18,9 @@ from accelmo.joint import JointFitter, JointMember
 from accelmo.joint.fitter import _JointProblem
 from accelmo.poco import ClosedOrbitMeasurement, ClosedOrbitSeries, LevenbergMarquardtConfig
 from accelmo.tracking.fitter import tracking_lm_config
-
-from .test_closed_orbit_calibrated import _fitter, _series, seq_kv  # noqa: F401
-from .test_closed_orbit_machine_state import STATES, _orbit, _quad_globals, _truth
+from tests.support.calibrated_orbit import _fitter, _series
+from tests.support.closed_orbit import STATES, _orbit, _quad_globals, _truth
+from tests.support.multiturn import START_OFFSET, _build, kick_error
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -96,7 +96,7 @@ def _orbit_fitter(seq: Path, labels: list[str], **kwargs):
     )
 
 
-def test_one_closed_orbit_member_keeps_the_zero_mean_gain(seq_kv: Path) -> None:  # noqa: F811
+def test_one_closed_orbit_member_keeps_the_zero_mean_gain(seq_kv: Path) -> None:
     """Both vertical correctors kick 10% high: only the zero-mean y gain fixes their common scale."""
     truth = _truth(seq_kv, seed=8)
     labels = ("nominal", "both", "opposite", "focusing-up", "defocusing-down")
@@ -119,7 +119,7 @@ def test_one_closed_orbit_member_keeps_the_zero_mean_gain(seq_kv: Path) -> None:
     joint = result.values("poco")
     gains = list(alone.extra)
     np.testing.assert_allclose(
-        [joint[n] for n in gains], [alone.extra[n] for n in gains], rtol=0, atol=1e-5
+        [joint[n] for n in gains], [alone.extra[n] for n in gains], rtol=0, atol=1e-9
     )
     bpm_y = [joint[n] for n in gains if n.startswith("bpmgain.y.")]
     assert np.mean(bpm_y) == pytest.approx(0.0, abs=1e-6)
@@ -163,11 +163,6 @@ def test_closed_orbit_and_multiturn_members_together(
 ) -> None:
     """A multi-turn member with the start closure reproduces its own fit next to a closed-orbit one."""
     pytest.importorskip("xtrack_tools")
-    from tests.training.controller.test_controller_acd_multiturn import (
-        START_OFFSET,
-        _build,
-        kick_error,
-    )
 
     tracking, truth_starts = _build(
         tmp_path, seq_psb, loaded_psb_interface, track_backward=True, start_offset=START_OFFSET

@@ -16,9 +16,7 @@ Two families of fit are provided:
      - Entry points
    * - Tracking
      - Turn-by-turn BPM data tracked through the model
-     - :class:`~accelmo.tracking.fitter.ArcByArcFitter`,
-       :class:`~accelmo.tracking.fitter.ACDMarkerFitter`,
-       :class:`~accelmo.tracking.fitter.KickerFitter`
+     - :class:`~accelmo.tracking.fitter.TrackingFitter`
    * - Closed orbit
      - Closed orbit and phase advance, at one or more machine states
      - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`,

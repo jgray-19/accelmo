@@ -20,10 +20,13 @@ Primary Entry Points
    accelmo.config.WorkerRuntime
    accelmo.config.TrackingDataConfig
    accelmo.config.TrackingParameters
-   accelmo.tracking.fitter.ArcByArcFitter
-   accelmo.tracking.fitter.ACDMarkerFitter
-   accelmo.tracking.fitter.KickerFitter
-   accelmo.tracking.fitter.ACDMultiTurnFitter
+   accelmo.tracking.fitter.TrackingFitter
+   accelmo.tracking.plans.TrackingPlan
+   accelmo.tracking.plans.ArcByArcTrackingPlan
+   accelmo.tracking.plans.ACDArcByArcTrackingPlan
+   accelmo.tracking.plans.ACDTrackingPlan
+   accelmo.tracking.plans.KickerTrackingPlan
+   accelmo.tracking.plans.ACDMultiTurnTrackingPlan
    accelmo.tracking.fitter.FitterOptions
    accelmo.tracking.fitter.tracking_lm_config
    accelmo.tracking.config.models.MeasurementConfig
@@ -80,7 +83,6 @@ The engine protocols are specified in :doc:`backends`.
    accelmo.backend.xtrack.model
    accelmo.backend.xtrack.sequence
    accelmo.backend.xtrack.ac_kickers
-   accelmo.backend.xtrack.zero_field
 
 
 Closed-Orbit Fitting (POCO)
@@ -117,6 +119,7 @@ Tracking Fits
    accelmo.tracking.dispatch
    accelmo.tracking.dispatch.payloads
    accelmo.tracking.dispatch.setup
+   accelmo.tracking.dispatch.split
    accelmo.tracking.dispatch.turn_planner
    accelmo.tracking.uncertainty
    accelmo.tracking.ic_iteration

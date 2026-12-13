@@ -57,33 +57,33 @@ readings are compared.
    :header-rows: 1
    :widths: 21 22 29 28
 
-   * - Fitter
+   * - Plan
      - Start coordinates
      - Tracking
      - Readings compared
-   * - :class:`~accelmo.tracking.fitter.ArcByArcFitter`
+   * - :class:`~accelmo.tracking.plans.ArcByArcTrackingPlan`
      - Measured, at the first BPM of each range
-     - One turn, forward and backward over every ``bpm_start_points`` x ``bpm_end_points``
-       range
+     - One turn, forward and backward over the ranges between ``bpm_start_points`` and
+       ``bpm_end_points``
      - BPMs inside each range
-   * - :class:`~accelmo.tracking.fitter.ArcByArcFitter` with ``acd_excited=True``
+   * - :class:`~accelmo.tracking.plans.ACDArcByArcTrackingPlan`
      - Same
      - Same. A range that contains the AC dipole is tracked the other way round the ring
      - BPMs inside each range
-   * - :class:`~accelmo.tracking.fitter.ACDMarkerFitter`
+   * - :class:`~accelmo.tracking.plans.ACDTrackingPlan`
      - Measured, at the AC-dipole ``<acd>_before`` and ``<acd>_after`` marker rows
      - One turn, forward from ``after`` and backward from ``before``
      - All BPMs
-   * - :class:`~accelmo.tracking.fitter.KickerFitter`
+   * - :class:`~accelmo.tracking.plans.KickerTrackingPlan`
      - Measured, at the kicker marker rows
      - ``turns_per_track`` turns forward, one worker per file
      - All BPMs
-   * - :class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`
+   * - :class:`~accelmo.tracking.plans.ACDMultiTurnTrackingPlan`
      - Measured, at the before-marker every ``turns_per_track`` turns
      - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers
      - All BPMs, every turn
 
-Each fitter builds a tracking plan (``tracking/plans.py``) that fixes the ranges
+:class:`~accelmo.tracking.fitter.TrackingFitter` takes the plan (``tracking/plans.py``), which fixes the ranges
 and the markers. The step-by-step run of one fit is in :doc:`tracking_tour`.
 
 Measurement files
@@ -96,9 +96,9 @@ One parquet file per measurement, with the columns
 momentum offset ``machine_deltap``, ``first_bpm``). Columns, units and the machine state are
 described in :doc:`measurement_data`.
 
-* ``ACDMarkerFitter`` and ``ACDMultiTurnFitter`` need ``<acd>_before`` and ``<acd>_after``
+* ``ACDTrackingPlan`` and ``ACDMultiTurnTrackingPlan`` need ``<acd>_before`` and ``<acd>_after``
   rows.
-* ``KickerFitter`` needs ``x``, ``px``, ``y``, ``py`` at the kicker marker.
+* ``KickerTrackingPlan`` needs ``x``, ``px``, ``y``, ``py`` at the kicker marker.
 
 Tracking fit options
 ~~~~~~~~~~~~~~~~~~~~
@@ -130,19 +130,18 @@ The last three rows and ``optimise_momenta`` are :class:`~accelmo.config.Trackin
    * - ``zero_mean_gain_planes``, ``zero_mean_gain_sigma``
      - Planes (``"x"``, ``"y"``) whose mean BPM gain is held at 0 with a Gaussian prior of this
        width; needs ``bpm_gain_sigma``
-   * - ``equal_kicks``, ``equal_kick_sigma``, ``hold_kick_scale``
-     - ``"all"`` or ``"planes"``: holds the AC-kick amplitudes of every file (and plane) equal
-       to relative width ``equal_kick_sigma``, the phases free; ``hold_kick_scale`` also holds
-       each group's mean ``|v|^2`` at its start value. Needs nonzero start kicks
+   * - ``kick_groups``
+     - LM only: groups of file indices driven at one setting. Each group has one amplitude per
+       plane (``hackicker.amp_g<n>``, ``vackicker.amp_g<n>``) and every file its own drive phase
+       (``hackicker.phase_f<i>``, rad); files in no group keep free ``a`` and ``b``. Needs
+       nonzero start kicks
    * - ``held_knobs``
      - LM only: named parameters held at their start values with these absolute widths, to
        score held-out files at frozen optics
    * - ``validation_fraction``, ``data_fraction``
-     - Held-out and used fractions of the turns of each file
-   * - ``validation_files``
-     - Indices of whole measurement files held out as the validation set; replaces the
-       per-file split of ``validation_fraction``. The LM run log then records
-       ``validation_loss`` and ``train_data_loss`` at every accepted point
+     - Fraction of each setting's files held out for validation (the LM run log then records
+       ``validation_loss`` and ``train_data_loss``) and used fraction of each training file's
+       turns
 
 POCO fitters
 ------------
@@ -167,8 +166,8 @@ Levenberg-Marquardt.
      - Same
      - BPM gains and corrector kick gains, with Gaussian priors ``sigma_bpm`` and
        ``sigma_corrector``. ``zero_mean_gain_planes`` holds the mean BPM gain of a plane at 0
-       and ``zero_mean_roll`` the mean BPM roll (hard constraints; a warning is logged at every
-       fit)
+       and ``zero_mean_roll`` the mean BPM roll (priors of width ``ZERO_MEAN_SIGMA``; the gain
+       planes log a warning at every fit)
 
 ``machine_state`` is a set of fixed MAD globals (quadrupole strengths, corrector kicks, tune
 knobs). Planes listed in ``absolute_planes`` are fitted as absolute orbits; the other planes

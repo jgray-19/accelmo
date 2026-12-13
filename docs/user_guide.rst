@@ -41,31 +41,34 @@ epochs the fit stopped).
 Fitters
 ~~~~~~~
 
+:class:`~accelmo.tracking.fitter.TrackingFitter` takes a tracking plan as its first argument.
+
 .. list-table::
    :header-rows: 1
    :widths: 22 30 48
 
-   * - Fitter
+   * - Plan
      - Initial conditions
      - Tracking
-   * - :class:`~accelmo.tracking.fitter.ArcByArcFitter`
+   * - :class:`~accelmo.tracking.plans.ArcByArcTrackingPlan`,
+       :class:`~accelmo.tracking.plans.ACDArcByArcTrackingPlan`
      - BPM at the start of each range
-     - Forward and backward over the ``bpm_start_points`` x ``bpm_end_points`` ranges.
-       Set ``acd_excited=True`` for AC-dipole data.
-   * - :class:`~accelmo.tracking.fitter.ACDMarkerFitter`
+     - Forward and backward over the ranges between ``bpm_start_points`` and ``bpm_end_points``.
+       Use ``ACDArcByArcTrackingPlan`` for AC-dipole data.
+   * - :class:`~accelmo.tracking.plans.ACDTrackingPlan`
      - AC-dipole ``before``/``after`` markers
      - Bidirectional; the whole ring is observed.
-   * - :class:`~accelmo.tracking.fitter.KickerFitter`
+   * - :class:`~accelmo.tracking.plans.KickerTrackingPlan`
      - Kicker marker
      - One worker, forward only, ``turns_per_track`` turns.
-   * - :class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`
+   * - :class:`~accelmo.tracking.plans.ACDMultiTurnTrackingPlan`
      - Before-marker, every ``turns_per_track`` turns
      - Back-to-back ``turns_per_track``-turn tracks through the model AC kickers; optionally also backward, with the start closure.
 
 All fit families, the knob families of each machine and the solvers are listed in
 :doc:`fit_families`.
 
-``KickerFitter`` also takes the ``kicker_name`` and ``turns_per_track``.
+``KickerTrackingPlan`` takes the ``kicker_name`` and ``turns_per_track``.
 The measurement data must contain ``x``, ``px``, ``y`` and ``py`` at the kicker
 marker, and the sequence must contain the kicker element.
 
@@ -80,15 +83,17 @@ Example
    from accelmo.fitting.config import OutputConfig, SequenceConfig
    from accelmo.machine.accelerators import LHC
    from accelmo.tracking import (
-       ArcByArcFitter,
+       ArcByArcTrackingPlan,
        FitterOptions,
        MeasurementConfig,
        MeasurementDetails,
+       TrackingFitter,
    )
 
    accelerator = LHC(beam=1, sequence_file="lhcb1.seq", errors={"quad": {"k1"}})
 
-   fitter = ArcByArcFitter(
+   fitter = TrackingFitter(
+       ArcByArcTrackingPlan(["BPM.12R1.B1"], ["BPM.20R1.B1"]),
        accelerator=accelerator,
        solver=OptimiserConfig(
            max_epochs=200,
@@ -103,15 +108,14 @@ Example
        measurement_config=MeasurementConfig(
            {Path("measurement.parquet"): MeasurementDetails()}
        ),
-       bpm_start_points=["BPM.12R1.B1"],
-       bpm_end_points=["BPM.20R1.B1"],
        options=FitterOptions(output_config=OutputConfig(write_run_log=False)),
    )
    result = fitter.run()
    print(result.knobs, result.uncertainties, result.diagnostics.reason)
 
-``num_workers`` must give at least one worker per file with training turns (one batch per file);
-a smaller value raises ``ValueError`` instead of adding workers.
+``num_workers`` is the most workers computing at once; it defaults to, and is clipped at, the
+machine limit (CPUs or open files). A fit with more workers than that (at least one per file
+and range) runs them in turns. All of them stay in memory.
 
 FitterOptions
 ~~~~~~~~~~~~~
@@ -132,14 +136,16 @@ FitterOptions
     Epoch-end hook that returns refreshed start coordinates for every worker, or
     ``None`` to keep them.
 ``loss_callback``
-    Called each epoch with the loss values.
+    Called each epoch (LM: each accepted iteration) with the losses per weighted point.
 
 Validation
 ~~~~~~~~~~
 
-``TrackingDataConfig.validation_fraction`` (default 0.1) holds out a disjoint set of turns
-per file. These are never used for training, so the validation loss is out-of-sample.
-``data_fraction`` is applied to the remaining training turns.
+``TrackingDataConfig.validation_fraction`` (default 0.1) holds out that fraction of the
+measurement files (shots) of each machine setting (momentum offset, machine state, b2 errors),
+taking the first ones in the order given. A setting with several files holds out at least one
+and trains at least one; a setting with one file has no validation. ``data_fraction`` is
+applied to the training turns. Kicker and multi-turn ACD fits have no validation.
 
 Closed-twiss fits
 -----------------

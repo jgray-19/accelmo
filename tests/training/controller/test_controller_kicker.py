@@ -10,20 +10,14 @@ import numpy as np
 import pytest
 
 from accelmo.config import TrackingParameters
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import FitterOptions, KickerFitter, tracking_lm_config
-from tests.training.controller_test_utils import (
-    LM_TEST_ITERATIONS,
-    QUAD_RUNTIME,
-    QUAD_TRACKING_DATA,
-    UNIT_LOSS,
-    _generate_kicker_track,
-    evaluate_controller_worker_loss,
-    relative_truth_errors,
-)
+from accelmo.tracking.fitter import TrackingFitter, tracking_lm_config
+from accelmo.tracking.plans import KickerTrackingPlan
+from tests.support.evaluation import evaluate_controller_worker_loss, relative_truth_errors
+from tests.support.fitters import make_fitter
+from tests.support.settings import LM_TEST_ITERATIONS, QUAD_RUNTIME, QUAD_TRACKING_DATA, UNIT_LOSS
+from tests.support.tracks import _generate_kicker_track
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -42,7 +36,7 @@ def _build_kicker_controller(
     flattop_turns: int = 10,
     optimise_momenta: bool = False,
     **parameters: object,
-) -> tuple[KickerFitter, dict[str, float]]:
+) -> tuple[TrackingFitter, dict[str, float]]:
     magnet_range = "$start/$end"
     off_magnet_path = tmp_path / "track_kicker_off_magnet.parquet"
 
@@ -55,7 +49,8 @@ def _build_kicker_controller(
     )
     optimiser_config = tracking_lm_config(LM_TEST_ITERATIONS)
 
-    ctrl = KickerFitter(
+    ctrl = make_fitter(
+        KickerTrackingPlan(kicker_name, flattop_turns),
         PSB(
             ring=3,
             kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
@@ -63,23 +58,15 @@ def _build_kicker_controller(
             errors={"quad": {"k1"}},
             dipole_fshift=False,
         ),
-        optimiser_config,
-        QUAD_RUNTIME,
-        replace(QUAD_TRACKING_DATA, optimise_momenta=optimise_momenta),
-        SequenceConfig(magnet_range=magnet_range),
-        single_measurement_config(
-            off_magnet_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
-        ),
-        kicker_name,
-        flattop_turns,
-        options=FitterOptions(
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "engine_logfile_kicker.log",
-                write_run_log=False,
-            ),
-            true_strengths=magnet_strengths.copy(),
-            parameters=TrackingParameters(**parameters),
-        ),
+        off_magnet_path,
+        log=tmp_path / "engine_logfile_kicker.log",
+        solver=optimiser_config,
+        machine_state=merge_machine_states(corrector_file, tune_knobs),
+        runtime=QUAD_RUNTIME,
+        tracking_data=replace(QUAD_TRACKING_DATA, optimise_momenta=optimise_momenta),
+        magnet_range=magnet_range,
+        true_strengths=magnet_strengths.copy(),
+        parameters=TrackingParameters(**parameters),
     )
     return ctrl, magnet_strengths.copy()
 

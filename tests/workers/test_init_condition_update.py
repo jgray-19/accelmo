@@ -306,7 +306,7 @@ def test_send_init_condition_updates_also_updates_validation_workers() -> None:
 
 
 def test_initial_conditions_hook_pushes_the_callbacks_coordinates() -> None:
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     pushed: list[np.ndarray] = []
     new_coords = np.zeros((5, 4))
@@ -320,7 +320,7 @@ def test_initial_conditions_hook_pushes_the_callbacks_coordinates() -> None:
 
 
 def test_initial_conditions_hook_pushes_nothing_when_the_callback_returns_none() -> None:
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     pushed: list[np.ndarray] = []
     hook = initial_conditions_hook(lambda knobs, best: None, {}, pushed.append)
@@ -330,7 +330,7 @@ def test_initial_conditions_hook_pushes_nothing_when_the_callback_returns_none()
 
 
 def test_initial_conditions_hook_reports_step_and_drift() -> None:
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     coords = iter([np.zeros((2, 4)), np.ones((2, 4)), np.full((2, 4), 3.0)])
     hook = initial_conditions_hook(lambda knobs, best: next(coords), {}, lambda _: None)
@@ -348,7 +348,7 @@ def test_initial_conditions_hook_includes_non_optimised_strengths() -> None:
     in ``MachineSetup.initial_model_values``. A callback that rebuilds a model from
     the knobs it is handed would otherwise fall back to the bare model defaults.
     """
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     seen: list[dict[str, float]] = []
 
@@ -365,7 +365,7 @@ def test_initial_conditions_hook_includes_non_optimised_strengths() -> None:
 
 def test_initial_conditions_hook_keeps_empty_best_knobs_empty() -> None:
     """An empty ``best_knobs`` must stay empty so callbacks can skip early epochs."""
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     seen: list[dict[str, float]] = []
     hook = initial_conditions_hook(
@@ -377,7 +377,7 @@ def test_initial_conditions_hook_keeps_empty_best_knobs_empty() -> None:
 
 
 def test_initial_conditions_hook_passes_best_gains_but_not_current_gains() -> None:
-    from accelmo.tracking.fitter import initial_conditions_hook
+    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
 
     seen = []
 

@@ -8,7 +8,7 @@ from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.fitting.setup import MachineSetup
 from accelmo.machine.accelerators import LHC
 from accelmo.tracking.config.models import MeasurementConfig, MeasurementDetails
-from accelmo.tracking.plans import TrackingPlan
+from accelmo.tracking.plans import ArcByArcTrackingPlan
 from accelmo.tracking.ranges import resolve_bpm_ranges
 
 START, END = "BPM.9R1.B1", "BPM.9L2.B1"
@@ -83,7 +83,7 @@ def test_bpm_points_are_filtered_and_the_fixed_window_set(lhc) -> None:
     )
     try:
         ranges = resolve_bpm_ranges(
-            setup, TrackingPlan(), [START, "BPM.10R1.B1", "BPM.9L1.B1"], [END], use_fixed_bpm=True
+            setup, ArcByArcTrackingPlan([START, "BPM.10R1.B1", "BPM.9L1.B1"], [END])
         )
         # The bad BPM and the one outside the range are dropped.
         assert ranges.start_bpms == [START]

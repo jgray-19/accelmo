@@ -10,7 +10,7 @@ Two families of fit are provided:
 
 | Fit | Data | Entry points |
 |---|---|---|
-| Tracking | Turn-by-turn BPM data, tracked through the model | `ArcByArcFitter`, `ACDMarkerFitter`, `KickerFitter` |
+| Tracking | Turn-by-turn BPM data, tracked through the model | `TrackingFitter` with a tracking plan |
 | Closed orbit | Closed orbit and phase advance, at one or more machine states | `ClosedOrbitFitter`, `CalibratedClosedOrbitFitter` |
 | Closed twiss | Closed orbit, phase advance, beta and dispersion | `ClosedOrbitFitter` with `closed_twiss_series` |
 
@@ -70,15 +70,17 @@ from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import LHC
 from accelmo.tracking import (
-    ArcByArcFitter,
+    ArcByArcTrackingPlan,
     FitterOptions,
     MeasurementConfig,
     MeasurementDetails,
+    TrackingFitter,
 )
 
 accelerator = LHC(beam=1, sequence_file="lhcb1.seq", errors={"quad": {"k1"}})
 
-fitter = ArcByArcFitter(
+fitter = TrackingFitter(
+    ArcByArcTrackingPlan(["BPM.12R1.B1"], ["BPM.20R1.B1"]),
     accelerator=accelerator,
     solver=OptimiserConfig(
         max_epochs=200,
@@ -91,8 +93,6 @@ fitter = ArcByArcFitter(
     tracking_data=TrackingDataConfig(num_batches=4),
     sequence_config=SequenceConfig(magnet_range="$start/$end"),
     measurement_config=MeasurementConfig({Path("measurement.parquet"): MeasurementDetails()}),
-    bpm_start_points=["BPM.12R1.B1"],
-    bpm_end_points=["BPM.20R1.B1"],
     options=FitterOptions(output_config=OutputConfig(write_run_log=False)),
 )
 result = fitter.run()
@@ -103,14 +103,15 @@ Further examples are in `tests/training/`, which exercise each fitter end to end
 
 ### Tracking modes
 
-| Class | Initial conditions | Tracking |
-|---|---|---|
-| `ArcByArcFitter` | BPM at the start of each range | Forward and backward over the configured BPM ranges |
-| `ACDMarkerFitter` | AC-dipole `before`/`after` markers | Bidirectional, whole ring observed |
-| `KickerFitter` | Kicker marker | Single worker, forward only, `turns_per_track` turns |
+`TrackingFitter` takes a plan from `accelmo.tracking` as its first argument:
 
-`KickerFitter` additionally takes the `kicker_name` and `turns_per_track`.
-The measurement data must contain `x`, `px`, `y`, `py` at the kicker marker, and the
+| Plan | Initial conditions | Tracking |
+|---|---|---|
+| `ArcByArcTrackingPlan(starts, ends)`, `ACDArcByArcTrackingPlan(acd_name, starts, ends)` | BPM at the start of each range | Forward and backward over the configured BPM ranges |
+| `ACDTrackingPlan(acd_name)` | AC-dipole `before`/`after` markers | Bidirectional, whole ring observed |
+| `KickerTrackingPlan(kicker_name, turns_per_track)` | Kicker marker | Single worker, forward only, `turns_per_track` turns |
+
+For the kicker plan, the measurement data must contain `x`, `px`, `y`, `py` at the kicker marker, and the
 sequence must include the kicker element.
 
 ### Closed-twiss fits

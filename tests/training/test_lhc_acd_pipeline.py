@@ -1,7 +1,7 @@
-"""LHC ACD marker pipeline: xsuite truth tracking -> ACDMarkerFitter -> worker loss.
+"""LHC ACD marker pipeline: xsuite truth tracking -> TrackingFitter -> worker loss.
 
 Exact (noise-free) xsuite AC-dipole data on real LHC beam 1 with injected quadrupole errors
-is fed straight to ``ACDMarkerFitter``. The MAD-NG workers must reproduce it at the truth
+is fed straight to a ``TrackingFitter`` with an ``ACDTrackingPlan``. The MAD-NG workers must reproduce it at the truth
 strengths and not at the nominal ones.
 
 pytest /afs/cern.ch/work/j/jmgray/private/sgd-magnet-tuner/tests/training/test_lhc_acd_pipeline.py
@@ -20,11 +20,13 @@ from xtrack_tools.monitors import process_tracking_data
 
 from accelmo.backend.madng import MadInterface
 from accelmo.config import TrackingDataConfig, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import LHC
 from accelmo.tracking.config.models import MeasurementConfig, MeasurementDetails
-from accelmo.tracking.fitter import ACDMarkerFitter, FitterOptions, tracking_lm_config
-from tests.training.controller_test_utils import LM_TEST_ITERATIONS, evaluate_controller_worker_loss
+from accelmo.tracking.fitter import tracking_lm_config
+from accelmo.tracking.plans import ACDTrackingPlan
+from tests.support.evaluation import evaluate_controller_worker_loss
+from tests.support.fitters import make_fitter
+from tests.support.settings import LM_TEST_ITERATIONS
 from tests.training.helpers import TRACK_COLUMNS
 
 if TYPE_CHECKING:
@@ -130,22 +132,18 @@ def test_worker_loss_prefers_the_true_quadrupole_strengths(
     tmp_path: Path, seq_b1: Path, lhc_acd_track
 ) -> None:
     path, truth = lhc_acd_track
-    fitter = ACDMarkerFitter(
-        accelerator=_accelerator(seq_b1),
+    accelerator = _accelerator(seq_b1)
+    fitter = make_fitter(
+        ACDTrackingPlan(accelerator.ac_dipole_name),
+        accelerator,
+        MeasurementConfig({path: MeasurementDetails(machine_deltap=0.0)}),
+        log=tmp_path / "acd_mad.log",
         solver=tracking_lm_config(LM_TEST_ITERATIONS),
         runtime=WorkerRuntime(num_workers=NUM_WORKERS),
         tracking_data=TrackingDataConfig(num_batches=2),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        measurement_config=MeasurementConfig({path: MeasurementDetails(machine_deltap=0.0)}),
-        options=FitterOptions(
-            initial_knob_strengths={},
-            true_strengths=truth,
-            output_config=OutputConfig(
-                write_run_log=False,
-                include_uncertainty=False,
-                engine_logfile=tmp_path / "acd_mad.log",
-            ),
-        ),
+        include_uncertainty=False,
+        initial_knob_strengths={},
+        true_strengths=truth,
     )
 
     # Errors are injected only into the fitted family, so every true strength is a fit knob.

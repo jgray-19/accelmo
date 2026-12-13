@@ -1,10 +1,9 @@
 Tracking Fit Tour
 =================
 
-A tour of :class:`~accelmo.tracking.fitter.ArcByArcFitter`,
-:class:`~accelmo.tracking.fitter.ACDMarkerFitter` and
-:class:`~accelmo.tracking.fitter.ACDMultiTurnFitter`: what each part of the code does, in the
-order it runs. The other fitters differ only in where the particles start and which
+A tour of :class:`~accelmo.tracking.fitter.TrackingFitter` with its arc, single-turn and
+multi-turn AC-dipole plans: what each part of the code does, in the
+order it runs. The other plans differ only in where the particles start and which
 readings are compared (:doc:`fit_families`). Other model backends are described in
 :doc:`backends`. Underlined words are defined in the :ref:`tour-glossary` at the bottom
 of the page.
@@ -98,14 +97,14 @@ how long.
 
    </div></div>
 
-**Left, arc fitter** (``ArcByArcFitter``): tracks every start BPM to every end BPM, forward
-(teal) and backward (orange), for one turn. With ``acd_excited=True``, a range containing the
+**Left, arc plan** (``ArcByArcTrackingPlan``): tracks every start BPM to every end BPM, forward
+(teal) and backward (orange), for one turn. With ``ACDArcByArcTrackingPlan``, a range containing the
 :term:`AC dipole` is tracked round the other side of the ring (dashed).
 
-**Middle, single-turn fitter** (``ACDMarkerFitter``): two tracks of one turn round the whole
+**Middle, single-turn plan** (``ACDTrackingPlan``): two tracks of one turn round the whole
 ring: forward from ``<acd>_after``, backward from ``<acd>_before``.
 
-**Right, multi-turn fitter** (``ACDMultiTurnFitter``): forward from ``<acd>_before``, for
+**Right, multi-turn plan** (``ACDMultiTurnTrackingPlan``): forward from ``<acd>_before``, for
 ``turns_per_track`` turns through the model AC kickers. Each file is cut into back-to-back
 windows, each starting at the measured marker state. With ``track_backward`` every window is
 also tracked backward from ``<acd>_after`` and the two fitted starts are tied by the start
@@ -119,12 +118,8 @@ closure (needs ``fit_start_coords``).
      - Arc
      - Single-turn
      - Multi-turn
-   * - Fitter class
-     - ``ArcByArcFitter``
-     - ``ACDMarkerFitter``
-     - ``ACDMultiTurnFitter``
    * - :term:`Plan <plan>` class
-     - ``TrackingPlan`` or ``ACDArcByArcTrackingPlan``
+     - ``ArcByArcTrackingPlan`` or ``ACDArcByArcTrackingPlan``
      - ``ACDTrackingPlan``
      - ``ACDMultiTurnTrackingPlan``
    * - AC dipole in the model
@@ -149,7 +144,7 @@ The plans live in ``tracking/plans.py``.
 Trace one fit
 -------------
 
-From ``fitter = ArcByArcFitter(...)`` to ``fitter.run()``. Paths are relative to
+From ``fitter = TrackingFitter(ArcByArcTrackingPlan(...), ...)`` to ``fitter.run()``. Paths are relative to
 ``src/accelmo/``.
 
 1. Construction (main process)
@@ -163,8 +158,8 @@ From ``fitter = ArcByArcFitter(...)`` to ``fitter.run()``. Paths are relative to
      - Code
      - What it does
    * - Pick the plan
-     - ``tracking/fitter.py``
-     - The fitter calls its setup function, which returns the :term:`plan`.
+     - ``tracking/plans.py``
+     - The caller builds the :term:`plan` and passes it to the fitter.
    * - Load the model
      - ``fitting/setup.py``
      - ``MachineSetup`` loads the machine in :term:`MAD-NG` and reads the knob names,

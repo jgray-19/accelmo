@@ -8,18 +8,21 @@ import pytest
 
 from accelmo.config import OptimiserConfig, TrackingDataConfig, TrackingParameters, WorkerRuntime
 from accelmo.machine.accelerators import PSB
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions
+from accelmo.tracking.fitter import FitterOptions, TrackingFitter
 from accelmo.tracking.plans import (
     ACDArcByArcTrackingPlan,
     ACDMultiTurnTrackingPlan,
     ACDTrackingPlan,
+    ArcByArcTrackingPlan,
     KickerTrackingPlan,
-    TrackingPlan,
 )
 from accelmo.tracking.ranges import BpmRanges
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+#: The points come from each test's BpmRanges; these are not read.
+ARC_PLAN = ArcByArcTrackingPlan(("start",), ("end",))
 
 RING = [f"BPM.{i}" for i in range(8)]
 
@@ -36,13 +39,13 @@ class TestACDArcByArcReroute:
     """``ACDArcByArcTrackingPlan`` must reroute ranges that straddle the exciter."""
 
     def _plan(self) -> ACDArcByArcTrackingPlan:
-        return ACDArcByArcTrackingPlan(acd_name="ACD")
+        return ACDArcByArcTrackingPlan("ACD", ("start",), ("end",))
 
     def _ctx(self, *, start_bpms: list[str], end_bpms: list[str]) -> BpmRanges:
         # The exciter markers sit adjacent between BPM.3 and BPM.4.
         all_bpms = [*RING[:4], "ACD_before", "ACD_after", *RING[4:]]
         return BpmRanges(
-            plan=TrackingPlan(),
+            plan=ARC_PLAN,
             start_bpms=start_bpms,
             end_bpms=end_bpms,
             all_bpms=all_bpms,
@@ -92,10 +95,10 @@ class TestACDArcByArcReroute:
 
 class TestPlainArcByArcPlan:
     def test_plain_arc_by_arc_ranges_are_untouched(self) -> None:
-        plan = TrackingPlan()
+        plan = ARC_PLAN
         all_bpms = RING
         ctx = BpmRanges(
-            plan=TrackingPlan(),
+            plan=ARC_PLAN,
             start_bpms=["BPM.2"],
             end_bpms=["BPM.5"],
             all_bpms=all_bpms,
@@ -124,7 +127,7 @@ class TestPlainArcByArcPlan:
         self, use_fixed_bpm: bool, start_bpms: list[str], end_bpms: list[str]
     ) -> None:
         ctx = BpmRanges(
-            plan=TrackingPlan(),
+            plan=ARC_PLAN,
             start_bpms=start_bpms,
             end_bpms=end_bpms,
             all_bpms=RING,
@@ -134,14 +137,14 @@ class TestPlainArcByArcPlan:
         )
 
         with pytest.raises(ValueError, match="same BPM"):
-            TrackingPlan().build_range_specs(ctx)
+            ARC_PLAN.build_range_specs(ctx)
 
 
 class TestModeConfiguration:
     """Each plan fixes the tracking-data entries and start points its mode needs."""
 
     def test_arc_ranges_are_single_turn(self) -> None:
-        for plan in (TrackingPlan(), ACDArcByArcTrackingPlan(acd_name="ACD")):
+        for plan in (ARC_PLAN, ACDArcByArcTrackingPlan("ACD", ("start",), ("end",))):
             assert plan.configure(BASE_TRACKING_DATA) == BASE_TRACKING_DATA
             assert plan.turns_per_track == 1
             assert plan.start_points == ()
@@ -184,11 +187,11 @@ class TestModeConfiguration:
     ("starts", "ends", "missing"),
     [([], ["BPM.1"], "bpm_start_points"), (["BPM.1"], [], "bpm_end_points")],
 )
-def test_arc_by_arc_fitter_requires_start_and_end_points(
+def test_arc_by_arc_plan_requires_start_and_end_points(
     starts: list[str], ends: list[str], missing: str
 ) -> None:
     with pytest.raises(ValueError, match=missing):
-        ArcByArcFitter(None, None, WorkerRuntime(2), BASE_TRACKING_DATA, None, None, starts, ends)
+        ArcByArcTrackingPlan(starts, ends)
 
 
 @pytest.mark.parametrize(
@@ -203,14 +206,16 @@ def test_lm_only_parameters_refuse_the_sgd_solver(parameters: TrackingParameters
         max_epochs=1, warmup_epochs=0, warmup_lr_start=1e-6, max_lr=1e-6, min_lr=1e-6
     )
     with pytest.raises(ValueError, match="need the LM solver"):
-        ArcByArcFitter(
-            None,
-            sgd,
-            WorkerRuntime(2),
-            BASE_TRACKING_DATA,
-            None,
-            None,
-            ["BPM.1"],
-            ["BPM.2"],
+        TrackingFitter(
+            ArcByArcTrackingPlan(
+                ["BPM.1"],
+                ["BPM.2"],
+            ),
+            accelerator=None,
+            solver=sgd,
+            runtime=WorkerRuntime(2),
+            tracking_data=BASE_TRACKING_DATA,
+            sequence_config=None,
+            measurement_config=None,
             options=FitterOptions(parameters=parameters),
         )

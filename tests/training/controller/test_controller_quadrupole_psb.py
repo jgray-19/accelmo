@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import math
 from typing import TYPE_CHECKING
@@ -11,100 +10,25 @@ import psutil
 import pytest
 
 from accelmo.backend.madng.session import MadInterface
-from accelmo.config import OptimiserConfig, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
-from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions, tracking_lm_config
+from accelmo.tracking.fitter import tracking_lm_config
 from accelmo.tracking.lm_problem import TrackingLMProblem
-from tests.training.controller_test_utils import (
-    LM_TEST_ITERATIONS,
-    QUAD_TRACKING_DATA,
-    _generate_nonoise_track,
-    evaluate_controller_worker_loss,
-    relative_truth_errors,
+from tests.support.arc_psb import (
+    _build_psb_arc_quad_controller,
 )
+from tests.support.evaluation import evaluate_controller_worker_loss, relative_truth_errors
+from tests.support.settings import LM_TEST_ITERATIONS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
-    from accelmo.tracking.fitter import InitialConditionsCallback
 
-
-PSB_TARGET_QX = 0.17
-PSB_TARGET_QY = 0.225
-PSB_TRACK_BPM_PATTERN = r"br3\.bpm.*"
-PSB_BPM_START_POINTS = ["BR3.BPM1L3", "BR3.BPM5L3", "BR3.BPM9L3"]
-PSB_BPM_END_POINTS = ["BR3.BPM13L3", "BR3.BPM15L3", "BR3.BPM16L3"]
 pytestmark = pytest.mark.serial
 
-ADAM_CONFIG = OptimiserConfig(
-    max_epochs=300,
-    warmup_epochs=40,
-    warmup_lr_start=1e-6,
-    max_lr=3e-4,
-    min_lr=3e-4,
-    optimiser_type="adam",
-)
 # Their kicks never reach an observation point in this measurement layout.
 UNOBSERVABLE = {"BR.QFO11.dk1l", "BR.QDE16.dk1l", "BR.QFO162.dk1l"}
 # measured 2026-11-12: rel error = rel improvement = 1.2e-5
 MAX_REL_ERROR = 5e-5
-
-
-def _build_psb_arc_quad_controller(
-    *,
-    tmp_path: Path,
-    seq_psb: Path,
-    loaded_psb_interface: MadInterface,
-    flattop_turns: int = 64,
-    optimiser_config: OptimiserConfig | LevenbergMarquardtConfig = ADAM_CONFIG,
-    num_batches: int = 1,
-    initial_conditions_callback: InitialConditionsCallback | None = None,
-) -> tuple[ArcByArcFitter, dict[str, float]]:
-    """Build a PSB ring-3 arc-by-arc quadrupole fitter and its true strengths."""
-    off_magnet_path = tmp_path / "track_off_magnet_psb.parquet"
-    corrector_file, magnet_strengths, tune_knobs = _generate_nonoise_track(
-        loaded_psb_interface,
-        flattop_turns,
-        off_magnet_path,
-        0.0,
-        perturb_quads=True,
-        bpm_pattern=PSB_TRACK_BPM_PATTERN,
-        apply_orbit_correction=False,
-        target_qx=PSB_TARGET_QX,
-        target_qy=PSB_TARGET_QY,
-    )
-    ctrl = ArcByArcFitter(
-        PSB(
-            ring=3,
-            kinetic_energy=loaded_psb_interface.accelerator.kinetic_energy,
-            sequence_file=seq_psb,
-            errors={"quad": {"k1"}},
-            dipole_fshift=False,
-        ),
-        optimiser_config,
-        WorkerRuntime(num_workers=4),
-        dataclasses.replace(QUAD_TRACKING_DATA, num_batches=num_batches),
-        SequenceConfig("$start/$end"),
-        single_measurement_config(
-            off_magnet_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
-        ),
-        bpm_start_points=PSB_BPM_START_POINTS,
-        bpm_end_points=PSB_BPM_END_POINTS,
-        options=FitterOptions(
-            output_config=OutputConfig(
-                engine_logfile=tmp_path / "controller_quad_opt_psb.log",
-                write_run_log=False,
-            ),
-            true_strengths=magnet_strengths,
-            initial_conditions_callback=initial_conditions_callback,
-            debug=False,
-        ),
-    )
-    return ctrl, magnet_strengths
 
 
 def test_controller_quad_psb_validation_loss_is_real_out_of_sample(
@@ -114,9 +38,9 @@ def test_controller_quad_psb_validation_loss_is_real_out_of_sample(
 ) -> None:
     """Arc-by-arc PSB fit yields a genuine held-out validation loss (not None).
 
-    The arc-by-arc plan enables validation, so DataManager reserves a disjoint
-    set of turns. TrackingSession.validation_loss evaluates the validation workers, which
-    track ONLY those held-out turns, and must return a real number. Because the
+    The arc-by-arc plan enables validation, so DataManager holds out one of the two
+    shots. TrackingSession.validation_loss evaluates the validation workers, which
+    track ONLY its turns, and must return a real number. Because the
     held-out turns are noise-free samples of the same machine, the out-of-sample
     loss must strongly prefer the true quadrupole strengths over the perturbed
     initial guess.
@@ -125,6 +49,8 @@ def test_controller_quad_psb_validation_loss_is_real_out_of_sample(
         tmp_path=tmp_path,
         seq_psb=seq_psb,
         loaded_psb_interface=loaded_psb_interface,
+        shots=2,
+        validation_fraction=0.5,
     )
     assert ctrl.tracking_plan.enable_validation
     # Turns were genuinely held out, disjoint from every training batch.

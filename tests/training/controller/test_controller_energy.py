@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from accelmo.tracking.fitter import tracking_lm_config
-from tests.training.controller_test_utils import (
+from tests.support.energy import (
     DPP_VALUE,
-    LM_TEST_ITERATIONS,
     _build_energy_optimisation_case,
     _make_tracking_data_energy,
     _run_energy_optimisation_case,
-    evaluate_controller_worker_losses,
 )
+from tests.support.evaluation import evaluate_controller_worker_losses
+from tests.support.settings import LM_TEST_ITERATIONS
 
 if TYPE_CHECKING:
     from pathlib import Path

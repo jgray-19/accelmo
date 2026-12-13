@@ -1,56 +1,38 @@
-"""Turn planning raises when the worker cap cannot give every file a batch."""
+"""One batch per file at least, otherwise as many as keep ``num_workers`` busy."""
 
 from __future__ import annotations
 
 import pytest
 
-from accelmo.config import TrackingDataConfig
-from accelmo.tracking.dispatch.turn_planner import WorkerTurnPlanner
+from accelmo.tracking.dispatch.turn_planner import plan_turn_batches
 
 
-class _Plan:
-    """A tracking plan with one batch per group of workers."""
-
-    one_start_per_worker = False
-
-
-def _plan(num_workers: int, num_files: int, turns_per_file: int = 50):
+def _plan(num_workers: int, turns_per_file: list[int]):
     file_map = {}
-    for f in range(num_files):
-        for t in range(turns_per_file):
-            file_map[f * turns_per_file + t] = f
-    planner = WorkerTurnPlanner(
-        _Plan(),
-        TrackingDataConfig(num_batches=1),
-        num_workers,
+    for file_idx, count in enumerate(turns_per_file):
+        start = len(file_map)
+        file_map |= dict.fromkeys(range(start, start + count), file_idx)
+    batches = plan_turn_batches(
+        list(file_map),
+        file_map,
+        num_workers=num_workers,
+        workers_per_batch=2,  # ACD markers: forward + backward
+        num_batches=1,
         shuffle_turns=lambda _turns: None,
     )
-    batches = planner.build_turn_batches(
-        available_turns=list(file_map),
-        file_map=file_map,
-        num_files=num_files,
-        workers_per_batch=2,  # ACD markers: forward + backward
-    )
-    trained = {file_map[batch[0]] for batch in batches}
-    return batches, trained
+    assert sorted(t for batch in batches for t in batch) == list(file_map)
+    assert all(len({file_map[t] for t in batch}) == 1 for batch in batches)
+    return [file_map[batch[0]] for batch in batches]
 
 
-def test_worker_cap_below_file_count_raises():
-    # 15 files at 2 workers per batch need 30 workers.
-    with pytest.raises(ValueError, match="need num_workers >= 30"):
-        _plan(num_workers=8, num_files=15)
+@pytest.mark.parametrize("num_workers", [1, 8, 59, 60])
+def test_every_file_gets_a_batch_whatever_the_worker_cap(num_workers):
+    assert _plan(num_workers, [50] * 30) == list(range(30))
 
 
-def test_worker_cap_boundary_is_one_batch_per_file():
-    with pytest.raises(ValueError, match="need num_workers >= 60"):
-        _plan(num_workers=59, num_files=30)
-    batches, trained = _plan(num_workers=60, num_files=30)
-    assert trained == set(range(30))
-    assert len(batches) == 30
-    assert sum(len(b) for b in batches) == 30 * 50
+def test_spare_workers_split_files_into_more_batches():
+    assert len(_plan(60, [50] * 10)) == 30
 
 
-def test_worker_cap_above_file_count_is_unchanged():
-    batches, trained = _plan(num_workers=60, num_files=10)
-    assert trained == set(range(10))
-    assert len(batches) == 30
+def test_a_short_file_still_gets_its_own_batch():
+    assert _plan(4, [100, 5]) == [0, 1]

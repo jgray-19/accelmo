@@ -1,6 +1,4 @@
-"""
-Shared utilities for controller integration tests.
-"""
+"""Synthetic turn-by-turn data: xsuite tracks of a perturbed model."""
 
 from __future__ import annotations
 
@@ -12,7 +10,6 @@ import pandas as pd
 import pytest
 import xtrack as xt
 from pymadng_utils.io.utils import save_knobs
-from xtrack_tools.coordinates import create_initial_conditions
 from xtrack_tools.kicker import _insert_exciter_at, _knl_ksl
 from xtrack_tools.monitors import (
     get_monitor_names_at_pattern,
@@ -21,20 +18,21 @@ from xtrack_tools.monitors import (
 )
 from xtrack_tools.tracking import run_tracking, run_tracking_without_ac_dipole
 
-from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
-from accelmo.fitting.config import OutputConfig, SequenceConfig
-from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.config.helpers import single_measurement_config
-from accelmo.tracking.fitter import ArcByArcFitter, FitterOptions, TrackingFitter
 from tests.training.helpers import TRACK_COLUMNS, generate_xsuite_env_with_errors
 
-# Measurement noise assigned to the synthetic tracks' variance columns.
-#: Iterations of the tests' Levenberg-Marquardt tracking fits.
-LM_TEST_ITERATIONS = 30
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import xtrack as xt
+
+    from accelmo.backend.madng.session import MadInterface
+
+
 POSITION_STD_DEV = 1e-4
+
+
 MOMENTUM_STD_DEV = 3e-6
-#: Chi² per weighted point of a loss of 1 in units of the largest weight (1/σ_p², 4 observables).
-UNIT_LOSS = 1.0 / (4 * MOMENTUM_STD_DEV**2)
+
 
 KICKER_PATTERNS = (
     r"^mk",
@@ -90,14 +88,6 @@ def realign_kicker_turns(
 
     realigned = pd.concat(parts, ignore_index=True)
     return realigned.loc[(realigned["turn"] >= 1) & (realigned["turn"] <= logical_turns)].copy()
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    import xtrack as xt
-
-    from accelmo.backend.madng.session import MadInterface
 
 
 def _load_mad_twiss_for_tracking(
@@ -389,208 +379,3 @@ def _generate_kicker_track(
     tracking_df.to_parquet(destination, index=False)
 
     return corrector_file, magnet_strengths, tune_knobs, kicker_name.upper()
-
-
-DPP_VALUE = 1.25e-4
-FLATTOP_TURNS = 256
-
-
-ENERGY_RUNTIME = WorkerRuntime(num_workers=3)
-
-
-def _make_tracking_data_energy(optimise_momenta: bool = True) -> TrackingDataConfig:
-    return TrackingDataConfig(num_batches=2, optimise_momenta=optimise_momenta)
-
-
-def _build_energy_optimisation_case(
-    *,
-    tmp_path: Path,
-    loaded_interface: MadInterface,
-    tracking_data: TrackingDataConfig,
-    optimiser_config: OptimiserConfig,
-    bpm_start_points: list[str],
-    bpm_end_points: list[str],
-    magnet_range: str,
-    mad_log_name: str,
-    bpm_pattern: str = "bpm.*[^k]",
-    apply_orbit_correction: bool = True,
-    target_qx: float = 0.28,
-    target_qy: float = 0.31,
-    dpp_value: float = DPP_VALUE,
-    flattop_turns: int = FLATTOP_TURNS,
-) -> tuple[TrackingFitter, dict[str, float]]:
-    """Build one energy optimisation controller and its true internal knob values."""
-    off_dpp_path = tmp_path / "track_off_dpp.parquet"
-    corrector_file, _, tune_knobs = _generate_nonoise_track(
-        loaded_interface,
-        flattop_turns,
-        off_dpp_path,
-        dpp_value,
-        bpm_pattern=bpm_pattern,
-        apply_orbit_correction=apply_orbit_correction,
-        target_qx=target_qx,
-        target_qy=target_qy,
-    )
-
-    sequence_config = SequenceConfig(magnet_range=magnet_range)
-    measurement_config = single_measurement_config(
-        off_dpp_path, machine_state=merge_machine_states(corrector_file, tune_knobs)
-    )
-
-    accel = loaded_interface.accelerator.copy_with(optimise_energy=True)
-    output_config = OutputConfig(
-        engine_logfile=tmp_path / mad_log_name,
-        write_run_log=False,
-    )
-    ctrl = ArcByArcFitter(
-        accel,
-        optimiser_config,
-        ENERGY_RUNTIME,
-        tracking_data,
-        sequence_config,
-        measurement_config,
-        bpm_start_points,
-        bpm_end_points,
-        options=FitterOptions(
-            output_config=output_config,
-        ),
-    )
-    true_knobs = {"pt": loaded_interface.accelerator.dp2pt(dpp_value)}
-    return ctrl, true_knobs
-
-
-def _run_energy_optimisation_case(
-    *,
-    tmp_path: Path,
-    loaded_interface: MadInterface,
-    tracking_data: TrackingDataConfig,
-    optimiser_config: OptimiserConfig,
-    bpm_start_points: list[str],
-    bpm_end_points: list[str],
-    magnet_range: str,
-    mad_log_name: str,
-    bpm_pattern: str = "bpm.*[^k]",
-    apply_orbit_correction: bool = True,
-    target_qx: float = 0.28,
-    target_qy: float = 0.31,
-    dpp_value: float = DPP_VALUE,
-) -> tuple[dict[str, float], dict[str, float]]:
-    """Run one energy optimisation scenario and return estimate/uncertainty dictionaries."""
-    ctrl, _true_knobs = _build_energy_optimisation_case(
-        tmp_path=tmp_path,
-        loaded_interface=loaded_interface,
-        tracking_data=tracking_data,
-        optimiser_config=optimiser_config,
-        bpm_start_points=bpm_start_points,
-        bpm_end_points=bpm_end_points,
-        magnet_range=magnet_range,
-        mad_log_name=mad_log_name,
-        bpm_pattern=bpm_pattern,
-        apply_orbit_correction=apply_orbit_correction,
-        target_qx=target_qx,
-        target_qy=target_qy,
-        dpp_value=dpp_value,
-    )
-    return ctrl.run()
-
-
-def relative_truth_errors(
-    estimate: dict[str, float],
-    truth: dict[str, float],
-    start: dict[str, float],
-    skip: set[str] = frozenset(),
-) -> tuple[float, float]:
-    """Worst ``|est - true| / |true|`` and worst ``|est - true| / |start - true|`` over the fitted knobs."""
-    names = [k for k in estimate if k not in skip]
-    error = {k: abs(estimate[k] - truth[k]) for k in names}
-    rel_error = max(error[k] / abs(truth[k]) for k in names)
-    rel_improvement = max(error[k] / abs(start[k] - truth[k]) for k in names)
-    return rel_error, rel_improvement
-
-
-def _make_optimiser_config_quad() -> OptimiserConfig:
-    return OptimiserConfig(
-        max_epochs=300,
-        warmup_epochs=200,
-        warmup_lr_start=1e-4,
-        max_lr=1e-4,
-        min_lr=1e-4,
-    )
-
-
-QUAD_RUNTIME = WorkerRuntime(num_workers=8)
-QUAD_TRACKING_DATA = TrackingDataConfig(num_batches=2)
-
-
-def evaluate_controller_worker_loss(
-    ctrl: TrackingFitter,
-    knobs: dict[str, float],
-    *,
-    enable_validation: bool | None = None,
-) -> float:
-    """Training chi² per weighted point at one knob setting."""
-    return evaluate_controller_worker_losses(
-        ctrl,
-        [knobs],
-        enable_validation=enable_validation,
-    )[0]
-
-
-def evaluate_controller_worker_losses(
-    ctrl: TrackingFitter,
-    knobs_list: list[dict[str, float]],
-    *,
-    enable_validation: bool | None = None,
-) -> list[float]:
-    """Training chi² per weighted point for several knob settings, from one worker startup."""
-    session = ctrl.start_session(enable_validation=enable_validation)
-    try:
-        losses = []
-        for knobs in knobs_list:
-            losses.append(sum(session.training_losses(knobs)) / session.n_training_points)
-    finally:
-        session.terminate()
-    return losses
-
-
-def run_madng_tracking(
-    interface: MadInterface,
-    flattop_turns: int,
-    action_list: list[float],
-    angle_list: list[float],
-    use_diagonal_kicks: bool,
-    start_marker: str | None,
-    destination: Path,
-):
-    if isinstance(start_marker, str):
-        interface.cycle_sequence(start_marker)
-        interface.observe_elements([start_marker])
-
-    tws = interface.run_twiss(observe=0)
-    tws = tws[tws["s"] == 0]
-    if isinstance(start_marker, str):
-        interface.unobserve_elements([start_marker])
-    else:
-        start_marker = tws.index[0]
-    if len(action_list) > 1:
-        raise ValueError("Currently only supports single particle tracking for MAD-NG")
-    coords = create_initial_conditions(
-        action=action_list[0],
-        angle=angle_list[0],
-        twiss_data=tws,
-        kick_plane="xy",
-        starting_bpm=start_marker,
-    )
-    coords = {k: float(v) for k, v in coords.items()}
-    interface.observe_bpms()
-    interface.mad["trk", "flw"] = interface.mad.track(
-        sequence="loaded_sequence", X0=coords, nturn=flattop_turns
-    )
-    df = pd.DataFrame(interface.mad.trk.to_df())
-    # add variance columns
-    df["var_x"] = (1e-4) ** 2
-    df["var_y"] = (1e-4) ** 2
-    df["var_px"] = (1e-6) ** 2
-    df["var_py"] = (1e-6) ** 2
-    df["bunch_number"] = 0
-    df.to_parquet(destination, index=False)
