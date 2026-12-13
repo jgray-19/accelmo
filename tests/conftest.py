@@ -132,18 +132,6 @@ def tracking_path(data_dir: Path) -> Path:
 
 
 @pytest.fixture(scope="session")
-def model_dir_b1() -> Path:
-    """Path to the beam 1 model directory."""
-    return Path(__file__).parent.parent / "models" / "lhcb1_12cm"
-
-
-@pytest.fixture(scope="session")
-def model_dir_b2() -> Path:
-    """Path to the beam 2 model directory."""
-    return Path(__file__).parent.parent / "models" / "lhcb2_12cm"
-
-
-@pytest.fixture(scope="session")
 def corrector_table(corrector_file: Path) -> tfs.TfsDataFrame:
     """Load and filter corrector table, removing monitor elements."""
     corrector_table = tfs.read(corrector_file)
