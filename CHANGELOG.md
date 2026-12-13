@@ -5,6 +5,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ## [0.0.3]
 
 ### Added
+- `analysis.analyse_correlations` and `plot_correlations`: tie factors, correlated pairs and tightest and loosest knob combinations of a fit's covariance.
 - BPM rolls as fit parameters in tracking and POCO fits (`bpm_roll_sigma`, `zero_mean_roll`).
 - `mixed` backend: MAD-NG for derivatives, plain xtrack for the loss-only trial points of tracking fits.
 - `joint.JointFitter`: one Levenberg-Marquardt fit over several fitters.

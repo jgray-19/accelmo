@@ -175,6 +175,7 @@ Analysis
 
    accelmo.analysis
    accelmo.analysis.degeneracy_checker
+   accelmo.analysis.correlations
 
 
 Run Logs And Monitor
