@@ -93,7 +93,6 @@ dev = [
 ]
 xtrack = [
     { name = "xsuite" },
-    { name = "xtrack-tools" },
 ]
 
 [package.metadata]
@@ -130,10 +129,7 @@ dev = [
     { name = "xsuite", specifier = ">=0.71.1" },
     { name = "xtrack-tools", git = "https://github.com/jgray-19/xtrack_tools?rev=0e6779d35546db12182a99d25c1cba60d395c90e" },
 ]
-xtrack = [
-    { name = "xsuite", specifier = ">=0.71.1" },
-    { name = "xtrack-tools", git = "https://github.com/jgray-19/xtrack_tools?rev=0e6779d35546db12182a99d25c1cba60d395c90e" },
-]
+xtrack = [{ name = "xsuite", specifier = ">=0.71.1" }]
 
 [[package]]
 name = "accessible-pygments"
