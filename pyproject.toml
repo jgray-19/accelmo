@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "accelmo"
-version = "0.0.3"
+version = "0.0.4"
 description = "Accelerator Effective Lattice Modelling and Optimisation"
 authors = [
     { name = "Joshua Gray" },
@@ -58,8 +58,12 @@ dev = [
 all = ["accelmo[test,docs,tracking,monitor,dev]"]
 
 [dependency-groups]
+xtrack = [
+    "xsuite>=0.71.1",
+]
 dev = [
     "xtrack-tools",
+    {include-group = "xtrack"},
 ]
 
 [tool.uv.sources]

@@ -331,8 +331,8 @@ class ClosedOrbitEngine:
             self.session.observe_element(END_MARKER, unobserve_first=False)
         self.optics_names = list(optics_names)
         self.orbit_coords = list(orbit_coords)
-        #: ``pt`` is fitted (as a parameter after the knobs) when MAD created it as a knob.
-        self.fit_pt = "pt" in self.session.knob_names and extra_knobs is None
+        #: ``pt`` is fitted (as a common shift of every measurement's momentum) when MAD created it as a knob.
+        self.fit_pt = "pt" in self.session.knob_names
         if extra_knobs is not None:
             if extra_knobs:
                 mad.send("\n".join(f"loaded_sequence['{knob}'] = 0" for knob in extra_knobs))

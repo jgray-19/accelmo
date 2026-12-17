@@ -11,11 +11,21 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple
 from pymadng_utils.accelerators.base import Accelerator as BaseAccelerator
 from pymadng_utils.mad.ac_kickers import AC_KICKERS
 
+from accelmo.machine.accelerators.magnet_grouping import (
+    collapse_group_knobs,
+    expand_group_covariance,
+    expand_group_knobs,
+)
+
 LOGGER = logging.getLogger(__name__)
 _INDEXED_RESULT_MULTIPOLE_RE = re.compile(r"\.(knl|ksl)\[(\d+)\]$")
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+
+    import pandas as pd
+
+    from accelmo.machine.knobs import Element
 
 
 class KnobSpec(NamedTuple):
@@ -31,14 +41,22 @@ class KnobSpec(NamedTuple):
 class KnobGroupRule(NamedTuple):
     """Elements of ``kind`` matching the Lua ``pattern`` share knob ``gsub(name, pattern, replacement)``.
 
-    The knob keeps the attribute suffix (``.dk1l``, ``.tilt``, ...); each element gets ``sign * knob``.
+    The knob keeps the attribute suffix (``.dk1l``, ``.tilt``, ...); each element gets ``weight * knob``.
     """
 
     kind: str
     attributes: frozenset[str]
     pattern: str
     replacement: str
-    sign: float = 1.0
+    weight: float = 1.0
+
+
+class SeriesKnob(NamedTuple):
+    """Knob ``<element>.<suffix>@<tag>``: it adds to ``element``'s ``attribute`` only in series whose machine state sets ``gate_<tag>`` to 1."""
+
+    element: str
+    attribute: str
+    tag: str
 
 
 MISALIGNMENT_ATTRS = frozenset({"dx", "dy", "dz", "tilt"})
@@ -115,6 +133,7 @@ class Accelerator(BaseAccelerator, ABC):
         backend: str,
         acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
         quadrupole_fringe: bool = False,
+        dipole_mult_fringe: bool = False,
         dipole_fshift: bool = True,
     ) -> None:
         """Set what is fitted and how the model is built; each subclass calls it after its machine base.
@@ -134,6 +153,7 @@ class Accelerator(BaseAccelerator, ABC):
                 (``AC_KICKERS``, knobs ``hackicker_a.volt`` etc., start at 0). With more than
                 one file each file gets its own (a, b) knobs (``hackicker_a.volt_f<i>``).
             quadrupole_fringe: Hard-edge quadrupole fringe in both codes
+            dipole_mult_fringe: Hard-edge multipole fringe of the dipoles in both codes
             dipole_fshift: MAD-NG 1.2.0 dipole soft-edge orbit shift (xtrack has none)
         """
         self.errors = _normalise_selection(errors, self.FAMILIES, "errors")
@@ -143,6 +163,7 @@ class Accelerator(BaseAccelerator, ABC):
         self.backend = backend
         self.acd_drive_tunes = acd_drive_tunes
         self.quadrupole_fringe = quadrupole_fringe
+        self.dipole_mult_fringe = dipole_mult_fringe
         self.dipole_fshift = dipole_fshift
         if "acd" in self.errors and acd_drive_tunes is None:
             raise ValueError("Fitting the acd family needs acd_drive_tunes")
@@ -222,13 +243,29 @@ class Accelerator(BaseAccelerator, ABC):
     def copy_with(self, **overrides) -> Accelerator:
         """Return a new instance of the same type with selected parameters overridden."""
 
+    def series_knobs(self) -> tuple[SeriesKnob, ...]:
+        """Knobs that act in some series only (see :class:`SeriesKnob`); none by default."""
+        return ()
+
     def knob_group_rules(self) -> tuple[KnobGroupRule, ...]:
         """Rules for elements that share one knob; the first matching rule applies."""
         return ()
 
+    def group_elements(self) -> tuple[Element, ...]:
+        """The elements :meth:`knob_group_rules` act on, to expand shared knobs without a model."""
+        return ()
+
+    def expand_knobs(self, values: dict[str, float]) -> dict[str, float]:
+        """Physical knob values of shared-knob ``values``, each element taking ``weight * value``."""
+        return expand_group_knobs(values, self.knob_group_rules(), self.group_elements())
+
+    def expand_covariance(self, covariance: pd.DataFrame) -> pd.DataFrame:
+        """Covariance of the shared knobs as one over the physical knobs."""
+        return expand_group_covariance(covariance, self.knob_group_rules(), self.group_elements())
+
     def normalise_initial_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
-        """Map user-facing initial values into optimisation-space knob names."""
-        return knobs
+        """Map physical initial values into optimisation-space (shared) knob names."""
+        return collapse_group_knobs(knobs, self.knob_group_rules(), self.group_elements())
 
     def format_result_knob_names(self, knob_names: list[str]) -> list[str]:
         """Format knob names for result reporting.
@@ -253,7 +290,7 @@ class Accelerator(BaseAccelerator, ABC):
     def format_result_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
         """Map optimisation-space knob values to user-facing result names."""
         names = self.format_result_knob_names(list(knobs))
-        return dict(zip(names, knobs.values(), strict=True))
+        return self.expand_knobs(dict(zip(names, knobs.values(), strict=True)))
 
     def format_result_uncertainties(self, sigmas: dict[str, float]) -> dict[str, float]:
         """:meth:`format_result_knobs` for standard deviations (a sign-flipped knob keeps sigma)."""

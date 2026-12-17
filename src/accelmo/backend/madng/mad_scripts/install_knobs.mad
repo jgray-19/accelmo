@@ -12,8 +12,28 @@ for i = 1, #knob_element do
     end
 end
 
+-- A knob named <knob>@<tag> adds to its slot only where the global gate_<tag> is 1 (a series' machine state sets it).
+local function slot_key(i) return knob_element[i] .. "|" .. knob_table[i] .. "|" .. knob_index[i] end
+local function gate_of(knob) local tag = knob:match("@(.+)$"); return tag and "gate_" .. tag end
+local function slot_value(terms)
+    local total = 0
+    for _, t in ipairs(terms) do
+        total = total + t.weight * loaded_sequence[t.knob] * (t.gate and MADX[t.gate] or 1)
+    end
+    return total
+end
+local extras = {}
 for i = 1, #knob_element do
-    local e, attr, knob, sign = loaded_sequence[knob_element[i]], knob_attr[i], knob_name[i], knob_sign[i]
+    if gate_of(knob_name[i]) then
+        local key = slot_key(i)
+        extras[key] = extras[key] or {}
+        table.insert(extras[key], {knob = knob_name[i], weight = knob_weight[i], gate = gate_of(knob_name[i])})
+        MADX[gate_of(knob_name[i])] = 0
+    end
+end
+
+for i = 1, #knob_element do
+    local e, attr, knob, weight = loaded_sequence[knob_element[i]], knob_attr[i], knob_name[i], knob_weight[i]
     local field, index = knob_table[i], knob_index[i]
     if field ~= "" then
         if not MAD.typeid.is_deferred(e[field]) then
@@ -21,14 +41,25 @@ for i = 1, #knob_element do
             for k = 1, max_multipole do values[k] = old[k] or 0.0 end
             e[field] = MAD.typeid.deferred(values)
         end
-        loaded_sequence[knob] = loaded_sequence[knob] or e[field][index] or 0.0
-        e[field][index] = \->loaded_sequence[knob]
-    elseif sign == 1 then
+        if gate_of(knob) then
+            loaded_sequence[knob] = loaded_sequence[knob] or 0.0
+        else
+            loaded_sequence[knob] = loaded_sequence[knob] or (e[field][index] or 0.0) / weight
+            local more = extras[slot_key(i)]
+            if more then
+                local terms = {{knob = knob, weight = weight}}
+                for _, t in ipairs(more) do table.insert(terms, t) end
+                e[field][index] = \->slot_value(terms)
+            else
+                e[field][index] = \->weight * loaded_sequence[knob]
+            end
+        end
+    elseif weight == 1 then
         loaded_sequence[knob] = loaded_sequence[knob] or e[attr]
         e[attr] = \->loaded_sequence[knob]
     else
-        loaded_sequence[knob] = loaded_sequence[knob] or sign * e[attr]
-        e[attr] = \->sign * loaded_sequence[knob]
+        loaded_sequence[knob] = loaded_sequence[knob] or weight * e[attr]
+        e[attr] = \->weight * loaded_sequence[knob]
     end
 end
 

@@ -365,6 +365,10 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
 
         for index, measurement in enumerate(series.data.measurements):
             if self.fit_pt:
+                if series.data.needs_reference:
+                    raise ValueError(
+                        "A fitted pt shift needs absolute planes only: a reference orbit would need the same shift"
+                    )
                 signal = self._signal_with_pt(evaluate, measurement, knob_updates["pt"])
             else:
                 signal = evaluate("signal", float(measurement.pt))
@@ -379,21 +383,25 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 return
             yield index, self._compare_to_reference(series, signal, reference)
 
-    def _signal_with_pt(self, evaluate, measurement, pt: float):
-        """Signal ``(orbit, jacobian)`` at the fitted ``pt``, the Jacobian gaining a last column d(orbit)/d(pt).
+    def _signal_with_pt(self, evaluate, measurement, shift: float):
+        """Signal ``(orbit, jacobian)`` at the measurement's ``pt`` plus the fitted common *shift*, the Jacobian gaining a last column d(orbit)/d(shift).
 
-        The column is a forward difference of two solves; ``measurement.pt`` only keys the warm start.
+        The column is a forward difference of two solves; ``measurement.pt`` keys the warm start.
         """
         step = self.PT_STEP
         key_pt = float(measurement.pt)
-        base = evaluate("signal", pt, key_pt)
-        if base is None:
-            return None
-        shifted = evaluate("signal", pt + step, key_pt + step)
+        base = evaluate("signal", key_pt + shift, key_pt)
+        if base is None or isinstance(base, np.ndarray):  # lost, or values alone (loss-only)
+            return base
+        shifted = evaluate("signal", key_pt + shift + step, key_pt + step)
         if shifted is None:
             return None
         column = ((shifted[0] - base[0]) / step)[:, :, None]
-        return base[0], np.concatenate([base[1], column], axis=2)
+        return base[0], self._with_pt_column(base[1], column)
+
+    def _with_pt_column(self, jacobian: np.ndarray, column: np.ndarray) -> np.ndarray:
+        """The Jacobian with the pt column appended."""
+        return np.concatenate([jacobian, column], axis=2)
 
     @staticmethod
     def _compare_to_reference(series: SeriesState, signal, reference):

@@ -91,6 +91,11 @@ class MadInterface(KnobMadInterface):
         )
         if accelerator.quadrupole_fringe:
             self.enable_quadrupole_fringe()
+        if accelerator.dipole_mult_fringe:
+            self.mad.send(
+                "loaded_sequence:foreach(\\e -> do e.fringe = MAD.gfunc.fset(e.fringe, MAD.element.flags.fringe.mult) end, "
+                "{select=\\e -> e.kind == 'sbend' or e.kind == 'rbend'})"
+            )
         if not accelerator.dipole_fshift:
             self.disable_dipole_fshift()
 
@@ -391,7 +396,7 @@ class MadInterface(KnobMadInterface):
         mad["knob_element"] = [m.element for m in plan.members]
         mad["knob_attr"] = [m.attribute for m in plan.members]
         mad["knob_name"] = [m.knob for m in plan.members]
-        mad["knob_sign"] = [m.sign for m in plan.members]
+        mad["knob_weight"] = [m.weight for m in plan.members]
         mad["knob_table"] = [m.multipole.dk_table if m.multipole else "" for m in plan.members]
         mad["knob_index"] = [m.multipole.index if m.multipole else 0 for m in plan.members]
         mad["knob_copy_from"] = [source for source, _ in plan.copies]

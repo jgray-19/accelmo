@@ -4,7 +4,7 @@ A measured orbit change is the model's change at the kick ``nominal + (1 + g_cor
 the kick put into the lattice), read through each BPM's readout matrix ``M = diag(1 + gx, 1 + gy) R(θ)`` (gains and, optionally, a
 roll; see :mod:`accelmo.fitting.bpm_readout`). The corrector kick is a parameter of the MAD-NG damap, so ``d(orbit)/d(kick)`` is exact
 and the orbit's nonlinearity in the kick is kept; the readout columns ``∂M/∂b m`` are analytic. A BPM's readout parameters only
-touch that BPM's readings, so the ``b`` Hessian is block diagonal (one ``k x k`` block per BPM, ``k`` = 2 or 3) and ``b`` is eliminated
+touch that BPM's readings, so the ``b`` Hessian is block diagonal (one ``k x k`` block per BPM, ``k`` = 2 to 5) and ``b`` is eliminated
 by a Schur complement (:func:`reduce_blocks`) instead of carrying a dense matrix.
 
 Parameter blocks: ``u = (q, g)`` (magnet knobs then corrector gains, dense) and ``b`` (BPM readout, BPM by BPM, block-diagonal Hessian).
@@ -143,7 +143,7 @@ def add_series(
     targets,
     weights,
     planes: list[int],
-    readout: tuple[np.ndarray, np.ndarray],
+    readout: tuple[np.ndarray, np.ndarray, np.ndarray, list[int]],
     bpm_index: np.ndarray,
     corrector_indices: list[int],
 ) -> None:
@@ -153,23 +153,28 @@ def add_series(
 
     ``model`` is the orbit change with every corrector kick scaled by ``1 + g`` (reference subtracted), row ``o`` the plane
     ``planes[o]`` (0 = x, 1 = y), and ``jacobian`` its quad derivatives; ``d_gain[..., j]`` is its derivative with respect to the gain of
-    corrector ``corrector_indices[j]``. ``readout`` is ``(M, ∂M/∂b)`` at each BPM, shapes ``(n, 2, 2)`` and ``(n, k, 2, 2)``, and
-    ``bpm_index`` each BPM's place in the ``b`` layout. Plane ``a`` reads ``Σ_c M_ac m_c`` against the target, so a roll mixes in the
+    corrector ``corrector_indices[j]``. ``readout`` is ``(M, ∂M/∂b, o, offset_planes)`` at each BPM, shapes ``(n, 2, 2)``, ``(n, k_m, 2, 2)`` and
+    ``(n, 2)``, with the plane index of each fitted offset, -1 if it is inactive in this series (their columns follow the ``k_m`` matrix columns), and
+    ``bpm_index`` each BPM's place in the ``b`` layout. Plane ``a`` reads ``Σ_c M_ac m_c + o_a`` against the target, so a roll mixes in the
     other plane's model; a plane that is not a row contributes nothing.
     """
     n_q = blocks.n_q
     g_rows = n_q + np.asarray(corrector_indices, dtype=int)
-    m_read, dm_read = readout
-    k = dm_read.shape[1]
+    m_read, dm_read, offset, offset_planes = readout
+    k = dm_read.shape[1] + len(offset_planes)
     rows = dict(zip(planes, range(len(planes)), strict=True))
     m_full = np.zeros((2, model.shape[1]))
     for plane, o in rows.items():
         m_full[plane] = model[o]
-    readout_cols = np.einsum("njab,bn->anj", dm_read, m_full)  # ∂(M m)_a/∂b_j
+    readout_cols = np.zeros((2, m_full.shape[1], k))  # ∂(M m + o)_a/∂b_j
+    readout_cols[:, :, : dm_read.shape[1]] = np.einsum("njab,bn->anj", dm_read, m_full)
+    for i, plane in enumerate(offset_planes):
+        if plane >= 0:
+            readout_cols[plane, :, dm_read.shape[1] + i] = 1.0
     cols = bpm_index[:, None] * k + np.arange(k)
     for a, o in rows.items():
         mixing = [(m_read[:, a, c], rows[c]) for c in rows if (m_read[:, a, c] != 0.0).any()]
-        reading = sum(factor * model[row] for factor, row in mixing)
+        reading = sum(factor * model[row] for factor, row in mixing) + offset[:, a]
         jac = sum(factor[:, None] * jacobian[row] for factor, row in mixing)
         d_g = sum(factor[:, None] * d_gain[row] for factor, row in mixing)
         w = np.asarray(weights[o], dtype=float)
@@ -202,9 +207,11 @@ def calibration_priors(
     sigma_g: float,
     sigma_q: np.ndarray | None = None,
     zero_mean: np.ndarray | None = None,
+    zero_mean_q: np.ndarray | None = None,
 ) -> Priors:
     """Priors on ``u = (q, g)``: ``q ~ N(0, σ_q²)`` (0 = free), ``g ~ N(0, σ_g²)`` and, with
-    ``zero_mean`` (indices into ``g``), the mean of those gains held at 0 (:data:`ZERO_MEAN_SIGMA`).
+    ``zero_mean`` (indices into ``g``) or ``zero_mean_q`` (indices into ``q``), the mean of those parameters held at 0
+    (:data:`ZERO_MEAN_SIGMA`).
     """
     sigma = np.zeros(n_q + n_g)
     if sigma_q is not None:
@@ -215,6 +222,10 @@ def calibration_priors(
     if zero_mean is not None and len(zero_mean):
         group = n_q + np.asarray(zero_mean, dtype=int)
         priors.append(mean_prior("corrector gain mean", group, n_q + n_g, ZERO_MEAN_SIGMA))
+    if zero_mean_q is not None:
+        priors.append(
+            mean_prior("knob mean", np.asarray(zero_mean_q, dtype=int), n_q + n_g, ZERO_MEAN_SIGMA)
+        )
     return Priors(priors, n_q + n_g)
 
 

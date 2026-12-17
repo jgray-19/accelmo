@@ -80,7 +80,12 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         """Start the engine and count the magnet knobs."""
         super().on_start(knobs)
         #: Number of magnet knobs; ``n_knobs`` also counts the gain knobs.
-        self.n_q = self.n_knobs - len(self._correctors)
+        self.n_q = self.n_knobs - len(self._correctors) + int(self.fit_pt)
+
+    def _with_pt_column(self, jacobian: np.ndarray, column: np.ndarray) -> np.ndarray:
+        """The pt column goes after the magnet knobs and before the gain columns."""
+        n_magnet = self.n_q - 1
+        return np.concatenate([jacobian[..., :n_magnet], column, jacobian[..., n_magnet:]], axis=2)
 
     def _enter_state(self, role: str, knob_updates: dict[str, float]) -> None:
         """Enter *role*'s state with every corrector kick ``k`` set to ``k * (1 + g + gain knob)``.
@@ -152,11 +157,29 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         return LossReply(self.worker_id, total)
 
     @staticmethod
-    def _readout(spec: CalibrationSpec, knob_updates: dict[str, float], names: list[str]):
-        """``(M, ∂M/∂b)`` at each of ``names`` and their places in the readout layout."""
-        bpm_index = spec.readout.point_index(names)
-        m, dm, _ = readout_matrices(spec.readout.params(knob_updates))
-        return (m[bpm_index], dm[bpm_index]), bpm_index
+    def _readout(
+        spec: CalibrationSpec,
+        knob_updates: dict[str, float],
+        names: list[str],
+        absolute_planes: tuple[str, ...],
+    ):
+        """``(M, ∂M/∂b, o, offset planes)`` at each of ``names`` and their places in the readout layout.
+
+        An offset acts only on an absolute plane (it cancels in an orbit difference): the others get ``o = 0`` and plane -1.
+        """
+        layout = spec.readout
+        bpm_index = layout.point_index(names)
+        params = layout.params(knob_updates)
+        m, dm, _ = readout_matrices(params[:, : layout.n_matrix])
+        offset = layout.offsets(params)[bpm_index]
+        offset_planes = []
+        for plane in layout.offset_planes:
+            if plane in absolute_planes:
+                offset_planes.append(PLANES.index(plane))
+            else:
+                offset[:, PLANES.index(plane)] = 0.0
+                offset_planes.append(-1)
+        return (m[bpm_index], dm[bpm_index], offset, offset_planes), bpm_index
 
     @staticmethod
     def _planes(observables, spec: CalibrationSpec) -> list[int]:
@@ -172,7 +195,9 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         spec = _spec(series)
         loss = 0.0
         names, alignment = series.aligned()
-        (m_read, _), _ = self._readout(spec, knob_updates, names)
+        (m_read, _, offset, _), _ = self._readout(
+            spec, knob_updates, names, series.data.absolute_planes
+        )
         with self._in_series(series):
             for index, model in self._models(series, knob_updates, self._orbit_plain):
                 if model is None:
@@ -181,7 +206,7 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
                 planes = self._planes(observables, spec)
                 full = np.zeros((2, model.shape[1]))
                 full[planes] = model
-                reading = np.einsum("nab,bn->an", m_read, full)
+                reading = np.einsum("nab,bn->an", m_read, full) + offset.T
                 for o, plane in enumerate(planes):
                     residual = reading[plane] - np.asarray(targets[o], dtype=float)
                     w = np.asarray(weights[o], dtype=float)
@@ -205,7 +230,9 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
                 # The first solve aligns the series to the model BPM order.
                 names, alignment = series.aligned()
                 observables, targets, weights = alignment[index]
-                readout, bpm_index = self._readout(spec, knob_updates, names)
+                readout, bpm_index = self._readout(
+                    spec, knob_updates, names, series.data.absolute_planes
+                )
                 q_jac, d_gain = jacobian[..., : self.n_q], jacobian[..., self.n_q :]
                 add_series(
                     blocks,

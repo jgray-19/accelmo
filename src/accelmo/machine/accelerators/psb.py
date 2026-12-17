@@ -12,10 +12,7 @@ from accelmo.machine.accelerators.base import (
     KnobGroupRule,
     MagnetFamily,
 )
-from accelmo.machine.accelerators.magnet_grouping import (
-    collapse_psb_grouped_quadrupole_knobs,
-    expand_psb_grouped_quadrupole_knobs,
-)
+from accelmo.machine.knobs import Element
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -23,6 +20,7 @@ if TYPE_CHECKING:
 
 
 PSB_FLAT_BOTTOM_KINETIC_ENERGY_GEV = 0.160
+N_CELLS = 16
 #: Quadrupole attributes shared by the two QFO of a cell under ``group_quadrupoles_by_cell``.
 CELL_GROUPED_QUAD_ATTRS = frozenset({"k1", "k0s", "k1s", "dx", "dy", "dz", "tilt"})
 
@@ -87,6 +85,7 @@ class PSB(BasePSB, Accelerator):
         differential_cell_tilt: bool = False,
         differential_cell_dy: bool = False,
         group_bends_by_cell: bool = False,
+        group_triplets_by_cell: bool = False,
         custom_knobs_to_optimise: list[str] | None = None,
         backend: str = "madng",
         acd_drive_tunes: tuple[tuple[float, float], ...] | None = None,
@@ -102,11 +101,12 @@ class PSB(BasePSB, Accelerator):
         (``AC_KICKERS``, knobs ``hackicker_a.volt`` etc., start at 0; set them through
         initial knobs). With more than one file each file gets its own (a, b) knobs
         (``hackicker_a.volt_f<i>``).
-        ``differential_cell_tilt`` (needs ``group_quadrupoles_by_cell``) fits one roll per cell,
+        ``differential_cell_tilt`` fits one roll per cell,
         ``BR.QCELL<c>.tilt``: QFO<c>1/2 roll by +v and QDE<c> by -v. The common QFO/QDE roll
         drives ~60x less f1001 than the differential one and is left out.
         ``differential_cell_dy`` does the same for vertical offsets, ``BR.QCELL<c>.dy``.
         ``group_bends_by_cell`` fits one bend kick (``BR.BHZCELL<c>.dk0l``) per cell, shared by both bends of the cell.
+        ``group_triplets_by_cell`` fits one gradient error per cell, ``BR.QCELL<c>.dk1l``, added to QFO<c>1/2 and QDE<c>.
         """
         if ring not in (1, 2, 3, 4):
             raise ValueError(f"PSB ring must be 1, 2, 3, or 4, got {ring}")
@@ -130,12 +130,9 @@ class PSB(BasePSB, Accelerator):
         )
         self.group_quadrupoles_by_cell = bool(group_quadrupoles_by_cell)
         self.differential_cell_tilt = bool(differential_cell_tilt)
-        if self.differential_cell_tilt and not self.group_quadrupoles_by_cell:
-            raise ValueError("differential_cell_tilt needs group_quadrupoles_by_cell")
         self.group_bends_by_cell = bool(group_bends_by_cell)
         self.differential_cell_dy = bool(differential_cell_dy)
-        if self.differential_cell_dy and not self.group_quadrupoles_by_cell:
-            raise ValueError("differential_cell_dy needs group_quadrupoles_by_cell")
+        self.group_triplets_by_cell = bool(group_triplets_by_cell)
 
     def copy_with(self, **overrides) -> PSB:
         """Return a new PSB instance with selected parameters overridden."""
@@ -149,6 +146,7 @@ class PSB(BasePSB, Accelerator):
             "differential_cell_tilt": self.differential_cell_tilt,
             "differential_cell_dy": self.differential_cell_dy,
             "group_bends_by_cell": self.group_bends_by_cell,
+            "group_triplets_by_cell": self.group_triplets_by_cell,
             "acd_drive_tunes": self.acd_drive_tunes,
             "quadrupole_fringe": self.quadrupole_fringe,
             "dipole_fshift": self.dipole_fshift,
@@ -163,48 +161,44 @@ class PSB(BasePSB, Accelerator):
             rules.append(
                 KnobGroupRule("sbend", frozenset({"k0"}), r"^(BR%.BHZ)(%d+)%d$", "%1CELL%2")
             )
-        if self.group_quadrupoles_by_cell:
-            differential = frozenset(
-                attr
-                for attr, on in (
-                    ("tilt", self.differential_cell_tilt),
-                    ("dy", self.differential_cell_dy),
-                )
-                if on
-            )
+        if self.group_triplets_by_cell:
             rules += [
-                KnobGroupRule("quadrupole", differential, r"^BR%.QFO(%d+)%d$", "BR.QCELL%1"),
-                KnobGroupRule("quadrupole", differential, r"^BR%.QDE(%d+)$", "BR.QCELL%1", -1.0),
+                KnobGroupRule("quadrupole", frozenset({"k1"}), pattern, "BR.QCELL%1")
+                for pattern in (r"^BR%.QFO(%d+)%d$", r"^BR%.QDE(%d+)$")
+            ]
+        differential = frozenset(
+            attr
+            for attr, on in (
+                ("tilt", self.differential_cell_tilt),
+                ("dy", self.differential_cell_dy),
+            )
+            if on
+        )
+        rules += [
+            KnobGroupRule("quadrupole", differential, r"^BR%.QFO(%d+)%d$", "BR.QCELL%1"),
+            KnobGroupRule("quadrupole", differential, r"^BR%.QDE(%d+)$", "BR.QCELL%1", -1.0),
+        ]
+        if self.group_quadrupoles_by_cell:
+            rules.append(
                 KnobGroupRule(
                     "quadrupole",
                     CELL_GROUPED_QUAD_ATTRS - differential,
                     r"^(BR%.QFO)(%d+)(%d)$",
                     "%1CELL%2",
-                ),
-            ]
+                )
+            )
         return tuple(rule for rule in rules if rule.attributes)
 
-    def format_result_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
-        """Return physical PSB knob values, expanding cell-grouped QFO knobs."""
-        formatted = super().format_result_knobs(knobs)
-        if not (self.group_quadrupoles_by_cell or self.group_bends_by_cell):
-            return formatted
-        return expand_psb_grouped_quadrupole_knobs(
-            formatted,
-            differential_tilt=self.differential_cell_tilt,
-            differential_dy=self.differential_cell_dy,
-            group_bends=self.group_bends_by_cell,
-        )
-
-    def normalise_initial_knobs(self, knobs: dict[str, float]) -> dict[str, float]:
-        """Collapse physical PSB QFO pairs when native grouping is enabled."""
-        if not (self.group_quadrupoles_by_cell or self.group_bends_by_cell):
-            return super().normalise_initial_knobs(knobs)
-        return collapse_psb_grouped_quadrupole_knobs(
-            knobs,
-            differential_tilt=self.differential_cell_tilt,
-            differential_dy=self.differential_cell_dy,
-            group_bends=self.group_bends_by_cell,
+    def group_elements(self) -> tuple[Element, ...]:
+        """The 16 cells' QFO<c>1/2, QDE<c> and BHZ<c>1/2."""
+        return tuple(
+            Element(f"BR.{name}", kind, frozenset())
+            for cell in range(1, N_CELLS + 1)
+            for kind, names in (
+                ("quadrupole", (f"QFO{cell}1", f"QFO{cell}2", f"QDE{cell}")),
+                ("sbend", (f"BHZ{cell}1", f"BHZ{cell}2")),
+            )
+            for name in names
         )
 
     @property

@@ -1,9 +1,9 @@
 """What xtrack lacks of MAD-NG 1.2.0 (``docs/backends.rst``, "xtrack against MAD-NG 1.2.0").
 
-Every test here is a strict xfail at the bound the codes met before MAD-NG 1.2.0, so it fails
-the suite when xtrack gains the physics; then tighten the matching tolerances in
+The xfail tests are strict at the bound the codes met before MAD-NG 1.2.0, so they fail the
+suite when xtrack gains the physics; then tighten the matching tolerances in
 ``test_xtrack_backend.py`` and ``test_mixed_plain_tracking.py``, and delete the test. The
-single-quadrupole control (fringe off) shows the xtrack TPSA derivative is otherwise exact.
+xtrack TPSA quadrupole-fringe k1 derivative is fixed: those tests are plain tests.
 """
 
 from __future__ import annotations
@@ -66,12 +66,8 @@ def test_xtrack_jacobian_matches_madng(seq_psb: Path) -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="xtrack TPSA drops the k1 derivative of the quadrupole edge fringe; XPASS = fixed",
-)
 def test_xtrack_derivatives_equal_its_differences(seq_psb: Path) -> None:
-    """The same check on xtrack; measured 3.3e-8 against the 1e-8 bound with the fringe on."""
+    """TPSA of xtrack against its own differences, fringe on (3.3e-8 before the TPSA fix)."""
     _tpsa_equals_differences(seq_psb, "xtrack")
 
 
@@ -126,12 +122,8 @@ def test_quadrupole_tpsa_derivative_without_fringe() -> None:
     assert _quadrupole_derivative_error(fringe=False) < 1e-11
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="xtrack TPSA drops the k1 derivative of the quadrupole edge fringe; XPASS = fixed",
-)
 def test_quadrupole_tpsa_derivative_with_fringe() -> None:
-    """Measured 5.3e-9: each edge keeps about half of its fringe derivative."""
+    """Single quadrupole, fringe on (5.3e-9 before the TPSA fix)."""
     assert _quadrupole_derivative_error(fringe=True) < 1e-11
 
 
