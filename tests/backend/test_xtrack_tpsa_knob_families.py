@@ -97,7 +97,7 @@ def test_tilt_knob_is_refused_by_name(seq_psb: Path) -> None:
 
 
 BEND_KNOB = "BR.BHZCELL3.dk0l"
-BEND_JACOBIAN_TOL = 2e-8  # MAD-NG vs its own central differences: 4.8e-9 on 11.7
+BEND_JACOBIAN_TOL = 5e-10  # xtrack vs MAD-NG on 11.7: measured 1.3e-10
 
 
 def _bend_orbit_jacobian(seq_psb: Path, backend: str):
@@ -127,10 +127,6 @@ def _bend_orbit_jacobian(seq_psb: Path, backend: str):
     return solution.values[0], solution.jacobian[0, :, column]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="xtrack TPSA drops the k0 derivative in the bend edge (1.7e-3 on 11.7); XPASS = fixed",
-)
 def test_grouped_bend_orbit_jacobian_matches_madng(seq_psb: Path) -> None:
     """Closed orbit of a grouped PSB bend knob; the orbits agree to 5e-15 m."""
     madng, xtrack = (_bend_orbit_jacobian(seq_psb, b) for b in ("madng", "xtrack"))

@@ -152,8 +152,8 @@ def analyse_correlations(
 
 
 def _kind(name: str) -> str:
-    """Knob type: ``bpmgain``, ``bpmroll``, else the attribute without its index."""
-    if name.startswith("bpm"):
+    """Knob type: ``bpmgain``, ``bpmroll``, ``corrgain``, else the attribute without its index."""
+    if name.startswith(("bpm", "corrgain.")):
         return name.partition(".")[0]
     return name.rpartition(".")[2].partition("_")[0]
 

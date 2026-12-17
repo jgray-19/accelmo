@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.machine.accelerators.magnet_grouping import expand_psb_grouped_quadrupole_knobs
+from accelmo.machine.accelerators import PSB
 from accelmo.tracking.ic_iteration import State, Step, cold_joint, fit_step, joint
 from tests.support.acd import (
     PSB_HORIZONTAL_ACD_VOLTAGE,
@@ -164,7 +164,9 @@ def test_joint_recovers_quads(
     )
     ic = fit_step(make_fitter, State(_kick_start(), None, np.inf), IC_ERRORS, fit_start_coords=True)
     final = joint(make_fitter, ic, IC_ERRORS, K_ERRORS)[-1]
-    fitted = expand_psb_grouped_quadrupole_knobs(final.knobs)
+    fitted = PSB(ring=3, sequence_file="unused.seq", group_quadrupoles_by_cell=True).expand_knobs(
+        final.knobs
+    )
     assert set(strengths) <= set(fitted)
     k_error = max(abs(fitted[n] - strengths[n]) / abs(strengths[n]) for n in strengths)
     kick_err = kick_error(final.knobs)
@@ -188,7 +190,9 @@ def test_cold_joint_recovers_quads(
     )
     history = cold_joint(make_fitter, State(_kick_start(), None, np.inf), IC_ERRORS, K_ERRORS)
     final = history[-1]
-    fitted = expand_psb_grouped_quadrupole_knobs(final.knobs)
+    fitted = PSB(ring=3, sequence_file="unused.seq", group_quadrupoles_by_cell=True).expand_knobs(
+        final.knobs
+    )
     assert set(strengths) <= set(fitted)
     k_error = max(abs(fitted[n] - strengths[n]) / abs(strengths[n]) for n in strengths)
     kick_err = kick_error(final.knobs)

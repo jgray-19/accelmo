@@ -23,7 +23,12 @@ from accelmo.backend.xtrack.ac_kickers import (
     insert_ac_kickers,
     set_ac_drive,
 )
-from accelmo.backend.xtrack.sequence import load_environment, madx_element_kinds, range_indices
+from accelmo.backend.xtrack.sequence import (
+    load_environment,
+    madx_element_kinds,
+    madx_killed_fringes,
+    range_indices,
+)
 from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors
 from accelmo.machine.knobs import Element, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
@@ -49,6 +54,7 @@ QUAD_KICKS = 28  # four yoshida-6 slices: converged to 1e-14 m per PSB quadrupol
 BEND_CORE = "bend-kick-bend"
 BEND_INTEGRATOR = "yoshida-6"
 BEND_KICKS = 1  # yoshida-6 rounds up to a full 7-kick slice
+GRADIENT_BEND_KICKS = 28  # converged to 1e-8 m for a 1.5 m bend with k1 = 0.4
 THICK_TYPES = ("Sextupole", "Octupole", "Multipole")
 THICK_MODEL = "drift-kick-drift-exact"
 THICK_KICKS = 32  # equals the MAD-NG nslice
@@ -62,17 +68,26 @@ _SUPPORTED = {
 }
 
 
-def _check_pure_dipoles(env: xt.Environment, names: Sequence[str]) -> None:
-    """``bend-kick-bend`` reproduces MAD-NG only for bends without higher multipoles."""
+def _gradient_bends(env: xt.Environment, names: Sequence[str]) -> list[str]:
+    """Bends with a normal gradient; skew, sextupole and higher terms differ from MAD-NG."""
+    bends = []
     for name in names:
         element = env.element_dict[name]
-        if isinstance(element, xt.Bend) and (
-            not np.isclose(element.k1, 0.0, atol=1e-10)
-            or not np.isclose(element.k2, 0.0, atol=1e-10)
-            or np.any(element.knl[1:])
-            or np.any(element.ksl)
-        ):
-            raise ValueError(f"Bend {name!r} has non-zero multipole components")
+        if not isinstance(element, (xt.Bend, xt.RBend)):
+            continue
+        if element.k2 != 0 or np.any(element.knl[2:]) or np.any(element.ksl):
+            raise ValueError(f"Bend {name!r} has skew, sextupole or higher components")
+        if element.k1 == 0 and element.knl[1] == 0:
+            continue
+        if isinstance(element, xt.RBend):
+            raise NotImplementedError(f"xtrack backend: rbend {name!r} with a gradient")
+        bends.append(name)
+    return bends
+
+
+def _value_of(ref, value):
+    """The deferred expression behind ``ref``, so that it keeps following its variables."""
+    return float(value) if ref._expr is None else ref._expr
 
 
 def enable_quadrupole_fringe(line: xt.Line) -> None:
@@ -118,7 +133,8 @@ class XtrackModel:
             mass0=particle_mass(accelerator.particle) * 1e9, energy0=accelerator.energy * 1e9
         )
         table = full.get_table()
-        _check_pure_dipoles(self.env, full.element_names)
+        self.gradient_bends = set(_gradient_bends(self.env, full.element_names))
+        self.killed_fringes = madx_killed_fringes(sequence_file)
         # MAD-NG tracks with a 100 m aperture; the TPSA kernels have no aperture elements.
         self.names = [
             name
@@ -174,12 +190,18 @@ class XtrackModel:
                     num_multipole_kicks=THICK_KICKS,
                 )
         # configure_bend_model sets the kicks of every element, so the quadrupoles come after
+        # "full" adds the multipole fringe, set below on the bends that have it
         line.configure_bend_model(
             core=BEND_CORE,
-            edge="full",
+            edge="dipole-only",
             integrator=BEND_INTEGRATOR,
             num_multipole_kicks=BEND_KICKS,
         )
+        for name in self.gradient_bends.intersection(names):
+            line[name].num_multipole_kicks = GRADIENT_BEND_KICKS
+            if self.accelerator.dipole_mult_fringe:
+                line[name].edge_entry_model = line[name].edge_exit_model = "full"
+        self._kill_fringes(line, names)
         line.configure_quadrupole_model(
             model=QUAD_MODEL, integrator=QUAD_INTEGRATOR, num_multipole_kicks=QUAD_KICKS
         )
@@ -188,6 +210,21 @@ class XtrackModel:
         line.config.XTRACK_MULTIPOLE_NO_SYNRAD = True
         line.build_tracker()
         return line
+
+    def _kill_fringes(self, line: xt.Line, names: list[str]) -> None:
+        """Switch off the bend faces that MAD-X marks ``kill_ent_fringe`` / ``kill_exi_fringe``."""
+        for name in self.killed_fringes.keys() & set(names):
+            element = line[name]
+            if not isinstance(element, (xt.Bend, xt.RBend)):
+                continue
+            for face, side in (("ent", "entry"), ("exi", "exit")):
+                if face not in self.killed_fringes[name]:
+                    continue
+                if getattr(element, f"edge_{side}_angle") != 0:
+                    raise NotImplementedError(
+                        f"xtrack backend: killed fringe on the angled {side} face of {name!r}"
+                    )
+                setattr(element, f"edge_{side}_active", False)
 
     # ------------------------------------------------------------------ knobs
 
@@ -220,7 +257,7 @@ class XtrackModel:
                 raise NotImplementedError(
                     f"xtrack backend: no {member.kind} {member.attribute} knobs"
                 )
-            self._install_knob(name, member.kind, member.attribute, member.knob, member.sign)
+            self._install_knob(name, member.kind, member.attribute, member.knob, member.weight)
         self.knob_names = list(plan.knob_names)
 
     @staticmethod
@@ -231,17 +268,20 @@ class XtrackModel:
         return float(value or 0.0)
 
     def _install_knob(
-        self, name: str, kind: str, attribute: str, knob: str, sign: float = 1.0
+        self, name: str, kind: str, attribute: str, knob: str, weight: float = 1.0
     ) -> None:
         env, element, refs = self.env, self.line[name], self.line.element_refs[name]
         if knob not in env.vars:
-            env.vars[knob] = sign * float(element.rot_s_rad) if attribute == "tilt" else 0.0
+            env.vars[knob] = weight * float(element.rot_s_rad) if attribute == "tilt" else 0.0
         if attribute == "tilt":
-            refs.rot_s_rad = sign * env.vars[knob]
+            refs.rot_s_rad = weight * env.vars[knob]
         elif kind == "quadrupole":
-            refs.k1 = float(element.k1) + env.vars[knob] / float(element.length)
+            refs.k1 = _value_of(refs.k1, element.k1) + weight * env.vars[knob] / float(
+                element.length
+            )
         elif kind in ("sbend", "rbend"):
-            refs.k0 = self._strength(element, "k0") + env.vars[knob] / float(element.length)
+            strength = _value_of(refs.k0, self._strength(element, "k0"))
+            refs.k0 = strength + weight * env.vars[knob] / float(element.length)
 
     def set_ac_drive(
         self, freqs: tuple[float, float], turn_offset: int, *, reverse: bool = False

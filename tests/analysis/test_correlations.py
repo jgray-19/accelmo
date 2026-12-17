@@ -9,6 +9,8 @@ import pandas as pd
 import pytest
 
 from accelmo.analysis import analyse_correlations, plot_correlations
+from accelmo.analysis.correlations import _kind
+from accelmo.poco.calibration import corrector_gain_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -98,3 +100,8 @@ def test_plots_are_written(tmp_path: Path) -> None:
         "loose_combinations.png",
     ]
     assert all(p.stat().st_size > 0 for p in paths)
+
+
+@pytest.mark.parametrize("correctors", [("DEHV21_H", "DWHV42_V"), ("MCBH.14R2.B1", "MCBV.15R2.B1")])
+def test_corrector_gains_are_one_knob_type(correctors: tuple[str, str]) -> None:
+    assert {_kind(corrector_gain_name(c)) for c in correctors} == {"corrgain"}

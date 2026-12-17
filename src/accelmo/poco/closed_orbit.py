@@ -95,6 +95,8 @@ class ClosedOrbitSeries:
 
     measurements: tuple[ClosedOrbitMeasurement, ...]
     machine_state: Path | Mapping[str, float] = field(default_factory=dict)
+    #: Globals of the working point this series was measured at (circuits, ``gate_<tag>``): set in the signal and the reference state alike.
+    working_point: Mapping[str, float] = field(default_factory=dict)
     #: Planes fitted as absolute orbits; every other orbit plane is fitted as ``orbit - reference``.
     absolute_planes: tuple[str, ...] = ()
     label: str = ""
@@ -323,9 +325,13 @@ class ClosedOrbitFitter(LMFitter):
                 ],
                 machine_state={
                     **self.default_machine_state,
+                    **resolve_machine_state(item.working_point),
                     **resolve_machine_state(item.machine_state),
                 },
-                reference_state=dict(self.default_machine_state),
+                reference_state={
+                    **self.default_machine_state,
+                    **resolve_machine_state(item.working_point),
+                },
                 absolute_planes=tuple(dict.fromkeys(item.absolute_planes)),
             )
             validate_series(data)

@@ -58,13 +58,24 @@ def orbit(s, q, g):
     )
 
 
+#: Readout layouts by parameters per BPM: gains, gains + roll, + an x offset, + x and y offsets.
+OFFSET_PLANES = {2: (), 3: (), 4: (0,), 5: (0, 1)}
+
+
+def n_matrix(k):
+    return 2 if k == 2 else 3
+
+
 def readings(b, m):
-    """``M m`` per BPM from the readout parameters ``b`` (BPM by BPM), written out by hand."""
+    """``M m + o`` per BPM from the readout parameters ``b`` (BPM by BPM), written out by hand."""
     k = len(b) // N_BPM
     p = b.reshape(N_BPM, k)
-    theta = p[:, 2] if k == 3 else np.zeros(N_BPM)
+    theta = p[:, 2] if k > 2 else np.zeros(N_BPM)
     c, s = np.cos(theta), np.sin(theta)
-    return np.array([(1 + p[:, 0]) * (c * m[0] + s * m[1]), (1 + p[:, 1]) * (-s * m[0] + c * m[1])])
+    out = np.array([(1 + p[:, 0]) * (c * m[0] + s * m[1]), (1 + p[:, 1]) * (-s * m[0] + c * m[1])])
+    for i, plane in enumerate(OFFSET_PLANES[k]):
+        out[plane] += p[:, 3 + i]
+    return out
 
 
 def residual_vector(q, g, b):
@@ -78,7 +89,11 @@ def residual_vector(q, g, b):
 def blocks_at(q, g, b):
     k = len(b) // N_BPM
     blocks = CalibrationBlocks(N_Q, N_G, len(b), k)
-    m, dm, _ = readout_matrices(b.reshape(N_BPM, k))
+    params = b.reshape(N_BPM, k)
+    m, dm, _ = readout_matrices(params[:, : n_matrix(k)])
+    offset = np.zeros((N_BPM, 2))
+    for i, plane in enumerate(OFFSET_PLANES[k]):
+        offset[:, plane] = params[:, 3 + i]
     for s in SERIES:
         orb, jac, d_gain = orbit(s, q, g)
         add_series(
@@ -89,7 +104,7 @@ def blocks_at(q, g, b):
             s["targets"],
             s["weights"],
             [0, 1],
-            (m, dm),
+            (m, dm, offset, list(OFFSET_PLANES[k])),
             np.arange(N_BPM),
             [s["corr"]],
         )
@@ -109,7 +124,7 @@ def dense_bb(blocks):
     return block_diag(*blocks.hess_bb)
 
 
-@pytest.mark.parametrize("per_bpm", [2, 3])
+@pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
 def test_blocks_match_finite_difference(per_bpm):
     q, g, b = point(per_bpm)
     blocks = blocks_at(q, g, b)
@@ -125,7 +140,7 @@ def test_blocks_match_finite_difference(per_bpm):
     assert np.allclose(grad, fd, rtol=1e-5, atol=1e-7)
 
 
-@pytest.mark.parametrize("per_bpm", [2, 3])
+@pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
 def test_gauss_newton_hessian_matches_jacobian(per_bpm):
     q, g, b = point(per_bpm)
     blocks = blocks_at(q, g, b)
@@ -148,7 +163,7 @@ def test_gauss_newton_hessian_matches_jacobian(per_bpm):
     assert np.allclose(dense_bb(blocks), hess[n_u:, n_u:], rtol=1e-5, atol=1e-7)
 
 
-@pytest.mark.parametrize("per_bpm", [2, 3])
+@pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
 def test_schur_step_equals_dense_step(per_bpm):
     q, g, b = point(per_bpm)
     blocks = blocks_at(q, g, b)

@@ -80,6 +80,7 @@ class _CalibratedProblem(LMProblem):
         b_names: list[str],
         sigma_q: np.ndarray,
         zero_mean: np.ndarray | None,
+        zero_mean_q: np.ndarray | None,
         b_priors: Priors,
     ) -> None:
         self.fitter = fitter
@@ -88,13 +89,15 @@ class _CalibratedProblem(LMProblem):
         self.names = knob_names + g_names + b_names
         self.n_q, self.n_g = len(knob_names), len(g_names)
         self.priors = calibration_priors(
-            self.n_q, self.n_g, fitter.sigma_corrector, sigma_q, zero_mean
+            self.n_q, self.n_g, fitter.sigma_corrector, sigma_q, zero_mean, zero_mean_q
         )
         self.b_priors = b_priors
         self.loss_only_trials = fitter.loss_only_trials
         self.b = np.zeros(len(b_names))
         self.ridge_b = inverse_variances(
-            readout_sigmas(b_names, fitter.sigma_bpm, fitter.sigma_bpm_roll)
+            readout_sigmas(
+                b_names, fitter.sigma_bpm, fitter.sigma_bpm_roll, fitter.sigma_bpm_offset
+            )
         )
         self.best_b = np.zeros(len(b_names))
         self.best_blocks: CalibrationBlocks | None = None
@@ -170,12 +173,15 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
     is over the magnet knobs and the corrector gains only. ``sigma_bpm`` / ``sigma_corrector`` are Gaussian priors that
     also fix the ``b``/``g`` scale degeneracy. ``sigma_bpm_roll`` (rad) also fits one roll per BPM (MAD tilt
     convention, :mod:`accelmo.fitting.bpm_readout`); rolls need ``x`` and ``y`` observables in every series.
+    ``bpm_offset_planes`` also fits one BPM offset per BPM in each of those planes (orbit units, Gaussian prior
+    ``sigma_bpm_offset``); it acts on absolute orbit planes only, as it cancels in an orbit difference.
     ``knob_sigmas`` is the magnet-knob prior of :class:`LMFitter`. After the fit, :attr:`calibration_result` holds every gain.
 
     With ``fit_corrector_gains=False`` only the BPM gains are fitted: no kick is scaled and ``sigma_corrector`` is unused. This is the
     mode for absolute orbits, where every corrector's standing kick is part of the orbit and only the correctors some series sets could
     be given a gain. ``corrector_gain_pattern`` (regex, full match on the upper-case corrector name) gives a gain only to the
-    correctors it matches; the others' kicks are taken as exact. ``zero_mean_gain_pattern`` holds the mean gain of the fitted
+    correctors it matches; the others' kicks are taken as exact. ``zero_mean_knob_pattern`` (regex, full match on the knob
+    name) holds the mean of the matching magnet knobs at 0: a fitted common ``pt`` shift is degenerate with the mean bend kick. ``zero_mean_gain_pattern`` holds the mean gain of the fitted
     correctors it matches at 0, removing the common scale those correctors share with the BPM gains (it goes to the BPMs).
     ``zero_mean_gain_planes`` holds the mean BPM gain of each named plane at 0 instead (the scale goes to
     that plane's correctors) and logs a warning at every fit. ``zero_mean_roll`` holds the mean BPM roll at 0.
@@ -201,12 +207,15 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         *,
         sigma_bpm: float = 1e-2,
         sigma_bpm_roll: float | None = None,
+        bpm_offset_planes: tuple[str, ...] = (),
+        sigma_bpm_offset: float = 1e-3,
         sigma_corrector: float = 1e-2,
         loss_only_trials: bool = True,
         kick_prefix: str = "k_",
         fit_corrector_gains: bool = True,
         corrector_gain_pattern: str | None = None,
         zero_mean_gain_pattern: str | None = None,
+        zero_mean_knob_pattern: str | None = None,
         zero_mean_gain_planes: tuple[str, ...] = (),
         zero_mean_roll: bool = False,
         b2_errors: Path | None = None,
@@ -216,6 +225,7 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         self.fit_corrector_gains = bool(fit_corrector_gains)
         self.corrector_gain_pattern = corrector_gain_pattern
         self.zero_mean_gain_pattern = zero_mean_gain_pattern
+        self.zero_mean_knob_pattern = zero_mean_knob_pattern
         self.zero_mean_gain_planes = tuple(zero_mean_gain_planes)
         self.zero_mean_roll = bool(zero_mean_roll)
         #: Evaluate each trial point with the loss alone (plain closed-orbit solves, no knob derivatives) and run the full
@@ -223,6 +233,8 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         self.loss_only_trials = bool(loss_only_trials)
         self.sigma_bpm = float(sigma_bpm)
         self.sigma_bpm_roll = None if sigma_bpm_roll is None else float(sigma_bpm_roll)
+        self.bpm_offset_planes = tuple(bpm_offset_planes)
+        self.sigma_bpm_offset = float(sigma_bpm_offset)
         self.sigma_corrector = float(sigma_corrector)
         self._attached: dict[
             str, shared_memory.SharedMemory
@@ -272,7 +284,9 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
                 if self.corrector_gain_pattern is None
                 or re.fullmatch(self.corrector_gain_pattern, corrector)
             )
-        readout = ReadoutLayout(bpms, rolls=self.sigma_bpm_roll is not None)
+        readout = ReadoutLayout(
+            bpms, rolls=self.sigma_bpm_roll is not None, offset_planes=self.bpm_offset_planes
+        )
         self.calibration_spec = CalibrationSpec(readout, correctors, self.kick_prefix)
         for _, data in payloads:
             data.calibration = self.calibration_spec
@@ -341,6 +355,20 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
     def _extra_uncertainties(self) -> dict[str, float]:
         return dict(self.calibration_uncertainty)
 
+    def _zero_mean_knobs(self, knob_names: list[str]) -> np.ndarray | None:
+        """Indices of the magnet knobs whose mean is held at 0, ``None`` without a pattern."""
+        if self.zero_mean_knob_pattern is None:
+            return None
+        group = np.array(
+            [i for i, k in enumerate(knob_names) if re.fullmatch(self.zero_mean_knob_pattern, k)],
+            dtype=int,
+        )
+        if not len(group):
+            raise ValueError(
+                f"zero_mean_knob_pattern {self.zero_mean_knob_pattern!r} matches no knob"
+            )
+        return group
+
     def _zero_mean_correctors(self, correctors: tuple[str, ...]) -> np.ndarray | None:
         """Indices of the correctors whose mean gain is held at 0, ``None`` without a pattern."""
         if self.zero_mean_gain_pattern is None:
@@ -376,13 +404,16 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
             [
                 self.knob_sigma,
                 np.full(len(g_names), self.sigma_corrector),
-                readout_sigmas(b_names, self.sigma_bpm, self.sigma_bpm_roll),
+                readout_sigmas(b_names, self.sigma_bpm, self.sigma_bpm_roll, self.sigma_bpm_offset),
             ]
         )
         priors: list[Prior] = []
         correctors = self._zero_mean_correctors(spec.correctors)
         if correctors is not None:
             priors.append(mean_prior("corrector gain mean", n_q + correctors, n, ZERO_MEAN_SIGMA))
+        knobs = self._zero_mean_knobs(list(self.machine.knob_names))
+        if knobs is not None:
+            priors.append(mean_prior("knob mean", knobs, n, ZERO_MEAN_SIGMA))
         priors += self._bpm_mean_priors(names)
         initial = np.array([float(self.machine.initial_knobs.get(name, 0.0)) for name in names])
         pool = WorkerPool()
@@ -415,13 +446,22 @@ class CalibratedClosedOrbitFitter(ClosedOrbitFitter):
         u = np.zeros(n_q + n_g)
         u[:n_q] = [float(self.machine.initial_knobs[name]) for name in knob_names]
         zero_mean = self._zero_mean_correctors(spec.correctors)
+        zero_mean_q = self._zero_mean_knobs(knob_names)
 
         b_priors = Priors(self._bpm_mean_priors(b_names), len(b_names))
         if self.zero_mean_gain_planes:
             LOGGER.warning(ZERO_MEAN_GAIN_WARNING, self.zero_mean_gain_planes)
 
         problem = _CalibratedProblem(
-            self, channels, knob_names, g_names, b_names, self.knob_sigma, zero_mean, b_priors
+            self,
+            channels,
+            knob_names,
+            g_names,
+            b_names,
+            self.knob_sigma,
+            zero_mean,
+            zero_mean_q,
+            b_priors,
         )
         self.begin_dashboard_fit(knob_names + g_names, u, gain_names=g_names)
         optimiser, self.diagnostics = run_levenberg_marquardt(

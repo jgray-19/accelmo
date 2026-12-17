@@ -36,6 +36,8 @@ LOGGER = logging.getLogger(__name__)
 CLOSED_ORBIT_MULTIPOLE_KICKS = 7
 #: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
 SECOND_DERIVATIVES = False
+#: Gain step of the corrector-gain differences; the orbit is linear in a kick to far below this.
+GAIN_STEP = 0.1
 #: Knob suffix -> the element field it drives, for the fields xtrack holds as plain doubles only
 #: (not in the element's ``_float_or_tpsa_fields``): such a knob cannot be a TPSA parameter.
 NON_TPSA_KNOBS = {".tilt": "rot_s_rad", ".volt": "ACDipole volt"}
@@ -255,8 +257,6 @@ class ClosedOrbitEngine:
         del worker_id, logfile, live_variables  # expressions cost nothing when tracking
         if observe_end:
             raise NotImplementedError("xtrack backend: no tune row (observe_end)")
-        if extra_knobs is not None:
-            raise NotImplementedError("xtrack backend: no corrector calibration (extra_knobs)")
         if optics_names:
             raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
         self.model = _model(config, init_knobs)
@@ -274,6 +274,10 @@ class ClosedOrbitEngine:
         self.fit_pt = False
         self.params = _Parametric(self.model, self.knob_names)
         self.solver = ClosedOrbitSolver(self.model, self.params, _monomials(len(self.knob_names)))
+        #: Corrector-gain knobs, the Jacobian columns after the magnet knobs.
+        self.gain_knobs = list(extra_knobs or ())
+        self.knob_names += self.gain_knobs  # as MAD-NG: the workers count their columns
+        self.scaled: dict[str, tuple[str, float]] = {}  # gain knob -> (global, kick)
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_knobs`."""
@@ -297,11 +301,32 @@ class ClosedOrbitEngine:
 
     def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
-        return self.solver.solve(observables, jacobian=jacobian)
+        solution = self.solver.solve(observables, jacobian=jacobian)
+        if solution is None or not jacobian or not self.gain_knobs:
+            return solution
+        # xsuite's thin correctors take no TPSA parameter, hence differences
+        columns = np.zeros((*solution.jacobian.shape[:2], len(self.gain_knobs)))
+        for i, knob in enumerate(self.gain_knobs):
+            if knob not in self.scaled:
+                continue
+            name, kick = self.scaled[knob]
+            value = self.model.get_vars([name])[name]
+            orbits = []
+            for sign in (1, -1):
+                self.model.set_vars({name: value + sign * GAIN_STEP * kick})
+                orbits.append(self.solver.solve(observables, jacobian=False))
+            self.model.set_vars({name: value})
+            if None in orbits:
+                return None
+            columns[:, :, i] = (orbits[0].values - orbits[1].values) / (2 * GAIN_STEP)
+        return ClosedSolution(
+            solution.names, solution.values, np.concatenate([solution.jacobian, columns], axis=2)
+        )
 
     def scale_globals(self, scaled: Sequence[tuple[str, float, float, str]]) -> None:
-        """Corrector calibration needs ``extra_knobs``, which this backend refuses."""
-        raise NotImplementedError("xtrack backend: no corrector calibration (scale_globals)")
+        """Set each global ``name`` to ``kick * gain`` and note the gain knob that scales it."""
+        self.model.set_vars({name: kick * gain for name, kick, gain, _ in scaled})
+        self.scaled = {knob: (name, kick) for name, kick, _, knob in scaled}
 
     def close(self) -> None:
         """Release the line."""

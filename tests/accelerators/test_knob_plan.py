@@ -16,7 +16,7 @@ QUADS = ("BR.QFO111", "BR.QFO112", "BR.QDE11")
 def _members(accelerator: PSB) -> dict[tuple[str, str], tuple[str, float]]:
     elements = [Element(name, "quadrupole", frozenset({"k1"})) for name in QUADS]
     plan = plan_knobs(accelerator, elements)
-    return {(m.element, m.attribute): (m.knob, m.sign) for m in plan.members}
+    return {(m.element, m.attribute): (m.knob, m.weight) for m in plan.members}
 
 
 def test_differential_cell_tilt_shares_one_knob_with_opposite_signs(seq_psb: Path) -> None:
@@ -63,4 +63,4 @@ def test_k1_stays_unsigned_with_differential_tilt(seq_psb: Path) -> None:
         differential_cell_tilt=True,
     )
     elements = [Element(name, "quadrupole", frozenset({"k1"})) for name in QUADS]
-    assert all(m.sign == 1.0 for m in plan_knobs(accelerator, elements).members)
+    assert all(m.weight == 1.0 for m in plan_knobs(accelerator, elements).members)

@@ -21,13 +21,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.fitting.config import OutputConfig
+from accelmo.fitting.config import OutputConfig, SequenceConfig
+from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
     ClosedOrbitMeasurement,
     ClosedOrbitSeries,
+    LevenbergMarquardtConfig,
 )
+from accelmo.poco.calibrated import CalibratedClosedOrbitFitter
 from tests.support.calibrated_orbit import _fitter, _series
-from tests.support.closed_orbit import STATES, TRIM, _orbit, _quad_globals, _truth
+from tests.support.closed_orbit import KWARGS, STATES, TRIM, _orbit, _quad_globals, _truth
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -421,3 +424,83 @@ def test_corrector_gain_uncertainties_match_the_scatter_over_noise_seeds(seq_k: 
 
     assert 0.6 < float(np.std(z)) < 1.5, f"std of z = {np.std(z):.3f}"
     assert abs(float(np.mean(z))) < 0.6, f"mean of z = {np.mean(z):.3f}"
+
+
+def test_common_pt_shift_is_recovered_from_absolute_orbits(seq_psb: Path) -> None:
+    """Orbits measured at pt_i + shift are fitted with the pt_i given, one shift shared by every orbit.
+
+    The machine is perfect, so the dispersion orbit is the only signal; the spread of the three pt_i
+    fixes the BPM gain and the common shift is the intercept.
+    """
+    shift = 3e-4
+    pts = (-1e-3, 0.0, 1e-3)
+    truth = dict.fromkeys(_truth(seq_psb), 0.0)
+    series = []
+    for pt in pts:
+        orbit = _orbit(seq_psb, truth, {}, pt=pt + shift)
+        orbit[["ERRX", "ERRY"]] = 1e-6
+        series.append(
+            ClosedOrbitSeries(
+                (ClosedOrbitMeasurement(orbit, pt=pt),),
+                machine_state={},
+                absolute_planes=("x", "y"),
+                label=f"pt{pt:+g}",
+            )
+        )
+    fitter = CalibratedClosedOrbitFitter(
+        accelerator=PSB(ring=3, sequence_file=seq_psb, optimise_energy=True, **KWARGS),
+        sequence_config=SequenceConfig(magnet_range="$start/$end"),
+        series=series,
+        lm_config=LevenbergMarquardtConfig(max_iterations=40),
+        fit_corrector_gains=False,
+        sigma_bpm=0.1,
+        knob_sigmas={"dx": 1e-9, "dy": 1e-9, "pt": 1e-2},
+        kick_prefix="kbr3",
+    )
+    try:
+        result = fitter.run()
+    finally:
+        fitter.close()
+
+    assert result.fit_knobs["pt"] == pytest.approx(shift, abs=2e-6)
+
+
+def test_pt_shift_is_recovered_with_free_bends_held_at_zero_mean(seq_psb: Path) -> None:
+    """A common pt shift is degenerate with the mean bend kick; with that mean held at 0 the shift is recovered and the bends stay at 0."""
+    shift = 3e-4
+    pts = (-1e-3, 0.0, 1e-3)
+    truth = dict.fromkeys(_truth(seq_psb), 0.0)
+    series = []
+    for pt in pts:
+        orbit = _orbit(seq_psb, truth, {}, pt=pt + shift)
+        orbit[["ERRX", "ERRY"]] = 1e-6
+        series.append(
+            ClosedOrbitSeries(
+                (ClosedOrbitMeasurement(orbit, pt=pt),),
+                machine_state={},
+                absolute_planes=("x", "y"),
+                label=f"pt{pt:+g}",
+            )
+        )
+    fitter = CalibratedClosedOrbitFitter(
+        accelerator=PSB(
+            ring=3, sequence_file=seq_psb, optimise_energy=True, errors={"bend": {"k0"}}, **KWARGS
+        ),
+        sequence_config=SequenceConfig(magnet_range="$start/$end"),
+        series=series,
+        lm_config=LevenbergMarquardtConfig(max_iterations=40),
+        fit_corrector_gains=False,
+        sigma_bpm=0.1,
+        knob_sigmas={"dx": 1e-9, "dy": 1e-9, "pt": 1e-2, "dk0l": 1e-3},
+        zero_mean_knob_pattern=r".*\.dk0l",
+        kick_prefix="kbr3",
+    )
+    try:
+        result = fitter.run()
+    finally:
+        fitter.close()
+
+    bends = [value for name, value in result.fit_knobs.items() if name.endswith(".dk0l")]
+    assert len(bends) > 1
+    assert result.fit_knobs["pt"] == pytest.approx(shift, abs=2e-6)
+    assert np.mean(bends) == pytest.approx(0.0, abs=1e-8)

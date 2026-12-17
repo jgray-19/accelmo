@@ -8,6 +8,7 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.machine.accelerators import PSB
+from accelmo.machine.accelerators.base import KnobGroupRule
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -160,3 +161,87 @@ def test_grouped_bend_kick_knob_kicks_both_bends_of_a_cell(seq_psb: Path) -> Non
     assert after[0] - before[0] == pytest.approx(1e-3, abs=1e-12)
     assert after[1] - before[1] == pytest.approx(1e-3, abs=1e-12)
     assert after[2] == before[2]
+
+
+@pytest.mark.slow
+def test_triplet_knob_shifts_both_qfo_and_the_qde_of_a_cell_equally(seq_psb: Path) -> None:
+    interface = MadInterface(
+        PSB(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}, group_triplets_by_cell=True),
+        create_knobs=True,
+    )
+    names = tuple(
+        f"loaded_sequence['BR.{magnet}'].dknl[2]" for magnet in ("QFO11", "QFO12", "QDE1", "QFO21")
+    )
+    try:
+        knobs = [k for k in interface.knob_names if k.endswith(".dk1l")]
+        before = interface.mad.recv_vars(*names)
+        interface.update_knob_values({"BR.QCELL1.dk1l": 1e-3})
+        after = interface.mad.recv_vars(*names)
+    finally:
+        interface.close()
+    assert len(knobs) == 16
+    changes = [a - b for a, b in zip(after, before, strict=True)]
+    assert changes == pytest.approx((1e-3, 1e-3, 1e-3, 0.0), abs=1e-12)
+
+
+class _WeightedTriplet(PSB):
+    """One shared dk1l per cell; the QDE takes -0.5 of it."""
+
+    def knob_group_rules(self):
+        k1 = frozenset({"k1"})
+        return (
+            KnobGroupRule("quadrupole", k1, r"^BR%.QFO(%d+)%d$", "BR.QCELL%1"),
+            KnobGroupRule("quadrupole", k1, r"^BR%.QDE(%d+)$", "BR.QCELL%1", -0.5),
+        )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("triplets", "gradients"), [(False, 48), (True, 16)])
+def test_differential_cell_tilt_without_grouped_qfo_gradients(
+    seq_psb: Path, triplets: bool, gradients: int
+) -> None:
+    interface = MadInterface(
+        PSB(
+            ring=3,
+            sequence_file=seq_psb,
+            errors={"quad": {"k1"}},
+            misalignments={"quad": {"tilt"}},
+            differential_cell_tilt=True,
+            group_triplets_by_cell=triplets,
+        ),
+        create_knobs=True,
+    )
+    try:
+        names = interface.knob_names
+        interface.update_knob_values({"BR.QCELL1.tilt": 1e-3})
+        values = interface.mad.recv_vars(
+            "loaded_sequence['BR.QFO11'].tilt",
+            "loaded_sequence['BR.QFO12'].tilt",
+            "loaded_sequence['BR.QDE1'].tilt",
+            "loaded_sequence['BR.QFO21'].tilt",
+        )
+    finally:
+        interface.close()
+    assert len([k for k in names if k.endswith(".tilt")]) == 16
+    assert len([k for k in names if k.endswith(".dk1l")]) == gradients
+    assert values[:3] == pytest.approx((1e-3, 1e-3, -1e-3), abs=1e-15)
+    assert abs(values[3]) < 1e-8
+
+
+@pytest.mark.slow
+def test_group_rule_weight_scales_each_member_of_a_shared_knob(seq_psb: Path) -> None:
+    interface = MadInterface(
+        _WeightedTriplet(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}),
+        create_knobs=True,
+    )
+    names = tuple(
+        f"loaded_sequence['BR.{magnet}'].dknl[2]" for magnet in ("QFO11", "QFO12", "QDE1", "QFO21")
+    )
+    try:
+        before = interface.mad.recv_vars(*names)
+        interface.update_knob_values({"BR.QCELL1.dk1l": 1e-3})
+        after = interface.mad.recv_vars(*names)
+    finally:
+        interface.close()
+    changes = [a - b for a, b in zip(after, before, strict=True)]
+    assert changes == pytest.approx((1e-3, 1e-3, -0.5e-3, 0.0), abs=1e-12)

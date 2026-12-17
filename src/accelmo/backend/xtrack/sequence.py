@@ -26,6 +26,8 @@ KINDS = {
     "marker",
 }
 _DECLARATION = re.compile(r"^\s*([A-Za-z_][\w.$]*)\s*:\s*([A-Za-z_][\w.$]*)", re.MULTILINE)
+_NAME_DOLLAR = re.compile(r"(?<=\w)\$(?=\w)")
+_KILL_FRINGE = re.compile(r"\bkill_(ent|exi)_fringe\s*:?=\s*true\b", re.IGNORECASE)
 
 
 def madx_element_kinds(sequence_file: Path) -> dict[str, str]:
@@ -44,6 +46,17 @@ def madx_element_kinds(sequence_file: Path) -> dict[str, str]:
     return kinds
 
 
+def madx_killed_fringes(sequence_file: Path) -> dict[str, set[str]]:
+    """Faces (``ent``, ``exi``) without a fringe per lower-case element; xsuite's loader drops them."""
+    killed = {}
+    for statement in sequence_file.read_text().split(";"):
+        declaration = _DECLARATION.search(statement)
+        faces = {face.lower() for face in _KILL_FRINGE.findall(statement)}
+        if declaration and faces:
+            killed[declaration[1].lower()] = faces
+    return killed
+
+
 def range_indices(names: Sequence[str], span: str) -> tuple[int, int]:
     """``first/last`` (``$start``/``$end`` allowed) as inclusive indices into ``names``."""
     first, last = span.split("/")
@@ -59,5 +72,7 @@ def load_environment(sequence_file: Path) -> xt.Environment:
     with sequence_file.with_suffix(".json.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not cache.exists() or sequence_file.stat().st_mtime > cache.stat().st_mtime:
-            xt.load(file=sequence_file, format="madx", _rbend_correct_k0=True).to_json(cache)
+            # xsuite's parser rejects the `$` inside MAD-X names such as `arc10$start`
+            text = _NAME_DOLLAR.sub("_", sequence_file.read_text())
+            xt.load(string=text, format="madx", _rbend_correct_k0=True).to_json(cache)
         return xt.Environment.from_json(cache)

@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 
     from accelmo.machine.accelerators import Accelerator
 
-#: Attributes whose shared knobs may enter an element with a sign (differential cells).
-SIGNED_ATTRIBUTES = frozenset({"tilt", "dy"})
 _INDEXED_MULTIPOLE_RE = re.compile(r"^(knl|ksl)\[(\d+)\]$")
 
 
@@ -37,13 +35,13 @@ class Element(NamedTuple):
 
 
 class KnobMember(NamedTuple):
-    """Element ``element`` takes ``sign * knob`` for ``attribute``."""
+    """Element ``element`` takes ``weight * knob`` for ``attribute``."""
 
     knob: str
     element: str
     kind: str
     attribute: str
-    sign: float
+    weight: float
 
     @property
     def multipole(self) -> MultipoleInfo | None:
@@ -92,6 +90,7 @@ def plan_knobs(accelerator: Accelerator, elements: Iterable[Element]) -> KnobPla
     ]
     members: list[KnobMember] = []
     seen: set[tuple[str, str]] = set()
+    elements = list(elements)
     for element in elements:
         for spec, regex in specs:
             if (
@@ -102,7 +101,7 @@ def plan_knobs(accelerator: Accelerator, elements: Iterable[Element]) -> KnobPla
             ):
                 continue
             seen.add((element.name, spec.attribute))
-            knob, sign = f"{element.name}.{knob_suffix(spec.attribute)}", 1.0
+            knob, weight = f"{element.name}.{knob_suffix(spec.attribute)}", 1.0
             for rule, pattern, replacement in rules:
                 if (
                     rule.kind == spec.kind
@@ -110,11 +109,25 @@ def plan_knobs(accelerator: Accelerator, elements: Iterable[Element]) -> KnobPla
                     and pattern.search(element.name)
                 ):
                     knob = f"{pattern.sub(replacement, element.name, count=1)}.{knob_suffix(spec.attribute)}"
-                    sign = rule.sign
+                    weight = rule.weight
                     break
-            if sign != 1.0 and spec.attribute not in SIGNED_ATTRIBUTES:
-                raise ValueError(f"Signed knob sharing is not supported for {spec.attribute}")
-            members.append(KnobMember(knob, element.name, element.kind, spec.attribute, sign))
+            members.append(KnobMember(knob, element.name, element.kind, spec.attribute, weight))
+
+    kinds = {element.name: element.kind for element in elements}
+    for extra in accelerator.series_knobs():
+        if (extra.element, extra.attribute) not in seen:
+            raise ValueError(
+                f"Series knob on {extra.element} {extra.attribute} needs that attribute fitted on the element"
+            )
+        members.append(
+            KnobMember(
+                f"{extra.element}.{knob_suffix(extra.attribute)}@{extra.tag}",
+                extra.element,
+                kinds[extra.element],
+                extra.attribute,
+                1.0,
+            )
+        )
 
     names = list(dict.fromkeys(member.knob for member in members))
     copies = []

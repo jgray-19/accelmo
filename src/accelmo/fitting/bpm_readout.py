@@ -22,6 +22,10 @@ Momenta are never read. The derivatives are::
 with ``E_xx = diag(1, 0)``, ``E_yy = diag(0, 1)``. The parameters travel in the knob dict
 as ``bpmgain.<x|y>.<BPM>`` and ``bpmroll.<BPM>``.
 
+A closed-orbit fit of absolute orbits may also fit a BPM offset ``o_p`` in the planes of
+``ReadoutLayout.offset_planes``: the reading is ``M m + o`` with ``o`` in the units of the orbit, and
+``∂(reading_a)/∂o_p = δ_ap``. Offsets are not part of :func:`readout_matrices`.
+
 [1] J. Safranek, "Experimental determination of storage ring optics using orbit response
     measurements", Nucl. Instrum. Methods A 388, 27 (1997).
 [2] J. Safranek, G. Portmann, A. Terebilo, C. Steier, "MATLAB-based LOCO", EPAC 2002,
@@ -42,6 +46,7 @@ if TYPE_CHECKING:
 
 GAIN_PREFIX = "bpmgain"
 ROLL_PREFIX = "bpmroll"
+OFFSET_PREFIX = "bpmoffset"
 PLANES = ("x", "y")
 
 
@@ -60,17 +65,37 @@ def bpm_roll_name(bpm: str) -> str:
     return f"{ROLL_PREFIX}.{bpm}"
 
 
+def bpm_offset_name(plane: str, bpm: str) -> str:
+    """Fit-parameter name of the offset of ``bpm`` in ``plane``."""
+    return f"{OFFSET_PREFIX}.{plane}.{bpm}"
+
+
 def readout_sigmas(
-    names: list[str], gain_sigma: float | None, roll_sigma: float | None
+    names: list[str],
+    gain_sigma: float | None,
+    roll_sigma: float | None,
+    offset_sigma: float | None = None,
 ) -> np.ndarray:
     """Prior width of each readout parameter of ``names``; 0 where its kind has none."""
     rolls = set(roll_names(names))
-    return np.array([(roll_sigma if name in rolls else gain_sigma) or 0.0 for name in names])
+    return np.array(
+        [
+            (
+                roll_sigma
+                if name in rolls
+                else offset_sigma
+                if name.startswith(f"{OFFSET_PREFIX}.")
+                else gain_sigma
+            )
+            or 0.0
+            for name in names
+        ]
+    )
 
 
 def is_bpm_readout(name: str) -> bool:
-    """True if ``name`` is a BPM gain or roll parameter."""
-    return name.startswith((f"{GAIN_PREFIX}.", f"{ROLL_PREFIX}."))
+    """True if ``name`` is a BPM gain, roll or offset parameter."""
+    return name.startswith((f"{GAIN_PREFIX}.", f"{ROLL_PREFIX}.", f"{OFFSET_PREFIX}."))
 
 
 def without_bpm_readout(knobs: dict[str, float]) -> dict[str, float]:
@@ -116,15 +141,21 @@ def bpm_gains(knobs: dict[str, float], plane: str, bpms: list[str] | tuple[str, 
 
 @dataclass(frozen=True)
 class ReadoutLayout:
-    """The fitted readout parameters: per BPM ``gx, gy`` and, with ``rolls``, ``θ``."""
+    """The fitted readout parameters: per BPM ``gx, gy``, with ``rolls`` ``θ``, then one offset per ``offset_planes``."""
 
     bpms: tuple[str, ...] = ()
     rolls: bool = False
+    offset_planes: tuple[str, ...] = ()
+
+    @property
+    def n_matrix(self) -> int:
+        """Parameters per BPM that enter ``M``: the gains and the roll."""
+        return 3 if self.rolls else 2
 
     @property
     def per_bpm(self) -> int:
         """Parameters per BPM."""
-        return 3 if self.rolls else 2
+        return self.n_matrix + len(self.offset_planes)
 
     @property
     def size(self) -> int:
@@ -134,7 +165,9 @@ class ReadoutLayout:
     def bpm_names(self, bpm: str) -> list[str]:
         """The parameter names of one BPM, in layout order."""
         names = [bpm_gain_name(plane, bpm) for plane in PLANES]
-        return [*names, bpm_roll_name(bpm)] if self.rolls else names
+        if self.rolls:
+            names.append(bpm_roll_name(bpm))
+        return [*names, *(bpm_offset_name(plane, bpm) for plane in self.offset_planes)]
 
     @property
     def names(self) -> list[str]:
@@ -146,6 +179,13 @@ class ReadoutLayout:
         return np.array(
             [[knobs.get(name, 0.0) for name in self.bpm_names(bpm)] for bpm in self.bpms]
         ).reshape(len(self.bpms), self.per_bpm)
+
+    def offsets(self, params: np.ndarray) -> np.ndarray:
+        """``(n_bpms, 2)`` offsets in plane order (x, y) from ``params``; 0 in planes without one."""
+        out = np.zeros((len(self.bpms), 2))
+        for i, plane in enumerate(self.offset_planes):
+            out[:, PLANES.index(plane)] = params[:, self.n_matrix + i]
+        return out
 
     def point_index(self, point_names: list[str]) -> np.ndarray:
         """Index of each observation point's BPM in ``bpms``; -1 for points with no readout."""
@@ -160,7 +200,7 @@ NO_READOUT = ReadoutLayout()
 def readout_matrices(params: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``M = G R(θ)``, ``∂M/∂p`` and ``∂²M/∂p∂q`` (module docstring) per BPM.
 
-    ``params`` is ``(n, k)`` with ``p = (gx, gy)`` or ``(gx, gy, θ)``. Shapes ``(n, 2, 2)``,
+    ``params`` is ``(n, k)`` with ``p = (gx, gy)`` or ``(gx, gy, θ)`` (offsets are not passed). Shapes ``(n, 2, 2)``,
     ``(n, k, 2, 2)`` and ``(n, k, k, 2, 2)``.
     """
     n, k = params.shape
