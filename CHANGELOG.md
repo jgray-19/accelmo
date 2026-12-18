@@ -2,7 +2,32 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the package is alpha and the API may change in any release.
 
-## [0.0.3]
+## [0.0.5] - 2026-12-18
+
+### Changed
+- Require `pymadng-utils>=0.0.6` and `xsuite>=0.72.0` (xtrack TPSA API: `truncation_order`, `evaluate_jacobian`, `KnobParameters(line, descriptor)`).
+- The xtrack `TrackingEngine` resets one `ParticlesTpsa` per start instead of building a new one for every track.
+- `MadInterface` no longer applies `quadrupole_fringe` and `dipole_fshift` itself.
+
+## [0.0.4] - 2026-12-17
+
+### Added
+- Calibrated closed-orbit fits: `bpm_offset_planes` and `sigma_bpm_offset` fit one BPM offset per BPM in each given plane (absolute orbit planes only); `zero_mean_knob_pattern` holds the mean of the matching magnet knobs at 0.
+- Series knobs: `Accelerator.series_knobs()` returns `SeriesKnob(element, attribute, tag)`; the knob `<element>.<suffix>@<tag>` acts only in series whose `working_point` sets `gate_<tag>` to 1. `ClosedOrbitSeries` takes `working_point`.
+- `Accelerator.expand_knobs`, `expand_covariance` and `group_elements`: shared-knob results and covariances are expanded to physical knobs for any accelerator.
+- PSB option `group_triplets_by_cell`: one gradient error `BR.QCELL<c>.dk1l` per cell, added to QFO<c>1/2 and QDE<c>.
+- Accelerator option `dipole_mult_fringe` (hard-edge multipole fringe of the dipoles, both codes).
+- xtrack backend: corrector-gain fits (`extra_knobs`, gain columns by central differences), bends with a normal gradient, `kill_ent_fringe` / `kill_exi_fringe` of the MAD-X sequence, and `$` in MAD-X element names.
+- `analysis.analyse_correlations` classifies `corrgain.*` knobs.
+
+### Changed
+- Shared-knob `sign` is now `weight` (`KnobGroupRule.weight`, `KnobMember.weight`, MAD-NG `knob_weight`) and is allowed for every attribute, not only `tilt` and `dy`.
+- `differential_cell_tilt` and `differential_cell_dy` no longer need `group_quadrupoles_by_cell`.
+- A fitted `pt` in a closed-orbit fit is a common shift of every measurement's `pt`, also with corrector-gain knobs; its Jacobian column follows the magnet knobs and precedes the gain columns. It needs absolute planes only.
+- xtrack bend edges are `dipole-only`; the multipole edge is set on gradient bends only with `dipole_mult_fringe`.
+- `xsuite>=0.71.1` is in the `xtrack` dependency group.
+
+## [0.0.3] - 2026-12-13
 
 ### Added
 - `analysis.analyse_correlations` and `plot_correlations`: tie factors, correlated pairs and tightest and loosest knob combinations of a fit's covariance.

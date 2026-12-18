@@ -13,7 +13,7 @@ authors:
   given-names: Joshua
   orcid: "https://orcid.org/0009-0003-4396-6286"
 
-version: 0.0.3
+version: 0.0.5
 repository-code: "https://github.com/jgray-19/accelmo"
 license: MIT
 keywords:
