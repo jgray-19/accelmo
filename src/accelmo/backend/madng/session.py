@@ -89,15 +89,11 @@ class MadInterface(KnobMadInterface):
             py_name=py_name,
             debug=debug,
         )
-        if accelerator.quadrupole_fringe:
-            self.enable_quadrupole_fringe()
         if accelerator.dipole_mult_fringe:
             self.mad.send(
                 "loaded_sequence:foreach(\\e -> do e.fringe = MAD.gfunc.fset(e.fringe, MAD.element.flags.fringe.mult) end, "
                 "{select=\\e -> e.kind == 'sbend' or e.kind == 'rbend'})"
             )
-        if not accelerator.dipole_fshift:
-            self.disable_dipole_fshift()
 
         self.accelerator = accelerator
         self.magnet_range = magnet_range

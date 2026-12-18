@@ -121,3 +121,32 @@ def test_reference_particle_is_the_accelerators(seq_psb: Path) -> None:
     model.close()
     np.testing.assert_allclose(reference.mass0, ELECTRON_MASS_GEV * 1e9, rtol=1e-12)
     np.testing.assert_allclose(reference.energy0[0], accelerator.energy * 1e9, rtol=1e-12)
+
+
+def test_a_start_tracks_identically_after_other_starts(seq_psb: Path) -> None:
+    """The engine resets one particle in place: a start repeated after others gives the same result."""
+    names, bpms = _knob_names(seq_psb, "madng")
+    knobs = {name: 1e-3 * (i % 3 - 1) for i, name in enumerate(names)}
+    config = WorkerConfig(accelerator=_accelerator(seq_psb, "xtrack"), magnet_range="$start/$end")
+    plan = TrackRequest(
+        geometry=TrackGeometry(start_bpm=bpms[0], end_bpm=bpms[-1]),
+        observables=("x", "px", "y", "py"),
+        batch_size=3,
+        num_batches=1,
+        validation=False,
+        file_index=0,
+        turn_offset=0,
+    )
+    engine = get_backend("xtrack").TrackingEngine(config, plan, knobs, worker_id=0)
+    start_a = [1e-3, 1e-4, -1e-3, 5e-5, 0, 0]
+    start_b = [-2e-3, 3e-4, 1e-3, -1e-4, 0, 0]
+    engine.load_particles([[start_a, start_b, start_a]], [[1e-3, -2e-3, 1e-3]])
+    engine.set_knobs(knobs)
+    engine.set_pts(0.0, 0, 0)
+    result = engine.track(0, start_derivatives=True)
+    engine.close()
+    assert not np.array_equal(result.obs["x"][0], result.obs["x"][1])
+    for observable in result.obs:
+        np.testing.assert_array_equal(result.obs[observable][0], result.obs[observable][2])
+        np.testing.assert_array_equal(result.d_dk[observable][0], result.d_dk[observable][2])
+        np.testing.assert_array_equal(result.d_dc0[observable][0], result.d_dc0[observable][2])
