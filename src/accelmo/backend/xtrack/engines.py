@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import madng_tpsa
 import numpy as np
 import xtrack.tpsa as xtpsa
-from xtrack.tpsa._knobs import KnobParameters
+from xtrack.tpsa import KnobParameters
 
 from accelmo.backend.protocol import ClosedSolution, TrackResult
 from accelmo.backend.xtrack.closed_orbit import COORD_INDEX, COORDS, ClosedOrbitSolver
@@ -41,6 +41,45 @@ GAIN_STEP = 0.1
 #: Knob suffix -> the element field it drives, for the fields xtrack holds as plain doubles only
 #: (not in the element's ``_float_or_tpsa_fields``): such a knob cannot be a TPSA parameter.
 NON_TPSA_KNOBS = {".tilt": "rot_s_rad", ".volt": "ACDipole volt"}
+
+
+#: Scalars a track changes (a lost particle keeps state 0); a reset restores them from a blank one.
+TRACKED_STATE = ("s", "at_element", "at_turn", "state", "time_s", "t_sim", "reference_turns")
+
+
+class _ReusableParticle:
+    """One ``ParticlesTpsa`` reset in place per start, which is cheaper than building a new one."""
+
+    def __init__(self, model: XtrackModel, descriptor) -> None:
+        ref = model.particle_ref
+        self._kwargs = {
+            "truncation_order": 1,
+            "descriptor": descriptor,
+            "zeta": 0.0,
+            "p0c": ref.p0c[0],
+            "mass0": ref.mass0,
+            "q0": ref.q0,
+        }
+        self._blank = xtpsa.ParticlesTpsa(x=0.0, px=0.0, y=0.0, py=0.0, ptau=0.0, **self._kwargs)
+        self._beta0 = float(self._blank._xobject.beta0)
+        self._state = {name: getattr(self._blank._xobject, name) for name in TRACKED_STATE}
+        self._particle = xtpsa.ParticlesTpsa(x=0.0, px=0.0, y=0.0, py=0.0, ptau=0.0, **self._kwargs)
+
+    def at(self, coords: np.ndarray, pt: float) -> xtpsa.ParticlesTpsa:
+        """The particle at ``coords`` (x, px, y, py) and ``pt`` with identity derivatives."""
+        particle = self._particle
+        for series, blank in zip(particle.components, self._blank.components, strict=True):
+            series.clear()
+            series.copy_from(blank)
+        for name, value in zip(("x", "px", "y", "py"), coords, strict=True):
+            particle.named_components[name].const_part = float(value)
+        particle.named_components["pzeta"].const_part = pt / self._beta0
+        for name, series in self._blank._extra_coords.items():
+            particle._extra_coords[name].copy_from(series)
+        for name, value in self._state.items():
+            setattr(particle._xobject, name, value)
+        particle.delta  # noqa: B018  # reading a derived coordinate refreshes delta, rvv, rpp
+        return particle
 
 
 def _monomials(n_knobs: int) -> np.ndarray:
@@ -85,9 +124,11 @@ class _Parametric:
                     )
         self.model = model
         self.names = names
-        self.descriptor = madng_tpsa.Descriptor(6, 1, num_params=len(names), param_order=1)
+        self.descriptor = madng_tpsa.Descriptor(
+            var_names=xtpsa.COORDS, order=1, param_names=names, param_order=1
+        )
         self.values = model.knob_values()
-        self.knobs = KnobParameters(model.line, names, self.descriptor) if names else None
+        self.knobs = KnobParameters(model.line, self.descriptor) if names else None
         self.applied = False
 
     def set(self, knobs: Mapping[str, float]) -> None:
@@ -146,6 +187,7 @@ class TrackingEngine(ParticleStarts):
         self.observed = [name.lower() for name in observed]
         self.params = _Parametric(self.model, [] if plan.validation else self.knob_names)
         self.params.apply()
+        self.reusable = _ReusableParticle(self.model, self.params.descriptor)
         self.monomials = _monomials(len(self.params.names))
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
@@ -154,20 +196,8 @@ class TrackingEngine(ParticleStarts):
 
     def _track_one(self, coords: np.ndarray, pt: float) -> np.ndarray | None:
         """``(turns * points, coords, 5 + K)`` coefficients, or ``None`` when lost."""
-        line, ref = self.model.line, self.model.particle_ref
-        particle = xtpsa.ParticlesTpsa(
-            order=1,
-            descriptor=self.params.descriptor,
-            x=coords[0],
-            px=coords[1],
-            y=coords[2],
-            py=coords[3],
-            zeta=0.0,
-            ptau=pt,
-            p0c=ref.p0c[0],
-            mass0=ref.mass0,
-            q0=ref.q0,
-        )
+        line = self.model.line
+        particle = self.reusable.at(coords[:4], pt)
         try:
             line.track(
                 particle,

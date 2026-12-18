@@ -128,7 +128,7 @@ class ClosedOrbitSolver:
         self.params.apply()
         ref = self.model.particle_ref
         particle = xtpsa.ParticlesTpsa(
-            order=1,
+            truncation_order=1,
             descriptor=self.params.descriptor,
             x=orbit.x[0],
             px=orbit.px[0],
@@ -152,9 +152,9 @@ class ClosedOrbitSolver:
             return None
         record = np.asarray(line.tracker.record_multi_element_last_track.coefficients)[0]
         record = record.reshape(len(observed), len(recorded), -1)
-        one_turn = particle.jacobian()[:4, :4]
+        one_turn = particle.evaluate_jacobian()[:4, :4]
         inverse = np.eye(4) - one_turn
-        sensitivity = np.linalg.solve(inverse, particle.param_jacobian()[:4])
+        sensitivity = np.linalg.solve(inverse, particle.evaluate_jacobian(wrt="params")[:4])
         step = np.linalg.solve(inverse, particle.const_part[:4] - _start(orbit))
         values = (record[:, rows, 0] + record[:, rows, 1:5] @ step).T
         jacobian = (record[:, rows, 1:5] @ sensitivity + record[:, rows, 5:]).transpose(1, 0, 2)

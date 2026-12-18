@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "accelmo"
-version = "0.0.4"
+version = "0.0.5"
 description = "Accelerator Effective Lattice Modelling and Optimisation"
 authors = [
     { name = "Joshua Gray" },
@@ -17,7 +17,7 @@ dependencies = [
     "threadpoolctl",
     "pandas",
     "tfs-pandas",
-    "pymadng-utils>=0.0.5",
+    "pymadng-utils>=0.0.6",
     "matplotlib",
     "uncertainties",
     "scipy>=1.17.1",
@@ -59,7 +59,7 @@ all = ["accelmo[test,docs,tracking,monitor,dev]"]
 
 [dependency-groups]
 xtrack = [
-    "xsuite>=0.71.1",
+    "xsuite>=0.72.0",
 ]
 dev = [
     "xtrack-tools",
