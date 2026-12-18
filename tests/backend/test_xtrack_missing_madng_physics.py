@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import xtrack as xt
 import xtrack.tpsa as xtpsa
-from xtrack.tpsa._knobs import KnobParameters
+from xtrack.tpsa import KnobParameters
 
 from tests.support.mixed import EXACT_TOL, _assert_within, _closure_diffs, _forward_diffs
 from tests.support.xtrack import (
@@ -104,14 +104,24 @@ def _quadrupole_derivative_error(fringe: bool) -> float:
     step = 1e-6
     fd = (plain(QUAD_K1 + step) - plain(QUAD_K1 - step)) / (2 * step)
     line.vars["kq"] = QUAD_K1
-    descriptor = madng_tpsa.Descriptor(6, 1, num_params=1, param_order=1)
-    knobs = KnobParameters(line, ["kq"], descriptor)
+    descriptor = madng_tpsa.Descriptor(
+        var_names=xtpsa.COORDS, order=1, param_names=["kq"], param_order=1
+    )
+    knobs = KnobParameters(line, descriptor)
     knobs.apply([QUAD_K1])
     p = xtpsa.ParticlesTpsa(
-        order=1, descriptor=descriptor, x=x, px=px, y=y, py=py, zeta=0.0, ptau=0.0, **QUAD_REFERENCE
+        truncation_order=1,
+        descriptor=descriptor,
+        x=x,
+        px=px,
+        y=y,
+        py=py,
+        zeta=0.0,
+        ptau=0.0,
+        **QUAD_REFERENCE,
     )
     line.track(p)
-    tpsa = np.array([p.param_jacobian()[i][0] for i in range(4)])
+    tpsa = p.evaluate_jacobian(wrt="params")[:4, 0]
     knobs.apply_doubles([QUAD_K1])
     assert np.abs(fd).max() > 1e-4
     return float(np.abs(tpsa - fd).max())
