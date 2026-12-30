@@ -9,8 +9,8 @@ import pytest
 from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
 from accelmo.tracking import memory
 from accelmo.tracking.memory import BATCH_OVERHEAD_FRACTION, WORKER_BASE_BYTES, derivative_bytes
+from tests.support.settings import ONE_STEP_LM
 from tests.support.sextupole import sextupole_fitter
-from tests.training.test_uneven_batches import LM
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,7 +31,7 @@ def fitter(tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface) ->
         seq_psb,
         loaded_psb_interface,
         num_batches=None,
-        solver=LM,
+        solver=ONE_STEP_LM,
         runtime=WorkerRuntime(LIMIT),
     )
 

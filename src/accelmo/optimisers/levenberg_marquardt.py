@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -87,6 +87,10 @@ class LevenbergMarquardtOptimiser:
         # Gradient at the best point, kept so a rejected step can be retried from
         # there with the increased damping instead of re-evaluating it unchanged.
         self.best_grad: np.ndarray | None = None
+        self.best_pending = 0.0
+        self.best_damping = self.damping
+        #: The next point is the best one again, taken whatever its loss.
+        self.refreshing = False
         self.prev_loss: float | None = None
         self.stall_count = 0
         self.t = 0
@@ -98,8 +102,14 @@ class LevenbergMarquardtOptimiser:
         grad: np.ndarray,
         hessian: np.ndarray,
         failed: bool = False,
+        pending: float = 0.0,
     ) -> LevenbergMarquardtUpdate:
-        """Accept or reject the current point and return the next parameters."""
+        """Accept or reject the current point and return the next parameters.
+
+        ``pending`` above the loss tolerance at the best point rules out convergence (see
+        :class:`~accelmo.fitting.lm_loop.LMPoint`): instead of stopping, the best point is
+        asked for again.
+        """
         self.t += 1
         params = np.asarray(params, dtype=float)
         grad = np.asarray(grad, dtype=float)
@@ -119,20 +129,20 @@ class LevenbergMarquardtOptimiser:
         )
         self.stall_count = self.stall_count + 1 if stalled else 0
         loss_converged = self.stall_count >= self.config.loss_stall_patience
-        if loss >= self.best.loss:
+        refreshed, self.refreshing = self.refreshing, False
+        if loss >= self.best.loss and not refreshed:
             self._increase_damping()
-            retry = self._retry_from_best(loss, grad_norm, "rejected")
-            if loss_converged:
-                return replace(retry, converged=True, reason="loss_converged")
-            return retry
+            return self._retry_from_best(loss, grad_norm, "rejected", stalled=loss_converged)
 
         self.best.record(loss, params.copy())
         self.best_hessian = hessian.copy()
         self.best_grad = grad.copy()
+        self.best_pending = pending
         self._decrease_damping()
+        self.best_damping = self.damping
         self.prev_loss = float(loss)
 
-        if loss_converged:
+        if loss_converged and self._settled():
             return LevenbergMarquardtUpdate(
                 next_params=params.copy(),
                 accepted=True,
@@ -153,8 +163,13 @@ class LevenbergMarquardtOptimiser:
             reason="accepted",
         )
 
+    def rebase(self, loss: float) -> None:
+        """Compare later points with ``loss``, the best point's loss once it is applied."""
+        self.best.loss = float(loss)
+        self.prev_loss = float(loss)
+
     def _retry_from_best(
-        self, loss: float, grad_norm: float, reason: str
+        self, loss: float, grad_norm: float, reason: str, stalled: bool = False
     ) -> LevenbergMarquardtUpdate:
         """Re-solve a shorter step from the best point with the raised damping.
 
@@ -179,7 +194,20 @@ class LevenbergMarquardtOptimiser:
                 damping=self.damping,
                 reason="no_progress",
             )
-        if self.damping > self.config.lambda_max:
+        exhausted = self.damping > self.config.lambda_max
+        if (exhausted or stalled) and not self._settled():
+            self.refreshing = True
+            self.damping = self.best_damping
+            return LevenbergMarquardtUpdate(
+                next_params=self.best.value.copy(),
+                accepted=False,
+                converged=False,
+                loss=float(loss),
+                grad_norm=grad_norm,
+                damping=self.damping,
+                reason="refresh",
+            )
+        if exhausted:
             # The step has been shortened to nothing without finding an
             # improvement; the best point is as good as this solve gets.
             return LevenbergMarquardtUpdate(
@@ -189,17 +217,22 @@ class LevenbergMarquardtOptimiser:
                 loss=float(loss),
                 grad_norm=grad_norm,
                 damping=self.damping,
-                reason="damping_exhausted",
+                reason="loss_converged" if stalled else "damping_exhausted",
             )
         return LevenbergMarquardtUpdate(
             next_params=self.next_point(self.best.value, self.best_hessian, self.best_grad),
             accepted=False,
-            converged=False,
+            converged=stalled,
             loss=float(loss),
             grad_norm=grad_norm,
             damping=self.damping,
-            reason=reason,
+            reason="loss_converged" if stalled else reason,
         )
+
+    def _settled(self) -> bool:
+        """Whether the best point's pending change is within the loss tolerance."""
+        scale = max(self.config.loss_relative_floor, abs(self.best.loss))
+        return self.best_pending <= self.config.loss_relative_tolerance * scale
 
     def next_point(self, params: np.ndarray, hessian: np.ndarray, grad: np.ndarray) -> np.ndarray:
         """``params`` moved by the LM step, inside :attr:`bounds`."""
@@ -249,6 +282,9 @@ class LevenbergMarquardtOptimiser:
             "best_params": self.best.value.tolist(),
             "best_hessian": None if self.best_hessian is None else self.best_hessian.tolist(),
             "best_grad": None if self.best_grad is None else self.best_grad.tolist(),
+            "best_pending": float(self.best_pending),
+            "best_damping": float(self.best_damping),
+            "refreshing": self.refreshing,
             "prev_loss": self.prev_loss,
             "stall_count": int(self.stall_count),
             "t": int(self.t),
@@ -266,6 +302,9 @@ class LevenbergMarquardtOptimiser:
         self.best_hessian = None if best_hessian is None else np.array(best_hessian, dtype=float)
         best_grad = state.get("best_grad")
         self.best_grad = None if best_grad is None else np.array(best_grad, dtype=float)
+        self.best_pending = float(state["best_pending"])
+        self.best_damping = float(state["best_damping"])
+        self.refreshing = bool(state["refreshing"])
         self.prev_loss = state.get("prev_loss")
         self.stall_count = int(state["stall_count"])
         self.t = int(state["t"])

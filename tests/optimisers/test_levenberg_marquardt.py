@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import numpy as np
 import pytest
 
@@ -273,6 +275,49 @@ def test_lm_stops_at_the_minimum_when_rounding_keeps_the_loss_from_falling() -> 
     assert not any(flags([1e7, minimum] + [worse] * patience)[0])
     # a real improvement in between starts the count again
     assert not any(flags([1e7, minimum, at_rounding, at_rounding, 0.9 * minimum, minimum])[0])
+
+
+@pytest.mark.parametrize(
+    ("contraction", "converged"), [(0.1, True), (1.0, False)], ids=["settles", "stays"]
+)
+def test_no_convergence_while_a_change_is_pending(contraction: float, converged: bool) -> None:
+    """A flat loss stalls: the best point is asked for again until its pending change is small."""
+    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+
+    class Flat(LMProblem):
+        loss_only_trials = True
+        pending: ClassVar[list[float]] = []
+
+        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
+            self.pending.append(contraction ** len(self.pending))
+            return LMPoint(1.0, np.ones(1), np.eye(1), pending=self.pending[-1])
+
+        def trial_loss(self, params: np.ndarray) -> float | None:
+            return 1.0
+
+    Flat.pending.clear()
+    config = LevenbergMarquardtConfig(max_iterations=200, loss_stall_patience=3)
+    diagnostics = run_levenberg_marquardt(np.zeros(1), Flat(), config)[1]
+    assert diagnostics.converged is converged
+    assert (Flat.pending[-1] <= config.loss_relative_tolerance) is converged
+
+
+def test_accepted_points_are_compared_with_the_loss_on_accept_leaves() -> None:
+    """``on_accept`` raises the loss by 1: a trial between the two counts as an improvement."""
+    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+
+    class Shifted(LMProblem):
+        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
+            return LMPoint(10.0 - 0.5 * iteration, np.ones(1), np.eye(1))
+
+        def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
+            point.loss += 1.0
+
+    optimiser, diagnostics = run_levenberg_marquardt(
+        np.zeros(1), Shifted(), LevenbergMarquardtConfig(max_iterations=3)
+    )
+    assert diagnostics.accepted_evaluations == 3
+    assert optimiser.best.loss == 10.0
 
 
 def test_bounded_step_is_the_minimum_inside_the_box() -> None:

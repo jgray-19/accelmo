@@ -152,10 +152,14 @@ class _JointProblem(LMProblem):
             full[np.ix_(slot, slot)] = point.hessian
             hessian += full
             hessians[label], points[label] = full, point
-        return LMPoint(loss, grad, hessian, extra=(hessians, points))
+        pending = sum(point.pending for point in points.values())
+        return LMPoint(loss, grad, hessian, extra=(hessians, points), pending=pending)
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
         self.best_hessians, points = point.extra
+        for label, objective in self.objectives.items():
+            objective.problem.on_accept(params[self.slots[label]], points[label])
+        point.loss = self.priors.loss(params) + sum(p.loss for p in points.values())
         logger.info(
             "Joint chi2 %.6e (%s)",
             point.loss,

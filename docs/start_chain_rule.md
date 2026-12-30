@@ -21,17 +21,34 @@ One Gauss-Newton step of the near readings under this constraint gives the start
 applied to $-A^\top W J$ gives $S = \partial s / \partial p$. A particle without a partner (and a file
 with fewer than 3 pairs) is solved alone. The term of $S$ proportional to $r$ is dropped.
 
-The starts are solved again at every accepted point until they move by less than `START_ATOL`.
-Trials move them linearly, $s + S \Delta p$. Held-out particles are solved from their own readings.
+## Iteration
+
+The starts begin at the reconstructed (measured) ones. Each evaluated point takes one solve at the
+starts $s$ it was tracked from, giving the step $\delta$ to the solved starts and $S$. An accepted
+point then applies $\delta$, and the loss there is the one later trials are compared with, so a
+step is judged by its parameters alone. A trial tracks $s + \delta + S \Delta p$. Held-out particles
+are solved from their own readings.
+
+The reference loss can be higher than the loss the point was accepted with: the near readings
+under the kick constraint and the whole tracks need not have the same best starts.
+
+## Convergence
+
+The chi-square by which $\delta$ moves the predicted readings,
+$\sum_p \delta_p^\top A_p^\top W A_p \delta_p$ over the whole training tracks, must be within the
+loss tolerance at the best point for the fit to converge. If the fit would stop while it is not,
+the best point is evaluated again, at the starts it now has, which gives a new $\delta$.
 
 ## Chain rule
 
 With $\nabla_s L$ and the blocks $H_{ps}$, $H_{ss}$ of the whole track from the workers,
 
 $$
-\nabla \tilde L = \nabla_p L + S^\top \nabla_s L, \qquad
+\nabla \tilde L = \nabla_p L + H_{ps} \delta + S^\top (\nabla_s L + H_{ss} \delta), \qquad
 \tilde H = H + H_{ps} S + S^\top H_{sp} + S^\top H_{ss} S .
 $$
+
+The gradient is that of the model at $s + \delta$, the point trials are compared with.
 
 ## Not included
 

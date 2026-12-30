@@ -107,7 +107,8 @@ The last row and ``optimise_momenta`` are :class:`~accelmo.config.TrackingDataCo
      - One gain per BPM and plane, reading = (1 + g) x position, with a Gaussian prior of
        this width
    * - ``start_bpms``, ``start_drive_tunes``
-     - Starts are solved from the first ``start_bpms`` BPMs of each track and follow the fit:
+     - Starts are solved from the first ``start_bpms`` BPMs of each track, one step per point, and
+       follow the fit:
        x, px, y, py at the AC-dipole markers (needs ``start_drive_tunes``), px, py at a kicker
        (``docs/start_chain_rule.md``)
    * - ``knob_sigmas``

@@ -189,8 +189,8 @@ class TrackingParameters:
     # LM only: also fit every particle's start x, px, y, py.
     fit_start_coords: bool = field(default=False)
 
-    # LM only: solve every start from its first ``start_bpms`` BPMs at each step, so the starts
-    # follow the fit (docs/start_chain_rule.md). Needs tracks from both AC-dipole markers.
+    # LM only: solve every start from its first ``start_bpms`` BPMs, one step per point, so the
+    # starts follow the fit (docs/start_chain_rule.md). Needs tracks from both AC-dipole markers.
     start_bpms: int | None = field(default=None)
 
     # Drive tunes (x, y) of each file, for the kick between the AC-dipole markers.

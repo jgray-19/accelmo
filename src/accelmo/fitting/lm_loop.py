@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -30,7 +30,9 @@ class LMPoint:
     """The objective at one point: loss, gradient and Gauss-Newton Hessian.
 
     ``failed`` marks a point where the particle or closed orbit was lost. ``extra`` is whatever
-    the evaluation wants handed back to ``on_accept``.
+    the evaluation wants handed back to ``on_accept``. ``pending`` is the chi-square by which
+    ``on_accept`` moves the model's predictions; a fit is not converged while it is above the
+    loss tolerance.
     """
 
     loss: float
@@ -38,6 +40,7 @@ class LMPoint:
     hessian: np.ndarray
     failed: bool = False
     extra: Any = None
+    pending: float = 0.0
 
 
 class LMProblem:
@@ -56,7 +59,10 @@ class LMProblem:
         raise NotImplementedError
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
-        """Sees every accepted point."""
+        """Sees every accepted point.
+
+        It may replace ``point.loss`` with the loss later points are compared with.
+        """
 
     def held_out(self, params: np.ndarray, point: LMPoint) -> dict[str, float]:
         """Scalars to log at each accepted point, e.g. ``validation_loss`` on held-out data."""
@@ -119,6 +125,9 @@ def run_levenberg_marquardt(
                 assert point is not None  # loss-only trials are never accepted
                 accepted_evaluations += 1
                 problem.on_accept(params, point)
+                optimiser.rebase(point.loss)
+                update = replace(update, loss=point.loss)
+                last_update = update
                 held_out = problem.held_out(params, point)
             params = update.next_params
 
@@ -216,7 +225,8 @@ def _next_update(
     problem: LMProblem, optimiser: LevenbergMarquardtOptimiser, params: np.ndarray, iteration: int
 ) -> tuple[LevenbergMarquardtUpdate, LMPoint | None]:
     """The optimiser's verdict on ``params`` and the full point it was given, if one was evaluated."""
-    if problem.loss_only_trials and optimiser.best_hessian is not None:
+    trial = optimiser.best_hessian is not None and not optimiser.refreshing
+    if problem.loss_only_trials and trial:
         loss = problem.trial_loss(params)
         n = len(params)
         if loss is None:
@@ -228,7 +238,10 @@ def _next_update(
             update = optimiser.update(params, loss, np.zeros(n), np.zeros((n, n)), failed=False)
             return update, None
     point = problem.evaluate(params, iteration)
-    return optimiser.update(params, point.loss, point.grad, point.hessian, point.failed), point
+    update = optimiser.update(
+        params, point.loss, point.grad, point.hessian, point.failed, point.pending
+    )
+    return update, point
 
 
 def _log_unaccepted(iteration: int, update: LevenbergMarquardtUpdate, best_loss: float) -> None:

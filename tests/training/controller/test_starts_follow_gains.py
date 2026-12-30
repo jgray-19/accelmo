@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
 from accelmo.tracking.ic_iteration import Step
-from tests.support.multiturn import DRIVE_TUNES, GAINS, IC_ERRORS, _setup, _truth_acd_knobs
+from tests.support.multiturn import GAINS, IC_ERRORS, _setup, _truth_acd_knobs
 from tests.support.settings import UNIT_LOSS
+from tests.support.starts import solving_starts
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -23,13 +23,7 @@ pytestmark = pytest.mark.serial
 GAIN_TOLERANCE = 1e-6
 ROLLS = {"BR3.BPM1L3": 0.01, "BR3.BPM4L3": -0.015, "BR3.BPM7L3": 0.02}
 ROLL_TOLERANCE = 2e-7  # measured 2026-11-30: roll errors <= 7e-8
-#: BPMs that set the start.
-START_BPMS = 8
 LOSS_FLOOR = 1e-17  # x UNIT_LOSS; measured 2026-11-23: gain errors <= 2e-7
-
-
-def _solving_starts(fitter):
-    return replace(fitter.parameters, start_bpms=START_BPMS, start_drive_tunes=(DRIVE_TUNES,))
 
 
 def test_solved_starts_recover_gains(
@@ -47,7 +41,7 @@ def test_solved_starts_recover_gains(
     )
     knobs = {**strengths, **_truth_acd_knobs()}
     fitter = make_fitter(Step(IC_ERRORS, fit_start_coords=False, knobs=knobs, starts=None))
-    fitter.parameters = _solving_starts(fitter)
+    fitter.parameters = solving_starts(fitter)
     result = fitter.run()
 
     for plane in ("x", "y"):
@@ -74,7 +68,7 @@ def test_follow_gains_recovers_gains_and_rolls(
     )
     knobs = {**strengths, **_truth_acd_knobs()}
     fitter = make_fitter(Step(IC_ERRORS, fit_start_coords=False, knobs=knobs, starts=None))
-    fitter.parameters = _solving_starts(fitter)
+    fitter.parameters = solving_starts(fitter)
     true = np.array(
         [
             ROLLS.get(name.split(".", 1)[1], 0.0)
@@ -106,7 +100,7 @@ def test_recomputed_uncertainties_use_the_solved_starts(
     )
     knobs = {**strengths, **_truth_acd_knobs()}
     fitter = make_fitter(Step(IC_ERRORS, fit_start_coords=False, knobs=knobs, starts=None))
-    fitter.parameters = _solving_starts(fitter)
+    fitter.parameters = solving_starts(fitter)
     result = fitter.run()
 
     hessian = fitter.parameters.uncertainty_hessian

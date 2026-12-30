@@ -12,10 +12,10 @@ from accelmo.config import TrackingParameters
 from accelmo.fitting.protocol import Evaluate
 from accelmo.machine.accelerators import PSB
 from accelmo.machine.machine_state import merge_machine_states
-from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 from accelmo.tracking.plans import ACDTrackingPlan
 from tests.support.acd import _generate_acd_track
 from tests.support.fitters import make_fitter
+from tests.support.settings import ONE_STEP_LM
 from tests.support.sextupole import sextupole_fitter
 
 if TYPE_CHECKING:
@@ -36,7 +36,6 @@ START_SCALE = 1e-3
 #: Start x (m) beyond the 100 m aperture.
 LOST_X = 200.0
 HESSIANS = ("gauss_newton", "true")
-LM = LevenbergMarquardtConfig(max_iterations=1)
 #: Fitted gains and rolls, and starts with derivatives (fitted, or solved at AC-dipole markers).
 PARAMETERS = TrackingParameters(
     bpm_gain_sigma=1e-2,
@@ -107,7 +106,7 @@ def _totals(fitter: TrackingFitter, *, starts_seed: int | None = None) -> Totals
 def _arc_fitter(tmp_path: Path, seq_psb: Path, interface: MadInterface) -> TrackingFitter:
     """A MAD-NG sextupole fit of 62 turns over one arc."""
     return sextupole_fitter(
-        tmp_path, seq_psb, interface, num_batches=1, solver=LM, parameters=ARC_PARAMETERS
+        tmp_path, seq_psb, interface, num_batches=1, solver=ONE_STEP_LM, parameters=ARC_PARAMETERS
     )
 
 
@@ -129,7 +128,7 @@ def _acd_fitter(tmp_path: Path, seq_psb: Path, interface: MadInterface) -> Track
         accelerator,
         data,
         log=tmp_path / "mad.log",
-        solver=LM,
+        solver=ONE_STEP_LM,
         machine_state=merge_machine_states(corrector, tune_knobs),
         parameters=PARAMETERS,
     )

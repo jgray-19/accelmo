@@ -23,17 +23,13 @@ if TYPE_CHECKING:
     from accelmo.tracking.orbit_errors import OrbitErrors
     from accelmo.tracking.session import TrackingSession
 
-#: Solved starts that still move by more than this (m, rad) are sent and evaluated again.
-START_ATOL = 1e-9
-MAX_START_PASSES = 4
-
 
 @dataclass(frozen=True)
 class StartMap:
-    """Starts as a linear function of fitted parameters: ``s(p) = starts + jacobian @ (p - values)``.
+    """Starts as a linear function of fitted parameters: ``starts + jacobian @ (p - values)``.
 
-    ``starts`` ``(n_particles, 4)`` in :meth:`TrackingSession.send_init_condition_updates`
-    order, ``jacobian`` ``(n_particles, 4, n)`` and ``values`` ``(n,)`` for the last ``n`` of
+    ``starts`` ``(n_particles, 4)`` are the solved ones at ``values``, in :meth:`TrackingSession.send_init_condition_updates` order;
+    ``jacobian`` ``(n_particles, 4, n)`` and ``values`` ``(n,)`` for the last ``n`` of
     :attr:`TrackingFitter.param_names`: the BPM readout alone, or the magnets with it.
     See docs/start_chain_rule.md.
     """
@@ -59,20 +55,23 @@ def chain_starts(
     blocks: np.ndarray,
     jacobian: np.ndarray,
     columns: slice,
+    step: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Gradient and Gauss-Newton Hessian of ``L(p, s(p))`` from those of ``L(p, s)``.
+    """Gradient and Gauss-Newton Hessian of ``L(p, s(p) + step)`` from those of ``L(p, s)``.
 
     ``start_grad`` (4P,), ``knob_start`` (n, 4P) and ``blocks`` (P, 4, 4) are the start
     blocks, ``jacobian`` is ds/dp for the ``columns`` of the n parameters
-    the starts depend on. Derivation: docs/start_chain_rule.md.
+    the starts depend on, ``step`` (P, 4) the change from the starts of the blocks to s(p).
+    Derivation: docs/start_chain_rule.md.
     """
     ds = jacobian.reshape(-1, jacobian.shape[-1])
     cross = knob_start @ ds
-    grad, hessian = grad.copy(), np.array(hessian, dtype=float)
-    grad[columns] += ds.T @ start_grad
+    own = block_diag(blocks, format="csr")
+    grad, hessian = grad + knob_start @ step.ravel(), np.array(hessian, dtype=float)
+    grad[columns] += ds.T @ (start_grad + own @ step.ravel())
     hessian[:, columns] += cross
     hessian[columns, :] += cross.T
-    hessian[columns, columns] += ds.T @ (block_diag(blocks, format="csr") @ ds)
+    hessian[columns, columns] += ds.T @ (own @ ds)
     return grad, hessian
 
 
@@ -104,8 +103,9 @@ class TrackingLMProblem(LMProblem):
     ``n_readout``). The parameters are the knobs, or with ``kicks`` their
     :attr:`~accelmo.tracking.kick_groups.KickGroups.names`, on which the priors act. With ``fit_start_coords`` every training particle's start (x, px, y, py)
     follows them in session particle order and is pushed to the workers before each
-    evaluation. With ``start_bpms`` every evaluation solves the starts from the near BPMs
-    (:func:`~accelmo.tracking.start_solve.solve_starts`); trials move them linearly.
+    evaluation. With ``start_bpms`` every evaluation takes one solve of the starts from the near
+    BPMs (:func:`~accelmo.tracking.start_solve.solve_starts`). An accepted point applies its
+    step and takes the loss there; trials move the starts linearly from it.
 
     With ``closure`` the forward and backward starts of every window are tied: the forward end
     matches the backward track at its first pass of the forward start marker, and the backward
@@ -172,8 +172,8 @@ class TrackingLMProblem(LMProblem):
             )
         #: Closure loss at every evaluated parameter vector (``params.tobytes()``).
         self.closure_losses: dict[bytes, float] = {}
-        self.start_map: StartMap | None = None  # of the last evaluation
-        self._mapped_at: bytes | None = None  # the parameters it was built at
+        self.start_map: StartMap | None = None  # of the accepted point
+        self._mapped_at: bytes | None = None  # the parameters of the workers' starts
 
     def initial_params(self, knobs: dict[str, float]) -> np.ndarray:
         """Knobs in ``names`` order; with fitted starts, the workers' measured starts follow."""
@@ -215,8 +215,19 @@ class TrackingLMProblem(LMProblem):
             self.session.send_init_condition_updates(self.start_map.at(params))
             self._mapped_at = params.tobytes()
 
-    def _solve_starts(self, params: np.ndarray, per_batch: list) -> np.ndarray:
-        """Set :attr:`start_map` from the near blocks at ``params``; returns the step left."""
+    def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
+        """Apply the start step: the loss at the solved starts is what trials are compared with."""
+        self.start_map = point.extra
+        if self.start_map is None:
+            return
+        self._mapped_at = None
+        loss = self.trial_loss(params)
+        if loss is None:
+            raise ValueError("A particle is lost at the solved starts")
+        point.loss = loss
+
+    def _solve_starts(self, params: np.ndarray, per_batch: list) -> tuple[StartMap, np.ndarray]:
+        """The map to the solved starts, and their step from those of the near blocks."""
         train = [
             np.zeros((self.n_train, *shape)) for shape in ((4, 4), (4,), (4, self.n_knobs), (4,))
         ]
@@ -235,8 +246,7 @@ class TrackingLMProblem(LMProblem):
         step, slope = solve_starts(
             normal, grad, cross, starts, self.session.particle_starts, self.drive_tunes
         )
-        self.start_map = StartMap(starts + step, slope, params[: self.n_params].copy())
-        return step
+        return StartMap(starts + step, slope, params[: self.n_params].copy()), step
 
     def trial_loss(self, params: np.ndarray) -> float | None:
         """The loss alone at ``params`` (plain tracking), ``None`` when a particle is lost."""
@@ -260,29 +270,29 @@ class TrackingLMProblem(LMProblem):
         knobs = self.knobs(params)
         self.push_starts(params)
         loss, grad, hessian, lost, per_batch = self._gather(knobs)
-        for _ in range(MAX_START_PASSES):
-            if not self.follow or lost:
-                break
-            step = self._solve_starts(params, per_batch)
-            self._mapped_at = params.tobytes()
-            if np.abs(step).max() <= START_ATOL:
-                break
-            self.session.send_init_condition_updates(self.start_map.at(params))
-            loss, grad, hessian, lost, per_batch = self._gather(knobs)
         hessian = np.array(hessian)
-        if self.start_map is not None and not lost:
+        start_map, step, pending = None, None, 0.0
+        if self.follow and not lost:
+            self._mapped_at = params.tobytes()
+            start_map, step = self._solve_starts(params, per_batch)
+            step = step[: self.n_train]
+            start_grad, knob_start, blocks = self._start_blocks(per_batch)
+            # |A step|^2_W: the chi-square by which the step moves the predicted readings.
+            pending = 0.5 * float(np.einsum("pc,pcd,pd->", step, blocks, step))
             grad, hessian = chain_starts(
                 grad,
                 hessian,
-                *self._start_blocks(per_batch),
-                self.start_map.jacobian[: self.n_train],
-                self.start_map.columns(self.n_knobs),
+                start_grad,
+                knob_start,
+                blocks,
+                start_map.jacobian[: self.n_train],
+                start_map.columns(self.n_knobs),
+                step,
             )
         orbit = None
         if self.orbit is not None and not lost:
-            orbit = self._orbit_terms(per_batch)
+            orbit = self._orbit_terms(per_batch, start_map, step)
             loss -= float(orbit[1] @ orbit[1])
-        data_loss = loss
 
         k = self.n_knobs
         n = k + len(params) - self.n_params  # knobs, then the fitted starts
@@ -297,7 +307,7 @@ class TrackingLMProblem(LMProblem):
                 cols = slice(k + 4 * particle, k + 4 * particle + 4)
                 full_hess[cols, cols] = blocks[particle]
         if orbit is not None:
-            rows, residual = orbit
+            rows, _, residual = orbit
             full_grad -= 2.0 * rows.T @ residual
             full_hess -= 2.0 * rows.T @ rows
         if self.closure_weights is not None and not lost:
@@ -317,24 +327,31 @@ class TrackingLMProblem(LMProblem):
             loss += prior_loss
             full_grad[: self.n_params] += prior_grad
             full_hess[: self.n_params, : self.n_params] += prior_hess
-        return LMPoint(loss, full_grad, full_hess, lost, extra=data_loss)
+        return LMPoint(loss, full_grad, full_hess, lost, extra=start_map, pending=pending)
 
-    def _orbit_terms(self, per_batch: list) -> tuple[np.ndarray, np.ndarray]:
-        """:meth:`OrbitErrors.terms` over the knobs, then the fitted starts."""
+    def _orbit_terms(
+        self, per_batch: list, start_map: StartMap | None, step: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`OrbitErrors.terms` over the knobs, then the fitted starts.
+
+        Returns the rows, the residual and the residual after the starts' ``step``.
+        """
         assert self.orbit is not None
         k = self.n_knobs
-        n_starts = self.n_train if self.fit_starts or self.start_map is not None else 0
+        n_starts = self.n_train if self.fit_starts or start_map is not None else 0
         slots = self._start_slots(per_batch, lambda reply: reply.orbit.starts.shape[2])
         if not n_starts:
             rows, residual = self.orbit.terms(per_batch, slots, k, self.n_train)
-            return rows[:, :k], residual
+            return rows[:, :k], residual, residual
         rows, residual = self.orbit.terms(per_batch, slots, k, n_starts)
-        if self.start_map is not None:
-            jacobian = self.start_map.jacobian[: self.n_train]
+        shifted = residual
+        if start_map is not None:
+            jacobian = start_map.jacobian[: self.n_train]
             chained = rows[:, k:] @ jacobian.reshape(-1, jacobian.shape[-1])
+            shifted = residual + rows[:, k:] @ step.ravel()
             rows = rows[:, :k]
-            rows[:, self.start_map.columns(k)] += chained
-        return rows, residual
+            rows[:, start_map.columns(k)] += chained
+        return rows, residual, shifted
 
     def _closure_terms(
         self, per_batch: list, *, derivatives: bool
@@ -385,9 +402,14 @@ class TrackingLMProblem(LMProblem):
         validation = self.session.validation_loss(self.knobs(params))
         if validation is None:
             return {}
+        data_loss = (
+            point.loss
+            - self.priors.loss(params[: self.n_params])
+            - self.closure_losses.get(params.tobytes(), 0.0)
+        )
         return {
             "validation_loss": validation,
-            "train_data_loss": point.extra / self.session.n_training_points,
+            "train_data_loss": data_loss / self.session.n_training_points,
         }
 
     def _evaluate_batches(self, knobs: dict[str, float], **flags: bool):
