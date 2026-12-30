@@ -2,7 +2,7 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the package is alpha and the API may change in any release.
 
-## [Unreleased]
+## [0.0.6] - 2026-12-30
 
 ### Added
 - `accelmo.correction`: trims that bring an effective model to the design optics (`match_optics`, `OpticsGoals`, `load_correctors`, `Correction.write` for omc3 knob files), with exact derivatives, trim sizes and strength limits. `min_gain` leaves insensitive circuits at exactly zero.
