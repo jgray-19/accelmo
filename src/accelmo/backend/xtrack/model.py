@@ -20,7 +20,7 @@ from accelmo.backend.xtrack.ac_kickers import (
     AC_KIND,
     AC_KINDS,
     bind_ac_voltage,
-    insert_ac_kickers,
+    insert_acd_markers,
     set_ac_drive,
 )
 from accelmo.backend.xtrack.sequence import (
@@ -29,8 +29,8 @@ from accelmo.backend.xtrack.sequence import (
     madx_killed_fringes,
     range_indices,
 )
-from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors
-from accelmo.machine.knobs import Element, plan_knobs
+from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors, read_skew_errors
+from accelmo.machine.knobs import OFF_STRENGTHS, Element, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
 from accelmo.machine.patterns import lua_to_regex
 
@@ -62,8 +62,10 @@ THICK_KICKS = 32  # equals the MAD-NG nslice
 #: ``Multipole`` correctors have no TPSA fields, so corrector kicks are machine state only.
 _SUPPORTED = {
     ("quadrupole", "k1"): "dk1l",
+    ("quadrupole", "k1s"): "dk1sl",
     ("quadrupole", "tilt"): "tilt",
     ("sbend", "k0"): "dk0l",
+    ("sbend", "k1s"): "dk1sl",
     ("rbend", "k0"): "dk0l",
 }
 
@@ -113,6 +115,7 @@ class XtrackModel:
         initial_model_values: Mapping[str, float] | None = None,
         file_index: int = 0,
         b2_errors: Path | None = None,
+        acd_markers: bool = False,
     ) -> None:
         if accelerator.seq_dir != 1:
             raise NotImplementedError(
@@ -142,8 +145,10 @@ class XtrackModel:
             if not str(kind).startswith("Limit")
         ]
         self._replace_idle_cavities()
-        if accelerator.has_ac_kickers:
-            insert_ac_kickers(self.env, self.names, accelerator)
+        if acd_markers or accelerator.has_ac_kickers:
+            insert_acd_markers(
+                self.env, self.names, accelerator, kickers=accelerator.has_ac_kickers
+            )
         self.line = self._make_line(self.names)
         if b2_errors is not None:
             self._apply_b2_errors(b2_errors, machine_state)
@@ -166,13 +171,15 @@ class XtrackModel:
             self.names[i] = drift
 
     def _apply_b2_errors(self, b2_errors: Path, machine_state: MachineState | None) -> None:
-        """Add each tabulated K1L to ``knl[1]`` of its element (MAD-NG ``knl[2]``)."""
+        """Add each tabulated K1L to ``knl[1]`` and K1SL to ``ksl[1]`` of its element (MAD-NG ``knl[2]``, ``ksl[2]``)."""
         by_upper = {name.upper(): name for name in self.names}
         table = read_b2_errors(b2_errors, machine_state)
         check_b2_elements([name for name in table if name.upper() not in by_upper], b2_errors)
         for name, k1l in table.items():
             if k1l != 0:
                 self.line[by_upper[name.upper()]].knl[1] += k1l
+        for name, k1sl in read_skew_errors(b2_errors).items():
+            self.line[by_upper[name.upper()]].ksl[1] += k1sl
 
     def _make_line(self, names: list[str]) -> xt.Line:
         line = self.env.new_line(components=names)
@@ -240,7 +247,11 @@ class XtrackModel:
             kind = self.kinds.get(name.upper())
             if kind is None:
                 continue
-            nonzero = frozenset(a for a in wanted if self._strength(self.line[name], a) != 0)
+            nonzero = frozenset(
+                a
+                for a in wanted
+                if abs(self._strength(self.line[name], a)) > OFF_STRENGTHS.get(a, 0.0)
+            )
             elements.append(Element(name.upper(), kind, nonzero))
         return elements
 
@@ -275,6 +286,12 @@ class XtrackModel:
             env.vars[knob] = weight * float(element.rot_s_rad) if attribute == "tilt" else 0.0
         if attribute == "tilt":
             refs.rot_s_rad = weight * env.vars[knob]
+        elif attribute == "k1s" and kind == "sbend":
+            refs.ksl[1] = _value_of(refs.ksl[1], element.ksl[1]) + weight * env.vars[knob]
+        elif attribute == "k1s":
+            refs.k1s = _value_of(refs.k1s, element.k1s) + weight * env.vars[knob] / float(
+                element.length
+            )
         elif kind == "quadrupole":
             refs.k1 = _value_of(refs.k1, element.k1) + weight * env.vars[knob] / float(
                 element.length

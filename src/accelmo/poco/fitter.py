@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
+from accelmo.analysis.scoring import score_result
 from accelmo.dashboard import FitDashboard
 from accelmo.fitting.bpm_readout import roll_names
 from accelmo.fitting.lifecycle import run_with_workers
@@ -26,7 +27,7 @@ from accelmo.fitting.uncertainty import covariance, hessian_uncertainties, warn_
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.fitting.worker_logging import with_worker_log
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
-from accelmo.poco.workers.closed_twiss import Observable, ObservableKind
+from accelmo.poco.workers.closed_twiss import OBSERVABLE_KINDS, Observable, ObservableKind
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -72,10 +73,19 @@ MEASUREMENT_COLUMNS: dict[str, tuple[str, str]] = {
     # per-interval advances by :func:`_advance_targets`.
     "mu1": ("MUX", "mu1_var"),
     "mu2": ("MUY", "mu2_var"),
+    # One value for the ring, repeated on every row.
+    "q1": ("Q1", "ERRQ1"),
+    "q2": ("Q2", "ERRQ2"),
+    # Real and imaginary part of the coupling resonance driving terms.
+    "f1001r": ("F1001R", "ERRF1001R"),
+    "f1001i": ("F1001I", "ERRF1001I"),
+    "f1010r": ("F1010R", "ERRF1010R"),
+    "f1010i": ("F1010I", "ERRF1010I"),
 }
 
 #: Observables fitted when the caller does not choose: everything the closed
-#: twiss and an omc3 optics measurement independently have in common. All of
+#: twiss and an omc3 optics measurement independently have in common, except the
+#: tune and the coupling, which a caller asks for. All of
 #: them are fitted by default: each family constrains a different combination of
 #: the knobs, and inverse-variance weighting gives a noisy family little weight.
 #: Narrow this only to isolate an effect, as the tests do.
@@ -275,7 +285,7 @@ class LMFitter:
             and sigmas.size == len(knob_names)
         ):
             posterior = pd.DataFrame(covariance(normal_matrix), knob_names, knob_names)
-        return FitResult(
+        result = FitResult(
             knobs=self.machine.accelerator.format_result_knobs(knobs),
             uncertainties=self.machine.accelerator.format_result_uncertainties(
                 dict(zip(knob_names, sigmas.tolist(), strict=False))
@@ -286,6 +296,16 @@ class LMFitter:
             fit_knobs=dict(knobs),
             covariance=posterior,
         )
+        score_result(
+            self.machine.accelerator,
+            self.machine.output_config,
+            {name: value for name, value in knobs.items() if name in self.machine.knob_names},
+            posterior,
+            name=self.log_suffix,
+            machine_state=self.machine_state,
+            b2_errors=self.b2_errors,
+        )
+        return result
 
     def _reset_results(self) -> None:
         """Forget the last run's results."""
@@ -342,7 +362,10 @@ class LMFitter:
         problem = _KnobProblem(
             knob_names,
             lambda knobs, **kwargs: self._evaluate_workers(channels, knobs, **kwargs),
-            Priors([ridge_prior("knob", self.knob_sigma)], len(knob_names)),
+            Priors(
+                [ridge_prior("knob", self.knob_sigma), *self._knob_constraints(knob_names)],
+                len(knob_names),
+            ),
             self.history,
             loss_only_trials=self.loss_only_trials and not self.machine.accelerator.optimise_energy,
         )
@@ -358,6 +381,10 @@ class LMFitter:
         # Half the chi² Hessian (prior included) at the best point is the posterior inverse covariance.
         hessian = optimiser.best_hessian
         return problem.knobs(optimiser.best.value), None if hessian is None else 0.5 * hessian
+
+    def _knob_constraints(self, param_names: list[str]) -> list:
+        """Priors on the knobs beyond their widths."""
+        return []
 
     def begin_dashboard_fit(
         self, param_names: list[str], initial: np.ndarray, gain_names: list[str] | None = None
@@ -416,18 +443,20 @@ def load_measurement(measurement: pd.DataFrame, observables: tuple[str, ...]) ->
 
 def _advance_targets(
     measurement: pd.DataFrame, bpms: list[str], value_column: str, var_column: str
-) -> tuple[np.ndarray, np.ndarray]:
-    """Per-interval phase advance and its variance from a cumulative measurement.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-interval phase advance, its variance and the interval ends from a cumulative measurement.
 
     ``build_twiss_from_measurements`` accumulates the measured adjacent advances
     into a cumulative phase (and a cumulative variance), so differencing
     consecutive BPMs recovers exactly the independent advances that were measured
     - and their independent variances. The modulo keeps the result in ``[0, 1)``
-    to match the wrapped model advance.
+    to match the wrapped model advance. A BPM without a phase in this plane ends no
+    interval: the interval runs on to the next one that has it.
     """
     phase = measurement.loc[bpms, value_column].to_numpy(dtype=float)
     cumulative_var = measurement.loc[bpms, var_column].to_numpy(dtype=float)
-    return np.mod(np.diff(phase), 1.0), np.diff(cumulative_var)
+    ends = np.flatnonzero(np.isfinite(phase))
+    return np.mod(np.diff(phase[ends]), 1.0), np.diff(cumulative_var[ends]), ends
 
 
 def measured_bpms(all_bpms: list[str], measurement: pd.DataFrame, label: str) -> list[str]:
@@ -453,15 +482,16 @@ def build_observable(
 ) -> Observable:
     """Extract one observable's targets and variances from a measurement frame."""
     value_column, err_column = MEASUREMENT_COLUMNS[name]
-    observable = Observable(name=name, targets=np.empty(0), variances=np.empty(0))
+    kind, ends = OBSERVABLE_KINDS[name], None
 
-    if observable.kind is ObservableKind.ADVANCE:
+    if kind is ObservableKind.ADVANCE:
         # The phase "error" column is already a cumulative *variance*, so
         # differencing gives the per-interval variance directly.
-        targets, variances = _advance_targets(measurement, bpms, value_column, err_column)
+        targets, variances, ends = _advance_targets(measurement, bpms, value_column, err_column)
     else:
-        targets = measurement.loc[bpms, value_column].to_numpy(dtype=float)
-        errors = measurement.loc[bpms, err_column].to_numpy(dtype=float)
+        rows = bpms[:1] if kind is ObservableKind.TUNE else bpms
+        targets = measurement.loc[rows, value_column].to_numpy(dtype=float)
+        errors = measurement.loc[rows, err_column].to_numpy(dtype=float)
         variances = errors**2
 
     usable = np.isfinite(variances) & (variances > 0)
@@ -498,4 +528,4 @@ def build_observable(
             usable.size,
         )
 
-    return Observable(name=name, targets=targets, variances=variances)
+    return Observable(name=name, targets=targets, variances=variances, ends=ends)

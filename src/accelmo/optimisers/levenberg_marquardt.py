@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
+from scipy.optimize import lsq_linear
 from threadpoolctl import threadpool_limits
 
 from accelmo.optimisers.base import BestTracker
 
 # More threads make the dense solve spike next to live worker processes
 SOLVE_BLAS_THREADS = 8
+BVLS_ITERATIONS_PER_PARAMETER = 10
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,7 @@ class LevenbergMarquardtConfig:
     lambda_max: float = 1e10
     #: Floor of the loss scale in the relative test; 0 makes it purely relative (tiny losses).
     loss_relative_floor: float = 1.0
-    #: Consecutive accepted steps that must each change the loss by less than the tolerance.
+    #: Consecutive steps, accepted or not, that must each change the loss by less than the tolerance.
     loss_stall_patience: int = 1
 
     def __post_init__(self) -> None:
@@ -67,8 +69,11 @@ class LevenbergMarquardtOptimiser:
         self,
         config: LevenbergMarquardtConfig | None = None,
         initial_params: np.ndarray | None = None,
+        bounds: tuple[np.ndarray, np.ndarray] | None = None,
     ):
+        """``bounds`` are the lowest and highest allowed parameters; the step then needs a positive definite Hessian."""
         self.config = config or LevenbergMarquardtConfig()
+        self.bounds = bounds
         self.damping = self.config.initial_lambda
         #: Lowest loss so far and its parameters (the starting point until one is accepted).
         self.best: BestTracker[np.ndarray] = BestTracker(
@@ -108,16 +113,18 @@ class LevenbergMarquardtOptimiser:
             return self._retry_from_best(loss, float("nan"), "failed")
 
         grad_norm = float(np.linalg.norm(grad))
-        if loss >= self.best.loss:
-            self._increase_damping()
-            return self._retry_from_best(loss, grad_norm, "rejected")
-
         stalled = self.prev_loss is not None and abs(self.prev_loss - loss) <= (
             self.config.loss_relative_tolerance
             * max(self.config.loss_relative_floor, abs(self.prev_loss))
         )
         self.stall_count = self.stall_count + 1 if stalled else 0
         loss_converged = self.stall_count >= self.config.loss_stall_patience
+        if loss >= self.best.loss:
+            self._increase_damping()
+            retry = self._retry_from_best(loss, grad_norm, "rejected")
+            if loss_converged:
+                return replace(retry, converged=True, reason="loss_converged")
+            return retry
 
         self.best.record(loss, params.copy())
         self.best_hessian = hessian.copy()
@@ -137,7 +144,7 @@ class LevenbergMarquardtOptimiser:
             )
 
         return LevenbergMarquardtUpdate(
-            next_params=params + self.solve_step(hessian, grad),
+            next_params=self.next_point(params, hessian, grad),
             accepted=True,
             converged=False,
             loss=float(loss),
@@ -185,7 +192,7 @@ class LevenbergMarquardtOptimiser:
                 reason="damping_exhausted",
             )
         return LevenbergMarquardtUpdate(
-            next_params=self.best.value + self.solve_step(self.best_hessian, self.best_grad),
+            next_params=self.next_point(self.best.value, self.best_hessian, self.best_grad),
             accepted=False,
             converged=False,
             loss=float(loss),
@@ -194,26 +201,44 @@ class LevenbergMarquardtOptimiser:
             reason=reason,
         )
 
-    def reset_objective(self, params: np.ndarray) -> None:
-        """Forget the best point: the objective changed, so old losses no longer compare."""
-        self.best = BestTracker(value=np.array(params, dtype=float).copy())
-        self.best_hessian = None
-        self.best_grad = None
-        self.prev_loss = None
-        self.stall_count = 0
+    def next_point(self, params: np.ndarray, hessian: np.ndarray, grad: np.ndarray) -> np.ndarray:
+        """``params`` moved by the LM step, inside :attr:`bounds`."""
+        if self.bounds is None:
+            return params + self.solve_step(hessian, grad)
+        low, high = self.bounds
+        # The minimum of the damped quadratic in the box, as a scaled least-squares problem.
+        damped = self._damped(hessian)
+        scale = 1.0 / np.sqrt(np.diag(damped))
+        with threadpool_limits(limits=SOLVE_BLAS_THREADS, user_api="blas"):
+            upper = np.linalg.cholesky(damped * np.outer(scale, scale)).T
+            step = lsq_linear(
+                upper,
+                np.linalg.solve(upper.T, -scale * grad),
+                bounds=((low - params) / scale, (high - params) / scale),
+                method="bvls",
+                max_iter=BVLS_ITERATIONS_PER_PARAMETER * len(params),
+            )
+        # Rounding may leave a parameter just off the limit it stopped at.
+        point = np.clip(params + scale * step.x, low, high)
+        return np.select([step.active_mask < 0, step.active_mask > 0], [low, high], point)
 
     def solve_step(self, hessian: np.ndarray, grad: np.ndarray) -> np.ndarray:
         """Solve ``(H + lambda diag(H)) step = -grad`` for the LM step."""
-        damped = np.asarray(hessian, dtype=float)
-        if self.damping > 0.0:
-            diag = np.abs(np.diag(damped))
-            floor = 1e-12 * max(1.0, float(np.max(diag)))
-            damped = damped + np.diag(self.damping * np.maximum(diag, floor))
+        damped = self._damped(hessian)
         with threadpool_limits(limits=SOLVE_BLAS_THREADS, user_api="blas"):
             try:
                 return np.linalg.solve(damped, -grad)
             except np.linalg.LinAlgError:
                 return np.linalg.lstsq(damped, -grad, rcond=None)[0]
+
+    def _damped(self, hessian: np.ndarray) -> np.ndarray:
+        """``H + lambda diag(H)``."""
+        damped = np.asarray(hessian, dtype=float)
+        if self.damping > 0.0:
+            diag = np.abs(np.diag(damped))
+            floor = 1e-12 * max(1.0, float(np.max(diag)))
+            damped = damped + np.diag(self.damping * np.maximum(diag, floor))
+        return damped
 
     def state_dict(self) -> dict[str, Any]:
         """Return optimiser internal state as a serialisable dictionary."""

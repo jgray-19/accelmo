@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from accelmo.machine.machine_state import MachineState
 
 
+#: Sequence end marker: the phase advance of its twiss row is the fractional tune.
+END_MARKER = "$end"
+
+
 @dataclass(frozen=True)
 class TrackGeometry:
     """The model segment one tracking worker observes and tracks, fixed when its engine is built."""
@@ -224,14 +228,15 @@ class ClosedOrbitEngine(Protocol):
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
-        observe_end: bool = False,
+        observe: Sequence[str] = (),
         live_variables: Sequence[str] = (),
     ) -> None:
         """Load the model; ``solve`` returns ``optics_names`` and ``orbit_coords`` rows.
 
         ``extra_knobs`` (calibration fits; ``madng`` only) are zero-valued knobs after the magnet
-        knobs, and ``pt`` is then never fitted. ``observe_end`` (``madng`` only) adds the sequence
-        end ``$end`` as a last row: its phase advance is the fractional tune.
+        knobs, and ``pt`` is then never fitted. ``observe`` (``madng`` only) adds rows at elements
+        that are not BPMs; at the sequence end ``$end`` the phase advance is the fractional tune.
+        A resonance driving term is asked for by part: ``f1001r``, ``f1001i``.
         ``live_variables`` are all the names later given to ``set_vars``; ``madng`` makes every
         other value static.
         """

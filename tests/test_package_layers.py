@@ -38,7 +38,15 @@ FORBIDDEN = {
     "poco": {"tracking", "momentum_reference", "joint"},
     # Run logs and the monitor know nothing about machines or fitters: the machine
     # side plugs in through ``accelmo.monitor.OpticsSource``.
-    "runlog": {"backend", "machine", "fitting", "tracking", "poco", "monitor", "joint"},
+    "runlog": {
+        "backend",
+        "machine",
+        "fitting",
+        "tracking",
+        "poco",
+        "monitor",
+        "joint",
+    },
     "monitor": {"backend", "machine", "fitting", "tracking", "poco", "joint"},
     "backend": {"tracking", "poco", "momentum_reference", "joint"},
     # The dashboard draws plain numbers; the fitters feed it.
@@ -52,6 +60,7 @@ FORBIDDEN = {
         "runlog",
         "joint",
     },
+    "analysis": {"tracking", "momentum_reference", "joint"},
 }
 
 #: Libraries owned by one backend subpackage.

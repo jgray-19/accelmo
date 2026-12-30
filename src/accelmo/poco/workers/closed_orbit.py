@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from accelmo.backend.protocol import END_MARKER
 from accelmo.fitting.protocol import GradReply, LossReply, ReferenceReply
 from accelmo.fitting.shared_reference import ReferencePublisher, ReferenceReader
 from accelmo.fitting.worker import AbstractWorker, WorkerConfig
 from accelmo.poco.workers.closed_twiss import (
     OBSERVABLE_KINDS,
     ORBIT_COORDS,
+    TUNE_PHASE,
     Observable,
     align_observables,
     weighted_chi2,
@@ -98,10 +100,11 @@ class SeriesState:
         """Align every measurement's targets and weights to the model BPM order."""
         alignment = []
         for measurement in self.data.measurements:
-            targets, weights = align_observables(
-                measurement.observables, self.measured_index, twiss_names, worker_id=worker_id
+            alignment.append(
+                align_observables(
+                    measurement.observables, self.measured_index, twiss_names, worker_id=worker_id
+                )
             )
-            alignment.append((measurement.observables, targets, weights))
         self.alignment = alignment
         self.twiss_bpm_order = twiss_names
 
@@ -170,25 +173,25 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
     states are cached within one series evaluation only.
     """
 
-    #: Step of the forward difference giving the orbit's ``pt`` derivative when ``pt`` is fitted.
-    PT_STEP = 1e-6
-
     def _set_observables(self, observables: list[Observable], pt: float) -> None:
         """The observables the engine evaluates and the momentum it starts at."""
         self.observables = list(observables)
         self.orbit_coords = [obs.name for obs in self.observables if obs.name in ORBIT_COORDS]
         self.optics_names = [obs.name for obs in self.observables if obs.name not in ORBIT_COORDS]
+        #: A tune is read as the phase advance at the sequence end, one more row of the engine.
+        self.fits_tune = any(name in TUNE_PHASE for name in self.optics_names)
         self.pt = float(pt)
 
     def _make_engine(self, knobs: dict[str, float]):
         return self.backend.ClosedOrbitEngine(
             self.config,
             knobs,
-            optics_names=self.optics_names,
+            optics_names=list(dict.fromkeys(TUNE_PHASE.get(n, n) for n in self.optics_names)),
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
             live_variables=self._live_variables(),
+            observe=(END_MARKER,) if self.fits_tune else (),
         )
 
     def _live_variables(self) -> list[str]:
@@ -216,7 +219,8 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         ``values`` is ``(n_observables, n_bpms)`` and ``jacobian`` ``(n_observables, n_bpms,
         n_knobs)``; ``None`` when the closed orbit is lost, so the optimiser backtracks.
         """
-        solution = self.engine.solve([obs.name for obs in observables])
+        names = [obs.name for obs in observables]
+        solution = self.engine.solve([TUNE_PHASE.get(name, name) for name in names])
         if solution is None:
             LOGGER.warning(
                 "Worker %s: closed orbit not found%s; flagging step for backtrack",
@@ -224,7 +228,14 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 context,
             )
             return None
-        return solution.names, solution.values, solution.jacobian
+        if not self.fits_tune:
+            return solution.names, solution.values, solution.jacobian
+        values, jacobian = solution.values[:, :-1], solution.jacobian[:, :-1]
+        for row, name in enumerate(names):
+            if name in TUNE_PHASE:
+                values[row] = solution.values[row, -1]
+                jacobian[row] = solution.jacobian[row, -1]
+        return solution.names[:-1], values, jacobian
 
     def _reply(self, grad: np.ndarray, loss: float, normal_matrix: np.ndarray) -> GradReply:
         """Chi² reply with the normal matrix ``JᵀWJ``."""
@@ -384,24 +395,19 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             yield index, self._compare_to_reference(series, signal, reference)
 
     def _signal_with_pt(self, evaluate, measurement, shift: float):
-        """Signal ``(orbit, jacobian)`` at the measurement's ``pt`` plus the fitted common *shift*, the Jacobian gaining a last column d(orbit)/d(shift).
+        """Signal ``(orbit, jacobian)`` at the measurement's ``pt`` plus the fitted common *shift*.
 
-        The column is a forward difference of two solves; ``measurement.pt`` keys the warm start.
+        ``measurement.pt`` keys the warm start.
         """
-        step = self.PT_STEP
         key_pt = float(measurement.pt)
         base = evaluate("signal", key_pt + shift, key_pt)
         if base is None or isinstance(base, np.ndarray):  # lost, or values alone (loss-only)
             return base
-        shifted = evaluate("signal", key_pt + shift + step, key_pt + step)
-        if shifted is None:
-            return None
-        column = ((shifted[0] - base[0]) / step)[:, :, None]
-        return base[0], self._with_pt_column(base[1], column)
+        return base[0], self._place_pt_column(base[1])
 
-    def _with_pt_column(self, jacobian: np.ndarray, column: np.ndarray) -> np.ndarray:
-        """The Jacobian with the pt column appended."""
-        return np.concatenate([jacobian, column], axis=2)
+    def _place_pt_column(self, jacobian: np.ndarray) -> np.ndarray:
+        """The engine's Jacobian, pt column last, in the fitter's parameter order."""
+        return jacobian
 
     @staticmethod
     def _compare_to_reference(series: SeriesState, signal, reference):

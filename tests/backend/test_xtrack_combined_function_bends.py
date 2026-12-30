@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from pymadng_utils.physics import particle_mass
 
 from accelmo.backend import get_backend
 from accelmo.backend.protocol import TrackGeometry, TrackRequest
@@ -39,7 +40,10 @@ class Ring(Accelerator):
 
     def __init__(self, sequence_file: Path, backend: str, multipoles: str, fringe: bool = False):
         super().__init__(
-            sequence_file, kinetic_energy=0.1, particle="proton", bpm_pattern="^BPM%d+$"
+            sequence_file,
+            energy=0.1 + particle_mass("proton"),
+            particle="proton",
+            bpm_pattern="^BPM%d+$",
         )
         self.multipoles = multipoles
         self.fringe = fringe

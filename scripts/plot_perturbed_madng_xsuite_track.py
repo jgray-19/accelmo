@@ -26,9 +26,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tests.training.controller_test_utils import _run_track_with_model  # noqa: E402
+
 from accelmo.backend.madng.session import MadInterface  # noqa: E402
 from accelmo.machine.accelerators import LHC, SPS  # noqa: E402
-from tests.training.controller_test_utils import _run_track_with_model  # noqa: E402
 from tests.training.helpers import generate_xsuite_env_with_errors  # noqa: E402
 
 
@@ -73,21 +74,21 @@ def build_accelerator(
     *,
     errors: dict[str, set[str]] | None = None,
 ):
-    kinetic_energy = args.beam_energy
-    if kinetic_energy is None:
-        kinetic_energy = 450.0 if args.accelerator == "sps" else 6800.0
+    energy = args.beam_energy
+    if energy is None:
+        energy = 450.0 if args.accelerator == "sps" else 6800.0
 
     if args.accelerator == "lhc":
         return LHC(
             beam=args.beam,
             sequence_file=args.sequence_file,
-            kinetic_energy=kinetic_energy,
+            energy=energy,
             errors=errors,
             seq_dir=args.seq_dir,
         )
     return SPS(
         sequence_file=args.sequence_file,
-        kinetic_energy=kinetic_energy,
+        energy=energy,
         errors=errors,
     )
 

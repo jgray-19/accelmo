@@ -58,6 +58,8 @@ Accelerators And Configuration
    accelmo.machine.accelerators.selection
    accelmo.machine.patterns
    accelmo.machine.machine_state
+   accelmo.machine.knobs
+   accelmo.machine.b2_errors
    accelmo.machine.knob_names
    accelmo.config
 
@@ -96,6 +98,7 @@ Closed-Orbit Fitting (POCO)
    accelmo.poco.calibrated
    accelmo.poco.fitter
    accelmo.poco.calibration
+   accelmo.poco.omc3_optics
    accelmo.poco.workers
    accelmo.poco.workers.closed_orbit
    accelmo.poco.workers.closed_twiss
@@ -122,11 +125,20 @@ Tracking Fits
    accelmo.tracking.dispatch.split
    accelmo.tracking.dispatch.turn_planner
    accelmo.tracking.uncertainty
+   accelmo.tracking.worker_uncertainty
+   accelmo.tracking.uncertainty_report
+   accelmo.tracking.priors
+   accelmo.tracking.tune_prior
+   accelmo.tracking.readout
+   accelmo.tracking.kick_groups
+   accelmo.tracking.orbit_errors
+   accelmo.tracking.normal_blocks
+   accelmo.tracking.memory
    accelmo.tracking.ic_iteration
-   accelmo.tracking.sgd
-   accelmo.tracking.sgd.loop
-   accelmo.tracking.sgd.scheduler
-   accelmo.tracking.sgd.checkpointing
+   accelmo.tracking.optimisation
+   accelmo.tracking.optimisation.loop
+   accelmo.tracking.optimisation.scheduler
+   accelmo.tracking.optimisation.checkpointing
    accelmo.tracking.config
    accelmo.tracking.config.helpers
    accelmo.tracking.config.models
@@ -144,8 +156,10 @@ Shared Fitting Base
    accelmo.fitting.config
    accelmo.fitting.protocol
    accelmo.fitting.lm_loop
+   accelmo.fitting.objective
    accelmo.fitting.priors
    accelmo.fitting.worker
+   accelmo.fitting.shared_block
    accelmo.fitting.shared_reference
    accelmo.fitting.pool
    accelmo.fitting.worker_logging
@@ -179,6 +193,9 @@ Analysis
    accelmo.analysis
    accelmo.analysis.degeneracy_checker
    accelmo.analysis.correlations
+   accelmo.analysis.scoring
+   accelmo.analysis.acd_optics
+   accelmo.analysis.optics_comparison
 
 
 Run Logs And Monitor

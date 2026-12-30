@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
@@ -11,8 +13,12 @@ from accelmo.fitting.bpm_readout import zero_mean_gain_groups, zero_mean_roll_gr
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from accelmo.machine.knobs import KnobMember
+
 #: Width of the prior that holds a zero-mean gain group's mean at 0 (a near-exact constraint).
 ZERO_MEAN_SIGMA = 1e-5
+#: Width holding a mean magnet error at 0: dk0l in rad, so the total is exact to ~1e-7 rad.
+KNOB_MEAN_SIGMA = 1e-10
 
 
 def knob_sigma_array(knob_names: Sequence[str], knob_sigmas: Mapping[str, float]) -> np.ndarray:
@@ -43,6 +49,8 @@ class Prior(Protocol):
     """A Gaussian prior ``f(p) ~ N(target, σ²)``, given as its whitened residual."""
 
     name: str
+    #: Constrains the lattice of one working point: a joint fit keeps one for each.
+    per_working_point: bool
 
     def residual(self, params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``r = (f(p) - target) / σ`` and ``dr/dp`` ``(len(r), len(p))``."""
@@ -51,6 +59,8 @@ class Prior(Protocol):
 
 class LinearPrior:
     """``rows @ p ~ N(target, σ²)``, one row per constrained combination of the parameters."""
+
+    per_working_point = False
 
     def __init__(self, name: str, rows: np.ndarray, target: np.ndarray, sigma: np.ndarray) -> None:
         sigma = np.asarray(sigma, dtype=float)
@@ -71,11 +81,30 @@ def ridge_prior(name: str, sigma: np.ndarray, centre: np.ndarray | None = None) 
     return LinearPrior(name, np.eye(len(sigma))[held], centre[held], sigma[held])
 
 
-def mean_prior(name: str, indices: np.ndarray, n_params: int, sigma: float) -> LinearPrior:
-    """``mean(p[indices]) ~ N(0, σ²)``."""
+def mean_prior(
+    name: str, indices: np.ndarray, n_params: int, sigma: float, weights: np.ndarray | None = None
+) -> LinearPrior:
+    """Weighted ``mean(p[indices]) ~ N(0, σ²)``; equal weights by default."""
+    weights = np.ones(len(indices)) if weights is None else np.asarray(weights, dtype=float)
     row = np.zeros((1, n_params))
-    row[0, indices] = 1.0 / len(indices)
+    row[0, indices] = weights / weights.sum()
     return LinearPrior(name, row, np.zeros(1), np.array([sigma]))
+
+
+def knob_mean_prior(
+    pattern: str, param_names: Sequence[str], members: Sequence[KnobMember]
+) -> LinearPrior:
+    """Zero mean over the magnets of the knobs matching ``pattern``: each knob counts per element."""
+    indices = np.array(
+        [i for i, name in enumerate(param_names) if re.fullmatch(pattern, name)], dtype=int
+    )
+    if not len(indices):
+        raise ValueError(f"zero_mean_knob_pattern {pattern!r} matches no knob")
+    counts = Counter()
+    for member in members:
+        counts[member.knob] += member.weight
+    weights = np.array([counts[param_names[i]] for i in indices])
+    return mean_prior("knob mean", indices, len(param_names), KNOB_MEAN_SIGMA, weights)
 
 
 def readout_mean_priors(

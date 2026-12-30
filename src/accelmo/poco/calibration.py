@@ -20,6 +20,7 @@ from scipy.linalg.blas import dsyrk  # ty: ignore[missing-module-member]
 
 from accelmo.fitting.priors import (
     ZERO_MEAN_SIGMA,
+    LinearPrior,
     Priors,
     mean_prior,
     ridge_prior,
@@ -207,11 +208,11 @@ def calibration_priors(
     sigma_g: float,
     sigma_q: np.ndarray | None = None,
     zero_mean: np.ndarray | None = None,
-    zero_mean_q: np.ndarray | None = None,
+    knob_mean: list[LinearPrior] | None = None,
 ) -> Priors:
     """Priors on ``u = (q, g)``: ``q ~ N(0, σ_q²)`` (0 = free), ``g ~ N(0, σ_g²)`` and, with
-    ``zero_mean`` (indices into ``g``) or ``zero_mean_q`` (indices into ``q``), the mean of those parameters held at 0
-    (:data:`ZERO_MEAN_SIGMA`).
+    ``zero_mean`` (indices into ``g``), the mean of those gains held at 0 (:data:`ZERO_MEAN_SIGMA`);
+    ``knob_mean`` priors, over ``u``, are added as they are.
     """
     sigma = np.zeros(n_q + n_g)
     if sigma_q is not None:
@@ -222,10 +223,7 @@ def calibration_priors(
     if zero_mean is not None and len(zero_mean):
         group = n_q + np.asarray(zero_mean, dtype=int)
         priors.append(mean_prior("corrector gain mean", group, n_q + n_g, ZERO_MEAN_SIGMA))
-    if zero_mean_q is not None:
-        priors.append(
-            mean_prior("knob mean", np.asarray(zero_mean_q, dtype=int), n_q + n_g, ZERO_MEAN_SIGMA)
-        )
+    priors += knob_mean or []
     return Priors(priors, n_q + n_g)
 
 

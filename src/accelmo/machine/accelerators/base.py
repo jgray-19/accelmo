@@ -322,3 +322,10 @@ class Accelerator(BaseAccelerator, ABC):
     @abstractmethod
     def infer_monitor_plane(bpm_name: str) -> str:
         """Infer measurement plane from BPM name."""
+
+
+def without_kickers(accelerator: Accelerator) -> Accelerator:
+    """``accelerator`` without the AC kickers and their knobs."""
+    return accelerator.copy_with(
+        acd_drive_tunes=None, errors={k: v for k, v in accelerator.errors.items() if k != "acd"}
+    )

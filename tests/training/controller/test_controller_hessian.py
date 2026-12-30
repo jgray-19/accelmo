@@ -75,7 +75,7 @@ def _lhc_subset_hessians(
         ArcByArcTrackingPlan(bpm_start_points, bpm_end_points),
         LHC(
             beam=1,
-            kinetic_energy=6800,
+            energy=6800,
             sequence_file=seq_b1,
             errors={"quad": {"k1"}},
             optimise_energy=optimise_energy,

@@ -17,17 +17,20 @@ local function save_orbit_chain(elm, mflw, _, slc)
         orbit_val[coord]:seti(orbit_n, tpsa:get0())
         orbit_R[coord]:setrow(orbit_n, tpsa:getvec(2, orbit_row4))
         orbit_jac[coord]:setrow(orbit_n, knob_row(tpsa))
+        orbit_dpt[coord]:seti(orbit_n, tpsa:get(7))  -- coefficient 6: pt
     end
 end
 
--- dX*/dk = (I - R)^-1 P on x, px, y, py, from the one-turn map
+-- dX*/dk and dX*/dpt = (I - R)^-1 P on x, px, y, py, from the one-turn map
 local function turn_sensitivity(turn)
-    local R, P = matrix(4, 4), matrix(4, jac_cols)
+    local R, P, p = matrix(4, 4), matrix(4, jac_cols), matrix(4, 1)
     for r, coord in ipairs(tcoords) do
         R:setrow(r, turn[coord]:getvec(2, orbit_row4))
         P:setrow(r, knob_row(turn[coord]))
+        p:seti(r, turn[coord]:get(7))
     end
-    return (matrix(4, 4):eye() - R):solve(P)
+    local A = matrix(4, 4):eye() - R
+    return A:solve(P), A:solve(p)
 end
 
 function compute_closed_orbit()
@@ -59,13 +62,17 @@ function compute_closed_orbit()
         python:send(false, true)
         return
     end
-    local sok, S = pcall(turn_sensitivity, turn)
+    local sok, S, Spt = pcall(turn_sensitivity, turn)
     if not sok then
         log_failure('solve_error', S)
         python:send(false, true)
         return
     end
-    for _, coord in ipairs(orbit_coords) do orbit_jac[coord] = orbit_R[coord] * S + orbit_jac[coord] end
+    for _, coord in ipairs(orbit_coords) do
+        orbit_jac[coord] = orbit_R[coord] * S + orbit_jac[coord]
+        local direct, via_orbit = orbit_dpt[coord], orbit_R[coord] * Spt
+        for i = 1, nbpms do direct:seti(i, direct[i] + via_orbit[i]) end
+    end
     knobs_to_plain()
     remember(x0, S)
     knobs_to_param()

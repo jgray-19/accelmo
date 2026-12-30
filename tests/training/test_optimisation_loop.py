@@ -9,11 +9,12 @@ import numpy as np
 import pytest
 
 from accelmo.config import OptimiserConfig
+from accelmo.fitting.priors import LinearPrior, Priors
 from accelmo.fitting.protocol import Evaluate, GradReply, Start, WorkerChannels
 from accelmo.optimisers.adam import AdamOptimiser
 from accelmo.tracking.config.models import CheckpointConfig
-from accelmo.tracking.sgd.checkpointing import OptimisationCheckpointer
-from accelmo.tracking.sgd.loop import SGDLoop
+from accelmo.tracking.optimisation.checkpointing import OptimisationCheckpointer
+from accelmo.tracking.optimisation.loop import OptimisationLoop
 
 
 def _make_loop(
@@ -21,7 +22,7 @@ def _make_loop(
     *,
     max_epochs: int = 2,
     true_strengths: dict[str, float] | None = None,
-) -> SGDLoop:
+) -> OptimisationLoop:
     optimiser_config = OptimiserConfig(
         max_epochs=max_epochs,
         warmup_epochs=1,
@@ -30,12 +31,12 @@ def _make_loop(
         min_lr=1e-3,
         optimiser_type="adam",
     )
-    return SGDLoop(
+    return OptimisationLoop(
         knob_names, true_strengths=true_strengths or {}, config=optimiser_config, num_batches=1
     )
 
 
-def _make_checkpointer(loop: SGDLoop, checkpoint_path) -> OptimisationCheckpointer:
+def _make_checkpointer(loop: OptimisationLoop, checkpoint_path) -> OptimisationCheckpointer:
     return OptimisationCheckpointer(loop, CheckpointConfig(checkpoint_path=checkpoint_path))
 
 
@@ -201,111 +202,6 @@ def _make_channels(
     return WorkerChannels(parents, [SimpleNamespace(pid=0, exitcode=None) for _ in parents])
 
 
-def test_epoch_end_hook_called_once_per_epoch() -> None:
-    """epoch_end_hook must be invoked exactly once after each completed epoch."""
-    n_epochs, n_batches = 2, 1
-    # Pin the loop to exactly n_epochs and disable gradient-norm early stopping.
-    loop = _make_loop(["k1"], max_epochs=n_epochs)
-
-    hook_calls: list[dict[str, float]] = []
-
-    def hook(knobs: dict[str, float], _best: dict[str, float]) -> None:
-        hook_calls.append(knobs.copy())
-
-    loop.run(
-        {"k1": 0.0},
-        _make_channels(1, n_epochs * n_batches),
-        n_points=1,
-        epoch_end_hook=hook,
-    )
-
-    assert len(hook_calls) == n_epochs
-    assert all("k1" in call for call in hook_calls)
-
-
-def test_epoch_end_hook_receives_updated_knobs() -> None:
-    """The hook must receive knob values *after* the gradient update for that epoch."""
-    n_epochs, n_batches = 2, 1
-    loop = _make_loop(["k1"], max_epochs=n_epochs)
-
-    seen_knobs: list[float] = []
-
-    def hook(knobs: dict[str, float], _best: dict[str, float]) -> None:
-        seen_knobs.append(knobs["k1"])
-
-    loop.run(
-        {"k1": 0.0},
-        _make_channels(1, n_epochs * n_batches, losses=(1.0,), grad=1.0),
-        n_points=1,
-        epoch_end_hook=hook,
-    )
-
-    assert seen_knobs[0] != 0.0
-
-
-def _dashboard_run(hook, n_epochs: int) -> str:
-    """Everything the dashboard drew while a loop of ``n_epochs`` ran with ``hook``."""
-    import io
-
-    from rich.console import Console
-
-    from accelmo.dashboard import FitDashboard
-
-    stream = io.StringIO()
-    dashboard = FitDashboard(
-        "test fit", console=Console(file=stream, force_terminal=True, width=120)
-    )
-    dashboard.begin_fit(
-        max_epochs=n_epochs, n_points=1, n_params=0, start_knobs={"k1": 0.0}, knob_sigmas={}
-    )
-    loop = _make_loop(["k1"], max_epochs=n_epochs)
-    with dashboard:
-        loop.run(
-            {"k1": 0.0},
-            _make_channels(1, n_epochs),
-            n_points=1,
-            dashboard=dashboard,
-            epoch_end_hook=hook,
-        )
-    return stream.getvalue()
-
-
-def test_epoch_end_hook_note_is_shown_on_that_epochs_status_row() -> None:
-    """What the hook returns appears on the dashboard row of the epoch that produced it.
-
-    A hook that changes the run -- refreshing the workers' initial conditions --
-    otherwise reports into a second stream the reader has to interleave with the
-    losses by hand, which is exactly the comparison being made.
-    """
-    notes = iter(["dic=1.00e-09", "dic=2.00e-09"])
-
-    text = _dashboard_run(lambda _knobs, _best: next(notes), 2)
-
-    assert text.index("dic=1.00e-09") < text.index("dic=2.00e-09")
-
-
-def test_status_row_omits_the_note_when_the_hook_returns_none() -> None:
-    """A hook that did nothing this epoch must not leave an empty field behind."""
-    text = _dashboard_run(lambda _knobs, _best: None, 1)
-
-    assert "dic=" not in text
-    assert "None" not in text
-    assert "grad" in text
-
-
-def test_epoch_end_hook_none_does_not_raise() -> None:
-    """Passing epoch_end_hook=None (the default) must not raise."""
-    n_epochs, n_batches = 1, 1
-    loop = _make_loop(["k1"], max_epochs=n_epochs)
-
-    loop.run(
-        {"k1": 0.0},
-        _make_channels(1, n_epochs * n_batches),
-        n_points=1,
-        epoch_end_hook=None,
-    )
-
-
 def test_epoch_loss_is_the_valid_chi2_per_weighted_point() -> None:
     """The epoch loss is the summed chi-square / n_points; a lost worker (NaN) adds nothing."""
     loop = _make_loop(["k0"], max_epochs=1)
@@ -315,23 +211,56 @@ def test_epoch_loss_is_the_valid_chi2_per_weighted_point() -> None:
         {"k0": 0.0},
         _make_channels(1, 1, losses=(2.0, 4.0, float("nan"))),
         n_points=2,
+        batch_particles=[1],
         loss_callback=lambda _epoch, loss, *_: losses.append(loss),
     )
 
     assert losses == [3.0]
 
 
+def _lbfgs_loop(num_batches: int) -> OptimisationLoop:
+    config = OptimiserConfig(
+        max_epochs=1,
+        warmup_epochs=1,
+        warmup_lr_start=1e-3,
+        max_lr=1e-3,
+        min_lr=1e-3,
+        optimiser_type="lbfgs",
+    )
+    return OptimisationLoop(["k0"], true_strengths={}, config=config, num_batches=num_batches)
+
+
+def test_lbfgs_steps_once_on_the_gradient_summed_over_the_batches() -> None:
+    """Four batches of gradient 1 give the step of one batch of gradient 4, not four steps."""
+    split = _lbfgs_loop(4).run(
+        {"k0": 0.0},
+        _make_channels(1, 4, losses=(1.0,), grad=1.0),
+        n_points=4,
+        batch_particles=[1] * 4,
+    )
+    whole = _lbfgs_loop(1).run(
+        {"k0": 0.0}, _make_channels(1, 1, losses=(1.0,), grad=4.0), n_points=4, batch_particles=[1]
+    )
+
+    assert split["k0"] != 0.0
+    assert split["k0"] == whole["k0"]
+
+
 def test_best_epoch_is_the_lowest_loss_even_when_further_from_the_truth() -> None:
     """Best-selection uses the loss alone; the true strengths are only diagnostics."""
     loop = _make_loop(["k0"], max_epochs=2, true_strengths={"k0": 0.0})
     epoch_knobs: list[dict[str, float]] = []
+    dashboard = SimpleNamespace(
+        update=lambda **shown: epoch_knobs.append(shown["knobs"].copy()), finish=lambda _: None
+    )
 
     best = loop.run(
         {"k0": 0.0},
         # A tiny loss improvement while the gradient pushes k0 away from its truth.
         _make_channels(1, 2, losses=([1.0, 1.0 - 1e-6],), grad=1.0),
         n_points=1,
-        epoch_end_hook=lambda knobs, _best: epoch_knobs.append(knobs.copy()),
+        batch_particles=[1],
+        dashboard=dashboard,
     )
 
     assert abs(epoch_knobs[1]["k0"]) > abs(epoch_knobs[0]["k0"])
@@ -343,7 +272,7 @@ def test_run_leaves_the_callers_knobs_untouched() -> None:
     loop = _make_loop(["k0", "pt"], max_epochs=1)
     knobs = {"k0": 0.0, "pt": 0.0}
 
-    loop.run(knobs, _make_channels(2, 1), n_points=1)
+    loop.run(knobs, _make_channels(2, 1), n_points=1, batch_particles=[1])
 
     assert knobs == {"k0": 0.0, "pt": 0.0}
 
@@ -357,6 +286,7 @@ def test_final_checkpoint_records_the_epoch_that_triggered_the_loss_stop(tmp_pat
         {"k0": 0.0},
         _make_channels(1, 5, losses=(1.0,), grad=1.0),
         n_points=1,
+        batch_particles=[1],
         checkpoint_config=CheckpointConfig(
             checkpoint_path=checkpoint_path, checkpoint_every_n_epochs=10
         ),
@@ -377,6 +307,7 @@ def test_run_log_records_every_epoch_and_how_the_fit_ended(tmp_path) -> None:
         {"k0": 0.0},
         _make_channels(1, 3, losses=([3.0, 2.0, 1.0],), grad=1.0),
         n_points=1,
+        batch_particles=[1],
         run_log=run_log,
     )
     run_log.close()
@@ -400,8 +331,46 @@ def test_staged_loop_decays_each_stage_and_never_stops_early() -> None:
         loss_change_tolerance=1.0,
         loss_change_min_epoch_fraction=0.0,
     )
-    loop = SGDLoop(["k"], true_strengths={}, config=config, num_batches=1)
+    loop = OptimisationLoop(["k"], true_strengths={}, config=config, num_batches=1)
     assert config.decay_epochs == 8
     assert loop.scheduler(9) == pytest.approx(1e-8)
     state = SimpleNamespace(selection_loss=1.0, epoch=5)
     assert loop._should_stop(state, 1.0) is None
+
+
+def _adam_knob(particles: list[float], priors: Priors) -> float:
+    """``k0`` after one Adam epoch over batches of ``particles`` whose gradient is 1 per particle."""
+    config = OptimiserConfig(
+        max_epochs=1, warmup_epochs=1, warmup_lr_start=1e-3, max_lr=1e-3, min_lr=1e-3
+    )
+    loop = OptimisationLoop(["k0"], true_strengths={}, config=config, num_batches=len(particles))
+    parent, child = mp.Pipe()
+
+    def worker() -> None:
+        child.recv()  # Start
+        for count in particles:
+            child.recv()
+            child.send(GradReply(0, float(count), np.full(1, float(count))))
+
+    threading.Thread(target=worker, daemon=True).start()
+    parent.send(Start({"k0": 0.0}))
+    knobs = loop.run(
+        {"k0": 1.0},
+        WorkerChannels([parent], [SimpleNamespace(pid=0, exitcode=None)]),
+        n_points=sum(particles),
+        batch_particles=particles,
+        priors=priors,
+    )
+    return knobs["k0"]
+
+
+@pytest.mark.parametrize("prior_width", [None, 0.5])
+def test_adam_steps_do_not_depend_on_the_size_of_the_batch(prior_width: float | None) -> None:
+    """Three batches of 3, 2 and 2 equal particles take the three steps of an even split."""
+    rows = np.eye(1)
+    terms = [LinearPrior("k", rows, np.zeros(1), np.full(1, prior_width))] if prior_width else []
+    priors = Priors(terms, 1)
+    # 7 particles in uneven batches against 7 equal shares: the same gradient and prior per point.
+    assert _adam_knob([3, 2, 2], priors) == pytest.approx(
+        _adam_knob([7 / 3] * 3, priors), rel=1e-15
+    )

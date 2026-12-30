@@ -8,7 +8,7 @@ derivatives; :class:`~accelmo.poco.workers.closed_orbit.ClosedOrbitWorker` fits 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 import numpy as np
@@ -32,10 +32,13 @@ class ObservableKind(StrEnum):
         quantity is compared against a measured *advance*. Used for phase, where
         only the BPM-to-BPM advance is measurable and the absolute value carries
         an arbitrary origin.
+    ``TUNE``
+        One value for the ring: the phase advance at the sequence end.
     """
 
     POINTWISE = "pointwise"
     ADVANCE = "advance"
+    TUNE = "tune"
 
 
 #: Observables the MAD-NG side knows how to evaluate on the closed twiss, mapped
@@ -77,7 +80,15 @@ OBSERVABLE_KINDS: dict[str, ObservableKind] = {
     "dpy": ObservableKind.POINTWISE,
     "mu1": ObservableKind.ADVANCE,
     "mu2": ObservableKind.ADVANCE,
+    "q1": ObservableKind.TUNE,
+    "q2": ObservableKind.TUNE,
+    "f1001r": ObservableKind.POINTWISE,
+    "f1001i": ObservableKind.POINTWISE,
+    "f1010r": ObservableKind.POINTWISE,
+    "f1010i": ObservableKind.POINTWISE,
 }
+#: Optical function whose value at the sequence end is the tune.
+TUNE_PHASE = {"q1": "mu1", "q2": "mu2"}
 
 
 @dataclass
@@ -85,7 +96,7 @@ class Observable:
     """One measured observable family, aligned to the series' ``bpm_names``.
 
     ``targets`` and ``variances`` have one entry per BPM for a ``POINTWISE``
-    observable and one per *interval* (``n_bpms - 1``) for an ``ADVANCE`` one.
+    observable, one per *interval* for an ``ADVANCE`` one and one for a ``TUNE``.
     A non-finite or non-positive variance drops that point from the fit, which is
     how partially-measured planes are handled without special-casing.
     """
@@ -93,6 +104,8 @@ class Observable:
     name: str
     targets: np.ndarray
     variances: np.ndarray
+    #: ``ADVANCE``: positions of the BPMs with a measured phase, the ends of the intervals; ``None`` for all.
+    ends: np.ndarray | None = None
 
     @property
     def kind(self) -> ObservableKind:
@@ -112,7 +125,7 @@ def align_observables(
     *,
     worker_id: int,
 ):
-    """Align observable targets and weights to the model BPM ordering."""
+    """``(observables, targets, weights)`` aligned to the model BPM ordering."""
     missing = [name for name in twiss_names if name not in measured_index]
     if missing:
         raise RuntimeError(
@@ -126,13 +139,25 @@ def align_observables(
             "the measured ordering; phase advances cannot be aligned by interval."
         )
 
+    aligned = []
     targets = []
     weights = []
     for observable in observables:
-        indices = order if observable.kind is ObservableKind.POINTWISE else order[:-1]
+        if observable.kind is ObservableKind.TUNE:
+            indices = np.array([0])
+        elif observable.kind is ObservableKind.POINTWISE:
+            indices = order
+        else:
+            ends = (
+                observable.ends if observable.ends is not None else np.arange(len(measured_index))
+            )
+            kept = np.flatnonzero((ends >= order[0]) & (ends <= order[-1]))
+            observable = replace(observable, ends=ends[kept] - order[0])
+            indices = kept[:-1]
+        aligned.append(observable)
         targets.append(np.asarray(observable.targets, dtype=float)[indices])
         weights.append(variance_to_weight(np.asarray(observable.variances, dtype=float)[indices]))
-    return targets, weights
+    return aligned, targets, weights
 
 
 def _masked_residual(values: np.ndarray, target: np.ndarray, weight: np.ndarray) -> np.ndarray:
@@ -162,10 +187,14 @@ def weighted_least_squares(
     for index, observable in enumerate(observables):
         values, jac = model[index], jacobian[index]
         if observable.kind is ObservableKind.ADVANCE:
-            values, jac = _to_advance(values, jac)
+            values, jac = _to_advance(values[observable.ends], jac[observable.ends])
+        elif observable.kind is ObservableKind.TUNE:
+            values, jac = values[:1], jac[:1]
 
         weight = weights[index]
         residual = _masked_residual(values, targets[index], weight)
+        if observable.kind is not ObservableKind.POINTWISE:  # phases, in turns
+            residual -= np.round(residual)
         grad += 2.0 * (weight * residual) @ jac
         weighted_jac = jac * np.sqrt(weight)[:, None]
         normal_matrix += weighted_jac.T @ weighted_jac  # numpy uses a symmetric rank-k update
@@ -179,9 +208,8 @@ def _to_advance(values: np.ndarray, jacobian: np.ndarray) -> tuple[np.ndarray, n
 
     ``gphys`` returns the phase from ``atan2``, so it is wrapped into a unit
     interval rather than accumulated around the ring. Reducing the consecutive
-    difference modulo 1 undoes that, which is unambiguous as long as no BPM pair
-    is separated by a full unit of phase - true of every real BPM layout, and the
-    same assumption omc3 makes when it reports an advance in ``[0, 1)``.
+    difference modulo 1 undoes that, as omc3 does when it reports an advance in ``[0, 1)``.
+    The residual is wrapped too: noise puts the advance of a close BPM pair on either side of 0.
 
     The modulo is locally the identity, so the Jacobian of the advance is the
     difference of consecutive Jacobian rows.

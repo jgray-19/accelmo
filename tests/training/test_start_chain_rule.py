@@ -1,11 +1,11 @@
-"""chain_starts_through_gains against the exact gradient and Gauss-Newton Hessian of L(k, g, s(g))."""
+"""chain_starts against the exact gradient and Gauss-Newton Hessian of L(k, g, s(g))."""
 
 from __future__ import annotations
 
 import numpy as np
 from scipy.linalg import block_diag
 
-from accelmo.tracking.lm_problem import chain_starts_through_gains
+from accelmo.tracking.lm_problem import chain_starts
 
 N_KNOBS, N_GAINS, N_PARTICLES, N_POINTS = 3, 4, 5, 6  # points per particle
 
@@ -30,7 +30,7 @@ def test_chain_rule_matches_the_least_squares_problem_with_starts_as_functions_o
     blocks = np.array(
         [2 * (j_s.T @ w @ j_s)[4 * p : 4 * p + 4, 4 * p : 4 * p + 4] for p in range(N_PARTICLES)]
     )
-    grad, hessian = chain_starts_through_gains(
+    grad, hessian = chain_starts(
         2 * j_t.T @ w @ r,
         2 * j_t.T @ w @ j_t,
         2 * j_s.T @ w @ r,

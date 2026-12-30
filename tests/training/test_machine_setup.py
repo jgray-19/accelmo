@@ -18,7 +18,7 @@ OUTSIDE = "MQ.11L1.B1.dk1l"  # one before IP1, outside it
 
 @pytest.fixture
 def lhc(seq_b1):
-    return LHC(beam=1, kinetic_energy=6800, sequence_file=seq_b1, errors={"quad": {"k1"}})
+    return LHC(beam=1, energy=6800, sequence_file=seq_b1, errors={"quad": {"k1"}})
 
 
 def _setup(accelerator, magnet_range=f"{START}/{END}", **kwargs) -> MachineSetup:

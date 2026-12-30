@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from accelmo.backend.madng.session import MadInterface
     from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
-    from accelmo.tracking.fitter import InitialConditionsCallback, TrackingFitter
+    from accelmo.tracking.fitter import LossCallback, TrackingFitter
 
 PSB_TARGET_QX = 0.17
 
@@ -56,7 +56,7 @@ def _build_psb_arc_quad_controller(
     flattop_turns: int = 64,
     optimiser_config: OptimiserConfig | LevenbergMarquardtConfig = ADAM_CONFIG,
     num_batches: int = 1,
-    initial_conditions_callback: InitialConditionsCallback | None = None,
+    loss_callback: LossCallback | None = None,
     shots: int = 1,
     validation_fraction: float = QUAD_TRACKING_DATA.validation_fraction,
 ) -> tuple[TrackingFitter, dict[str, float]]:
@@ -99,7 +99,7 @@ def _build_psb_arc_quad_controller(
             QUAD_TRACKING_DATA, num_batches=num_batches, validation_fraction=validation_fraction
         ),
         true_strengths=magnet_strengths,
-        initial_conditions_callback=initial_conditions_callback,
+        loss_callback=loss_callback,
         debug=False,
     )
     return ctrl, magnet_strengths

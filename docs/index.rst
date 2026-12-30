@@ -98,7 +98,7 @@ and ``fcc_loco``).
    tracking_tour
    architecture
    backends
-   start_gain_chain_rule
+   start_chain_rule
    api_reference
 
 .. toctree::

@@ -33,7 +33,7 @@ Package map
     * ``data_manager.py``: reads the measurement files
     * ``session.py``, ``dispatch/``: start the :term:`workers <worker>`
     * ``worker.py``: the tracking worker
-    * ``sgd/loop.py``: the optimisation loop
+    * ``optimisation/loop.py``: the optimisation loop
 
 ``accelmo.fitting``
     Parts shared with the closed-orbit fitters.
@@ -47,10 +47,12 @@ Package map
     Accelerator models.
 
     * ``accelerators/``: LHC, SPS, PSB, FCC
-    * ``mad/``: MAD-NG setup and tracking scripts
+
+``accelmo.backend.madng``
+    MAD-NG setup and tracking scripts (``mad_scripts/``).
 
 ``accelmo.optimisers``
-    Update rules: ``adam.py``, ``lbfgs.py``.
+    Update rules: ``adam.py``, ``lbfgs.py``, ``levenberg_marquardt.py``.
 
 Not used by the tracking fitters: ``poco``, ``analysis``, ``runlog``, ``monitor``.
 
@@ -173,7 +175,7 @@ From ``fitter = TrackingFitter(ArcByArcTrackingPlan(...), ...)`` to ``fitter.run
        :term:`batches <batch>` and validation turns.
    * - Create the loop
      - ``tracking/fitter.py``
-     - ``SGDLoop`` creates the optimiser and learning-rate schedule.
+     - ``OptimisationLoop`` creates the optimiser and learning-rate schedule.
 
 2. Start the workers (main process)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -234,7 +236,7 @@ From ``fitter = TrackingFitter(ArcByArcTrackingPlan(...), ...)`` to ``fitter.run
      - Code
      - What it does
    * - Send knobs
-     - ``tracking/sgd/loop.py``
+     - ``tracking/optimisation/loop.py``
      - Sends ``Evaluate(knobs, batch)`` to every worker.
    * - Track
      - ``backend/madng/mad_scripts/tracking.mad``
@@ -244,12 +246,12 @@ From ``fitter = TrackingFitter(ArcByArcTrackingPlan(...), ...)`` to ``fitter.run
      - loss = Σ w·(model − measured)². Sends back the loss and gradient as a
        ``GradReply``.
    * - Step
-     - ``tracking/sgd/loop.py``
+     - ``tracking/optimisation/loop.py``
      - Sums the gradients from all workers and updates the knobs with Adam or
        L-BFGS. With a ``LevenbergMarquardtConfig`` solver the fit runs the
        Levenberg-Marquardt loop over every batch instead.
    * - End of :term:`epoch`
-     - ``tracking/sgd/loop.py``
+     - ``tracking/optimisation/loop.py``
      - Computes the validation loss, saves the best knobs, checks whether to stop,
        and prints one log line.
 

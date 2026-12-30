@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
-from accelmo.config import TrackingParameters
+from accelmo.analysis.scoring import score_result
+from accelmo.backend import get_backend
+from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
 from accelmo.dashboard import FitDashboard
 from accelmo.fitting.bpm_readout import (
     ReadoutLayout,
@@ -28,26 +30,36 @@ from accelmo.fitting.config import OutputConfig
 from accelmo.fitting.lifecycle import run_with_workers
 from accelmo.fitting.lm_loop import FitInterrupted, run_levenberg_marquardt
 from accelmo.fitting.objective import FitObjective
-from accelmo.fitting.priors import Prior, Priors, knob_sigma_array, ridge_prior
+from accelmo.fitting.priors import (
+    Prior,
+    Priors,
+    knob_mean_prior,
+    knob_sigma_array,
+    ridge_prior,
+)
 from accelmo.fitting.results import FitDiagnostics, FitResult
 from accelmo.fitting.setup import MachineSetup
 from accelmo.fitting.uncertainty import standard_deviations
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.fitting.worker_logging import with_worker_log
+from accelmo.machine.accelerators.base import without_kickers
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 from accelmo.tracking.data_manager import DataManager
 from accelmo.tracking.dispatch.setup import TrackingWorkerConfig, plan_workers
 from accelmo.tracking.dispatch.split import measurement_setting
 from accelmo.tracking.kick_groups import KICK_KNOB_RE, KICK_PARAM_RE, KickGroups
-from accelmo.tracking.lm_problem import StartGainMap, TrackingLMProblem
+from accelmo.tracking.lm_problem import TrackingLMProblem
+from accelmo.tracking.memory import required_batches
+from accelmo.tracking.optimisation.loop import OptimisationLoop
+from accelmo.tracking.orbit_errors import OrbitErrors
 from accelmo.tracking.priors import constraint_priors, log_pulls, prior_widths
 from accelmo.tracking.ranges import resolve_bpm_ranges
 from accelmo.tracking.session import TrackingSession
-from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-from accelmo.tracking.sgd.loop import SGDLoop
+from accelmo.tracking.tune_prior import OPTICS_KNOBS, TunePrior
 from accelmo.tracking.uncertainty import UncertaintyCollection
 from accelmo.tracking.uncertainty_report import (
     collect_uncertainty,
+    knob_covariance,
     parameter_covariance,
     uncertainty_info,
 )
@@ -60,7 +72,7 @@ LM_STALL_PATIENCE = 5
 #: TrackingParameters fields only the LM solver fits.
 LM_ONLY_PARAMETERS = (
     "fit_start_coords",
-    "starts_follow_gains",
+    "start_bpms",
 )
 
 if TYPE_CHECKING:
@@ -68,7 +80,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.analysis import DegeneracyReport
-    from accelmo.config import OptimiserConfig, TrackingDataConfig, WorkerRuntime
+    from accelmo.config import OptimiserConfig
     from accelmo.fitting.config import SequenceConfig
     from accelmo.machine.accelerators import Accelerator
     from accelmo.tracking.config.models import (
@@ -77,11 +89,6 @@ if TYPE_CHECKING:
     )
     from accelmo.tracking.plans import TrackingPlan
 
-    #: ``(current_knobs, best_knobs) -> new x, px, y, py start coordinates or None``; the LM fit
-    #: with ``starts_follow_gains`` takes a :class:`StartGainMap` instead.
-    InitialConditionsCallback = Callable[
-        [dict[str, float], dict[str, float]], np.ndarray | StartGainMap | None
-    ]
     #: ``(epoch, train_loss, validation_loss, grad_norm, true_diff)``
     LossCallback = Callable[[int, float, float | None, float, float], None]
 
@@ -109,9 +116,7 @@ class FitterOptions:
         true_strengths: Known answer, as a dict or knob file, for diagnostics.
         debug: Debug every backend: worker logs at DEBUG and, for MAD-NG, its debug mode.
         output_config: Logging, TensorBoard and uncertainty settings.
-        checkpoint_config: Periodic checkpointing and restore (SGD only).
-        initial_conditions_callback: Epoch-end hook that returns refreshed start
-            coordinates for every worker, or ``None`` to keep them.
+        checkpoint_config: Periodic checkpointing and restore (Adam and L-BFGS only).
         loss_callback: Called after every epoch (LM: accepted iteration) with its losses per point.
         initial_starts: Start (x, px, y, py) per particle in session order, replacing
             the measured starts before the first evaluation.
@@ -123,7 +128,6 @@ class FitterOptions:
     debug: bool = False
     output_config: OutputConfig = field(default_factory=OutputConfig)
     checkpoint_config: CheckpointConfig | None = None
-    initial_conditions_callback: InitialConditionsCallback | None = None
     loss_callback: LossCallback | None = None
     initial_starts: np.ndarray | None = None
     parameters: TrackingParameters = field(default_factory=TrackingParameters)
@@ -135,7 +139,7 @@ class TrackingFitter:
     Composes a :class:`~accelmo.fitting.setup.MachineSetup` (model,
     BPM ranges, starting knobs), the measurement :class:`DataManager`, a
     :class:`~accelmo.tracking.session.TrackingSession` per run and the
-    :class:`~accelmo.tracking.sgd.loop.SGDLoop`.
+    :class:`~accelmo.tracking.optimisation.loop.OptimisationLoop`.
 
     ``plan`` says what is tracked:
 
@@ -157,10 +161,10 @@ class TrackingFitter:
         *,
         accelerator: Accelerator,
         solver: OptimiserConfig | LevenbergMarquardtConfig,
-        runtime: WorkerRuntime,
-        tracking_data: TrackingDataConfig,
         sequence_config: SequenceConfig,
         measurement_config: MeasurementConfig,
+        runtime: WorkerRuntime | None = None,
+        tracking_data: TrackingDataConfig | None = None,
         options: FitterOptions | None = None,
     ):
         options = options if options is not None else FitterOptions()
@@ -177,20 +181,27 @@ class TrackingFitter:
             lm_only := [name for name in LM_ONLY_PARAMETERS if getattr(options.parameters, name)]
         ):
             raise ValueError(f"{lm_only} need the LM solver")
-        tracking_data = plan.configure(tracking_data)
+        tracking_data = plan.configure(tracking_data or TrackingDataConfig())
+        if tracking_data.num_batches is None and getattr(solver, "optimiser_type", None) == "adam":
+            raise ValueError("Adam steps once per batch: set TrackingDataConfig(num_batches=...)")
         accelerator.log_optimisation_targets()
         self.dashboard = FitDashboard("tracking fit")
         self.dashboard.fact("observables", "x y px py" if tracking_data.optimise_momenta else "x y")
 
         self.tracking_plan = plan
         self.options = options
-        self.runtime = runtime
+        self.runtime = runtime or WorkerRuntime()
         self.tracking_data = tracking_data
         self.parameters = options.parameters
         self.measurement_config = measurement_config
         details = measurement_config.details
         self.details = details
         self.machine_deltaps = [d.machine_deltap for d in details]
+        self._ring_tunes = None
+        #: The files' mean orbits have errors of their own (``MeasurementDetails.orbit_errors``).
+        self.has_orbit_errors = any(d.orbit_errors is not None for d in details)
+        if self.has_orbit_errors and not isinstance(solver, LevenbergMarquardtConfig):
+            raise ValueError("orbit_errors need the Levenberg-Marquardt solver")
         # Per-file BPM the measurement turns are recorded from; in kicker mode,
         # fall back to the marker when a file does not set its own.
         self.first_bpms = [d.first_bpm or plan.first_bpm_fallback for d in details]
@@ -221,6 +232,7 @@ class TrackingFitter:
             if self.parameters.bpm_gain_sigma is not None
             else (),
             rolls=self.parameters.bpm_roll_sigma is not None,
+            offset_planes=tuple(self.parameters.bpm_offset_sigma or ()),
         )
         self.readout_names = self.readout.names
         #: Every fitted parameter, in uncertainty order: magnet knobs, then the readout.
@@ -236,11 +248,11 @@ class TrackingFitter:
         self.lm_config: LevenbergMarquardtConfig | None = None
         #: Prior width per fitted parameter (0 = none), from ``knob_sigmas`` as POCO resolves it.
         self.knob_sigma = knob_sigma_array(self.param_names, self.parameters.knob_sigmas or {})
-        self.sgd_config: OptimiserConfig | None = None
+        self.optimiser_config: OptimiserConfig | None = None
         if isinstance(solver, LevenbergMarquardtConfig):
             self.lm_config = solver
         else:
-            self.sgd_config = solver
+            self.optimiser_config = solver
         if self.kicks is not None and self.lm_config is None:
             raise ValueError("kick_groups needs the Levenberg-Marquardt solver")
         self.loop = self._new_loop()
@@ -248,28 +260,29 @@ class TrackingFitter:
         self.diagnostics: FitDiagnostics | None = None
         #: Start (x, px, y, py) per particle from the last LM run with ``fit_start_coords``.
         self.fitted_starts = np.zeros((0, 4))
+        self.solved_starts = np.zeros((0, 4))
         #: LM chi-square Gauss-Newton Hessian at the best point (knobs, then starts), priors included.
         self.lm_hessian = np.zeros((0, 0))
         self.data_loss = float("nan")
         #: The workers of the current or last run.
         self.session: TrackingSession | None = None
 
-    def _new_loop(self) -> SGDLoop | None:
-        """The SGD loop of one run; ``None`` for Levenberg-Marquardt."""
-        if self.sgd_config is None:
+    def _new_loop(self) -> OptimisationLoop | None:
+        """The optimisation loop of one run; ``None`` for Levenberg-Marquardt."""
+        if self.optimiser_config is None:
             return None
-        return SGDLoop(
+        return OptimisationLoop(
             self.machine.knob_names,
             self.machine.true_strengths,
-            self.sgd_config,
+            self.optimiser_config,
             self.tracking_data.num_batches,
         )
 
     def run(self) -> FitResult:
         """Run the optimisation; knobs and uncertainties are in optimisation space."""
-        self.loop = self._new_loop()
         self.diagnostics = None
         self.fitted_starts = np.zeros((0, 4))
+        self.solved_starts = np.zeros((0, 4))
         self.lm_hessian = np.zeros((0, 0))
         self.solved_knobs: dict[str, float] | None = None
         checkpoint_config = self.options.checkpoint_config
@@ -280,7 +293,8 @@ class TrackingFitter:
         include_uncertainty = self.machine.output_config.include_uncertainty
         start_knobs = self.with_readout(self.machine.worker_start_knobs)
         if self.data_manager is None:
-            self.data_manager = self._load_data()  # rebuilds the worker plans
+            self.data_manager = self._load_data()  # rebuilds the worker plans, may add batches
+        self.loop = self._new_loop()
         if run_log is not None:
             self.dashboard.run_log_path = run_log.directory
             chosen = self.machine.output_config.python_logfile
@@ -305,7 +319,7 @@ class TrackingFitter:
             if self.lm_config is not None:
                 final_knobs = self._solve_lm(session, run_log, self.lm_config, priors)
             else:
-                final_knobs = self._solve_sgd(session, run_log, priors)
+                final_knobs = self._solve_first_order(session, run_log, priors)
             self.solved_knobs = final_knobs
             log_pulls(priors, self._vector(final_knobs))
 
@@ -313,7 +327,8 @@ class TrackingFitter:
             # propagated at the knobs we return.
             if include_uncertainty:
                 session.set_training_knobs(final_knobs)
-            hessians = (self.parameters.uncertainty_hessian,) if include_uncertainty else ()
+            workers_propagate = include_uncertainty and not self.has_orbit_errors
+            hessians = (self.parameters.uncertainty_hessian,) if workers_propagate else ()
             with self.dashboard.phase("uncertainty") if include_uncertainty else nullcontext():
                 return final_knobs, collect_uncertainty(
                     session, final_knobs, hessians, run_log, self.dashboard
@@ -328,12 +343,16 @@ class TrackingFitter:
             )
         finally:
             self.dashboard.close()
-        cov = self._covariance(collection, final_knobs)
+        cov = (
+            knob_covariance(self.lm_hessian, len(self.param_names))
+            if self.has_orbit_errors and include_uncertainty and self.lm_hessian.size
+            else self._covariance(collection, final_knobs)
+        )
         uncertainties = self._sigmas(cov, final_knobs)
         if run_log is not None and cov is not None:
             run_log.record_covariance(self.param_names, cov)
         params = dict(zip(self.param_names, self._vector(final_knobs).tolist(), strict=True))
-        return FitResult(
+        result = FitResult(
             knobs=without_bpm_readout(final_knobs),
             uncertainties=without_bpm_readout(uncertainties),
             diagnostics=self.diagnostics if self.loop is None else self.loop.diagnostics,
@@ -345,6 +364,16 @@ class TrackingFitter:
             if cov is None
             else pd.DataFrame(cov, self.param_names, self.param_names),
         )
+        score_result(
+            self.machine.accelerator,
+            self.machine.output_config,
+            result.fit_knobs,
+            result.covariance,
+            name="tracking",
+            machine_state=next((d.machine_state for d in self.details if d.machine_state), None),
+            b2_errors=next((d.b2_errors for d in self.details if d.b2_errors), None),
+        )
+        return result
 
     def _interrupted_knobs(
         self, interrupt: KeyboardInterrupt, start_knobs: dict[str, float]
@@ -385,14 +414,20 @@ class TrackingFitter:
         or a run log's knobs at a step. Returns the 1-sigma uncertainties by knob name for each
         Hessian that ran (a requested true Hessian that cannot run is replaced, see
         :meth:`TrackingSession.stop_and_collect_uncertainty`) and logs their ratio. With
-        ``starts_follow_gains`` it needs the Hessian of a :meth:`run` of this fitter.
+        ``start_bpms`` it needs the Hessian of a :meth:`run` of this fitter.
         """
-        if self.parameters.starts_follow_gains and not self.lm_hessian.size:
-            raise ValueError("starts_follow_gains uncertainties need run() first")
+        self._refuse_orbit_errors()
+        if self.parameters.start_bpms is not None and not self.lm_hessian.size:
+            raise ValueError("start_bpms uncertainties need run() first")
         start_knobs = self.with_readout(knobs)
-        session = self.start_session(start_knobs)
+        session = self.start_session(self.machine.worker_start_knobs | start_knobs)
         try:
-            starts = self.fitted_starts if self.fitted_starts.size else self.options.initial_starts
+            if self.parameters.start_bpms is not None:
+                starts = self.solved_starts
+            elif self.fitted_starts.size:
+                starts = self.fitted_starts
+            else:
+                starts = self.options.initial_starts
             if starts is not None:
                 session.send_init_condition_updates(starts)
             collection = session.stop_and_collect_uncertainty(len(start_knobs), hessians)
@@ -422,8 +457,10 @@ class TrackingFitter:
                 )
         return sigmas
 
-    def _solve_sgd(self, session: TrackingSession, run_log, priors: Priors) -> dict[str, float]:
-        """Mini-batch gradient descent with the same priors as the LM; returns the best knobs."""
+    def _solve_first_order(
+        self, session: TrackingSession, run_log, priors: Priors
+    ) -> dict[str, float]:
+        """Adam or L-BFGS epochs with the same priors as the LM; returns the best knobs."""
         assert self.loop is not None
         initial_knobs = self.with_readout(self.machine.initial_knobs)
         self.dashboard.begin_fit(
@@ -440,12 +477,12 @@ class TrackingFitter:
             initial_knobs,
             session.training.channels,
             n_points=session.n_training_points,
+            batch_particles=session.batch_particles,
             run_log=run_log,
             dashboard=self.dashboard,
             checkpoint_config=self.options.checkpoint_config,
             validation_loss_fn=session.validation_loss,
             loss_callback=self.options.loss_callback,
-            epoch_end_hook=self._epoch_end_hook(session),
             gain_names=self.readout_names,
             priors=priors,
         )
@@ -485,7 +522,7 @@ class TrackingFitter:
             n_points = session.n_training_points
 
             def on_iteration(iteration, loss, validation_loss, grad_norm):
-                # Per weighted point, as the SGD callback and the validation loss are.
+                # Per weighted point, as the optimiser callback and the validation loss are.
                 callback(
                     iteration,
                     loss / n_points,
@@ -513,8 +550,9 @@ class TrackingFitter:
         self.fitted_starts = problem.starts(best)
         best_hessian = optimiser.best_hessian
         self.lm_hessian = np.zeros((0, 0)) if best_hessian is None else best_hessian
-        if problem.fit_starts:
-            session.send_init_condition_updates(self.fitted_starts)
+        problem.push_starts(best)  # the last trial may have been rejected
+        if problem.start_map is not None:
+            self.solved_starts = problem.start_map.at(best)
         return problem.knobs(best)
 
     def _lm_problem(self, session: TrackingSession, priors: Priors) -> TrackingLMProblem:
@@ -525,10 +563,15 @@ class TrackingFitter:
             self.tracking_data.num_batches,
             self.parameters,
             priors,
-            self.options.initial_conditions_callback,
-            self.machine.initial_model_values,
             self.tracking_plan.closure,
             self.kicks,
+            OrbitErrors(
+                [d.orbit_errors for d in self.details],
+                [config.file_idx for config in session.training.metadata],
+                [config.bpm_names for config in session.training.metadata],
+            )
+            if self.has_orbit_errors
+            else None,
         )
 
     @contextmanager
@@ -564,9 +607,39 @@ class TrackingFitter:
     def _constraints(self) -> list[Prior]:
         """See :func:`~accelmo.tracking.priors.constraint_priors`."""
         start = self._vector(self.with_readout(self.machine.initial_knobs))
-        return constraint_priors(
+        priors = constraint_priors(
             self.param_names, dict(zip(self.param_names, start, strict=True)), self.parameters
         )
+        if self.parameters.natural_tunes is not None:
+            priors += self._tune_prior()
+        if pattern := self.parameters.zero_mean_knob_pattern:
+            members = self.machine.model.knob_plan.members
+            priors.append(knob_mean_prior(pattern, self.param_names, members))
+        return priors
+
+    def _tune_prior(self) -> list[Prior]:
+        """The prior on the natural tunes, none without free optics knobs."""
+        columns = [i for i, n in enumerate(self.param_names) if n.endswith(OPTICS_KNOBS)]
+        if columns and self._ring_tunes is None:
+            on_momentum = min(self.details, key=lambda d: abs(d.machine_deltap))
+            self._ring_tunes = get_backend("madng").RingTunes(
+                without_kickers(self.machine.accelerator),
+                on_momentum.machine_state or {},
+                [self.param_names[i] for i in columns],
+                on_momentum.b2_errors,
+                self.machine.accelerator.dp2pt(on_momentum.machine_deltap),
+            )
+        if not columns:
+            return []
+        return [
+            TunePrior(
+                self._ring_tunes,
+                columns,
+                len(self.param_names),
+                self.parameters.natural_tunes,
+                self.parameters.natural_tune_sigma,
+            )
+        ]
 
     def _priors(self) -> Priors:
         """Every Gaussian prior on the fitted parameters (``param_names``), for either solver."""
@@ -636,6 +709,7 @@ class TrackingFitter:
             Tuple of (normal matrix, knob names) with the knob names in the row/column
             order of the matrix.
         """
+        self._refuse_orbit_errors()
         try:
             session = self.start_session(start_knobs)
             normal, _ = session.stop_and_collect_uncertainty(
@@ -662,27 +736,20 @@ class TrackingFitter:
         normal_matrix, knob_names = self.build_initial_normal_matrix()
         return analyse_degeneracy(normal_matrix, knob_names, **analyse_kwargs)
 
+    def _refuse_orbit_errors(self) -> None:
+        if self.has_orbit_errors:
+            raise ValueError("The workers' normal matrix does not include the orbit errors")
+
     def _terminate_session(self) -> None:
         if self.session is not None:
             self.session.terminate()
-
-    def _epoch_end_hook(
-        self, session: TrackingSession
-    ) -> Callable[[dict[str, float], dict[str, float]], str | None] | None:
-        """The epoch-end hook refreshing the workers' initial conditions, or ``None`` without a callback."""
-        callback = self.options.initial_conditions_callback
-        if callback is None:
-            return None
-        return initial_conditions_hook(
-            callback, self.machine.initial_model_values, session.send_init_condition_updates
-        )
 
     def _covariance(
         self, collection: UncertaintyCollection | None, knobs: dict[str, float]
     ) -> np.ndarray | None:
         """See :func:`~accelmo.tracking.uncertainty_report.parameter_covariance`, at ``knobs``."""
         params = self._vector(knobs)
-        chained = self.lm_hessian if self.parameters.starts_follow_gains else None
+        chained = self.lm_hessian if self.parameters.start_bpms is not None else None
         return parameter_covariance(
             collection,
             self._priors().precision(params),
@@ -733,13 +800,48 @@ class TrackingFitter:
             )
             for idx, tracks in data.tracks.items()
         }
-        data.prepare_turn_batches(max(len(plans) for plans in self.worker_plans.values()))
-
-        # No batch may need more turns than the smallest worker holds.
-        min_turns_per_batch = min(len(batch) for batch in data.turn_batches)
-        self.tracking_data = dataclasses.replace(
-            self.tracking_data,
-            num_batches=min(self.tracking_data.num_batches, min_turns_per_batch),
-        )
+        fan_out = max(len(plans) for plans in self.worker_plans.values())
+        data.prepare_turn_batches(fan_out)
+        planned = len(data.turn_batches)
+        n_files = len({data.file_map[batch[0]] for batch in data.turn_batches})
+        while True:
+            try:
+                num_batches = self._batches_that_fit(data)
+                break
+            except MemoryError:
+                # Even one-turn batches do not fit: only fewer workers free more memory.
+                if len(data.turn_batches) <= n_files:
+                    raise
+                data.split_training_turns((len(data.turn_batches) - 1) * fan_out, fan_out)
+        if len(data.turn_batches) < planned:
+            logger.warning(
+                "Memory fits %d chunks of turns, not the %d the worker limit allows",
+                len(data.turn_batches),
+                planned,
+            )
+        self.tracking_data = dataclasses.replace(self.tracking_data, num_batches=num_batches)
         data.tracking_data = self.tracking_data
         return data
+
+    def _batches_that_fit(self, data: DataManager) -> int:
+        """The fewest batches, at least those asked for, with which every planned worker fits in memory."""
+        plan = self.tracking_plan
+        # Readings of one particle at one BPM, in units of the calibrated x and y of one turn.
+        readings = plan.turns_per_track * (2 if self.tracking_data.optimise_momenta else 1)
+        chunks, workers = [], 0
+        for batch in data.turn_batches:
+            plans = self.worker_plans[data.file_map[batch[0]]]
+            workers += len(plans)
+            points = readings * sum(len(worker.bpm_names) for worker in plans)
+            chunks.append((len(batch), points) if plan.splits_batches else (1, len(batch) * points))
+        workers += sum(
+            len(self.worker_plans[data.file_map[batch[0]]])
+            for batch in data.validation_turn_batches
+        )
+        return required_batches(
+            min(self.tracking_data.num_batches or 1, *(turns for turns, _ in chunks)),
+            chunks,
+            workers,
+            len(self.machine.knob_names),
+            self.machine.accelerator.backend,
+        )

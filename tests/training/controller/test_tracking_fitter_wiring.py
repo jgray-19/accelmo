@@ -8,76 +8,25 @@
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from accelmo.config import OptimiserConfig
-from accelmo.machine.accelerators import PSB
-from accelmo.machine.machine_state import merge_machine_states
-from accelmo.tracking.plans import ArcByArcTrackingPlan
-from tests.support.arc_psb import (
-    PSB_BPM_END_POINTS,
-    PSB_BPM_START_POINTS,
-    PSB_TARGET_QX,
-    PSB_TARGET_QY,
-    PSB_TRACK_BPM_PATTERN,
-)
-from tests.support.fitters import make_fitter
-from tests.support.settings import QUAD_TRACKING_DATA
-from tests.support.tracks import _generate_nonoise_track
+from tests.support.sextupole import sextupole_fitter
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
-    from accelmo.tracking.fitter import TrackingFitter
 
 pytestmark = [pytest.mark.slow, pytest.mark.serial]
-
-# The nominal model has its sextupoles off, so no ``knl[3]`` knob would be created.
-SEXTUPOLES_ON = {"kbr3xno311l1": 0.05}
-
-
-def _fitter(
-    tmp_path: Path, seq_psb: Path, interface: MadInterface, *, num_batches: int
-) -> TrackingFitter:
-    track = tmp_path / "track.parquet"
-    corrector, _, tune_knobs = _generate_nonoise_track(
-        interface,
-        64,
-        track,
-        0.0,
-        bpm_pattern=PSB_TRACK_BPM_PATTERN,
-        apply_orbit_correction=False,
-        target_qx=PSB_TARGET_QX,
-        target_qy=PSB_TARGET_QY,
-    )
-    return make_fitter(
-        ArcByArcTrackingPlan(PSB_BPM_START_POINTS[:1], PSB_BPM_END_POINTS[:1]),
-        PSB(
-            ring=3,
-            kinetic_energy=interface.accelerator.kinetic_energy,
-            sequence_file=seq_psb,
-            errors={"sextupole": {"knl[3]"}},
-        ),
-        track,
-        log=tmp_path / "mad.log",
-        solver=OptimiserConfig(
-            max_epochs=1, warmup_epochs=0, warmup_lr_start=1e-06, max_lr=1e-06, min_lr=1e-06
-        ),
-        machine_state={**merge_machine_states(corrector, tune_knobs), **SEXTUPOLES_ON},
-        tracking_data=dataclasses.replace(QUAD_TRACKING_DATA, num_batches=num_batches),
-        include_uncertainty=True,
-    )
 
 
 def test_sextupole_uncertainties_keyed_like_knobs(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
-    fitter = _fitter(tmp_path, seq_psb, loaded_psb_interface, num_batches=1)
+    fitter = sextupole_fitter(tmp_path, seq_psb, loaded_psb_interface, num_batches=1)
     result = fitter.run()
 
     assert any(name.endswith(".dk2l") for name in result.knobs), list(result.knobs)
@@ -92,7 +41,7 @@ def test_sextupole_uncertainties_keyed_like_knobs(
 def test_num_batches_clamped_to_the_data_reaches_every_consumer(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
-    fitter = _fitter(tmp_path, seq_psb, loaded_psb_interface, num_batches=10_000)
+    fitter = sextupole_fitter(tmp_path, seq_psb, loaded_psb_interface, num_batches=10_000)
     tracking_data = fitter.tracking_data
 
     assert tracking_data.num_batches < 10_000

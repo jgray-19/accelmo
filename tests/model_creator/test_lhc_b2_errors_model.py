@@ -121,7 +121,7 @@ def test_madng_b2_errors_match_omc3_best_knowledge_phase(
     accelerator = LHC(
         beam=BEAM,
         sequence_file=sequence_file,
-        kinetic_energy=ENERGY_GEV,
+        energy=ENERGY_GEV,
     )
     interface = MadInterface(
         accelerator=accelerator,

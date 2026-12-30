@@ -65,15 +65,6 @@ class LMProblem:
     def after_step(self, params: np.ndarray, optimiser: LevenbergMarquardtOptimiser) -> None:
         """Runs once the next point is chosen."""
 
-    def refresh(self, params: np.ndarray) -> bool:
-        """Runs at every newly accepted point; True if it changed the objective.
-
-        E.g. the tracking start conditions were rebuilt from the fitted model. The old losses
-        then no longer compare: the optimiser forgets its best point and the same point is
-        evaluated again before the next step is taken.
-        """
-        return False
-
 
 class FitInterrupted(KeyboardInterrupt):
     """Ctrl-C during a Levenberg-Marquardt fit; ``best`` is None before any accepted point."""
@@ -93,6 +84,7 @@ def run_levenberg_marquardt(
     param_names: Sequence[str] | None = None,
     dashboard: FitDashboard | None = None,
     on_iteration: Callable[[int, float, float | None, float], None] | None = None,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[LevenbergMarquardtOptimiser, FitDiagnostics]:
     """Minimise with Levenberg-Marquardt steps ``(H + lam·diag H) delta = -g``.
 
@@ -104,16 +96,15 @@ def run_levenberg_marquardt(
     With ``run_log``, every accepted iteration's loss is logged, and its parameters
     too when ``param_names`` names them. ``dashboard`` (already in its fit stage) shows each
     accepted iteration, and ``on_iteration(iteration, loss, validation_loss, grad_norm)``
-    is called at each.
+    is called at each. ``bounds`` keep every point tried between two parameter vectors.
 
     Returns the optimiser, whose ``best_params`` are the solution, and how the fit ended.
     """
-    optimiser = LevenbergMarquardtOptimiser(config, initial_params=params)
+    optimiser = LevenbergMarquardtOptimiser(config, initial_params=params, bounds=bounds)
     last_time = time.time()
     last_update = None
     completed_iterations = 0
     accepted_evaluations = 0
-    just_refreshed = False
     record_params = run_log is not None and param_names is not None
     if record_params:
         run_log.begin(_named(param_names, params))
@@ -130,13 +121,6 @@ def run_levenberg_marquardt(
                 problem.on_accept(params, point)
                 held_out = problem.held_out(params, point)
             params = update.next_params
-
-            if update.accepted:
-                if not just_refreshed and problem.refresh(accepted_params):
-                    optimiser.reset_objective(accepted_params)
-                    params, just_refreshed = accepted_params, True
-                    continue
-                just_refreshed = False
 
             if update.converged and not update.accepted:
                 logger.warning(

@@ -36,7 +36,7 @@ class SPS(Accelerator):
     def __init__(
         self,
         sequence_file: Path | str,
-        kinetic_energy: float = 450.0,
+        energy: float = 450.0,
         bpm_pattern: str = BPM_PATTERN,
         errors: Mapping[str, Iterable[str]] | None = None,
         misalignments: Mapping[str, Iterable[str]] | None = None,
@@ -46,7 +46,7 @@ class SPS(Accelerator):
     ):
         super().__init__(
             sequence_file=sequence_file,
-            kinetic_energy=kinetic_energy,
+            energy=energy,
             bpm_pattern=bpm_pattern,
         )
         self.configure_fit(
@@ -61,7 +61,7 @@ class SPS(Accelerator):
         """Return a new SPS instance with selected parameters overridden."""
         kwargs: dict[str, Any] = {
             "sequence_file": self.sequence_file,
-            "kinetic_energy": self.kinetic_energy,
+            "energy": self.energy,
             "bpm_pattern": self.bpm_pattern,
             **self.selection_kwargs(),
         }

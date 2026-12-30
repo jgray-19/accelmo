@@ -144,35 +144,6 @@ def test_lm_state_roundtrip() -> None:
     assert np.allclose(restored.best_grad, optim.best_grad)
 
 
-def test_refresh_after_every_accepted_step_reaches_the_fixed_point() -> None:
-    """Loss (x - m)^2 with m rebuilt from the accepted x as m = x / 2 + 1: x -> m -> 2."""
-    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
-
-    class MovingMarker(LMProblem):
-        def __init__(self) -> None:
-            self.marker = 1.0
-            self.refreshed_at: list[float] = []
-
-        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
-            residual = params[0] - self.marker
-            return LMPoint(residual**2, np.array([2.0 * residual]), np.array([[2.0]]))
-
-        def refresh(self, params: np.ndarray) -> bool:
-            self.refreshed_at.append(float(params[0]))
-            new = params[0] / 2.0 + 1.0
-            moved = abs(new - self.marker) > 1e-12
-            self.marker = new
-            return moved
-
-    problem = MovingMarker()
-    config = LevenbergMarquardtConfig(max_iterations=200)
-    optimiser, diagnostics = run_levenberg_marquardt(np.array([0.0]), problem, config)
-    assert optimiser.best.value[0] == pytest.approx(2.0, abs=1e-11)
-    # one refresh per accepted point, never twice at the same point
-    assert len(problem.refreshed_at) == len(set(problem.refreshed_at))
-    assert diagnostics.iterations < 200
-
-
 def test_lm_stops_after_patience_stalled_steps_on_a_tiny_loss() -> None:
     """Accepted steps that each lower a 1e-7 loss by 1e-8 of itself: stop on the 5th, not before."""
     optim = LevenbergMarquardtOptimiser(
@@ -278,3 +249,47 @@ def test_loss_only_trials_reach_the_same_solution_with_fewer_full_evaluations() 
     assert best_trial.value[0] == best_plain.value[0]
     assert trial.trials > 0
     assert trial.full < plain.full
+
+
+def test_lm_stops_at_the_minimum_when_rounding_keeps_the_loss_from_falling() -> None:
+    """Trials equal to the best loss within the tolerance count as stalled steps, larger ones do not."""
+    patience, tolerance = 3, 1e-6
+    config = LevenbergMarquardtConfig(
+        loss_relative_tolerance=tolerance, loss_stall_patience=patience
+    )
+
+    def flags(losses: list[float]) -> tuple[list[bool], LevenbergMarquardtOptimiser]:
+        optim = LevenbergMarquardtOptimiser(config, initial_params=np.zeros(1))
+        return _stall_flags(optim, losses, 0), optim
+
+    minimum = 1e5
+    at_rounding = minimum * (1 + 1e-9)
+    stopped, optim = flags([1e7, minimum] + [at_rounding] * patience)
+    assert stopped == [False] * (1 + patience) + [True]
+    assert optim.best.loss == minimum
+    np.testing.assert_array_equal(optim.best.value, [1.0])
+
+    worse = minimum * (1 + 10 * tolerance)
+    assert not any(flags([1e7, minimum] + [worse] * patience)[0])
+    # a real improvement in between starts the count again
+    assert not any(flags([1e7, minimum, at_rounding, at_rounding, 0.9 * minimum, minimum])[0])
+
+
+def test_bounded_step_is_the_minimum_inside_the_box() -> None:
+    """Correlated, badly scaled quadratic: the step meets the optimality conditions of the box."""
+    rng = np.random.default_rng(4)
+    jacobian = rng.normal(size=(40, 8)) @ (np.eye(8) + 0.7) * np.logspace(-3, 3, 8)
+    residual = rng.normal(size=40)
+    hessian, grad = 2 * jacobian.T @ jacobian, 2 * jacobian.T @ residual
+    free = -np.linalg.solve(hessian, grad)
+    low, high = -0.4 * np.abs(free), 0.4 * np.abs(free)
+    low[::3], high[::3] = -np.inf, np.inf
+    optim = LevenbergMarquardtOptimiser(bounds=(low, high))
+    point = optim.next_point(np.zeros(8), hessian, grad)
+    slope = (grad + hessian @ point) / np.sqrt(np.diag(hessian))
+    at_low, at_high = point == low, point == high
+    assert (at_low | at_high).any()
+    assert np.all((low <= point) & (point <= high))
+    np.testing.assert_allclose(slope[~(at_low | at_high)], 0.0, atol=1e-9)
+    assert np.all(slope[at_low] > 0)
+    assert np.all(slope[at_high] < 0)

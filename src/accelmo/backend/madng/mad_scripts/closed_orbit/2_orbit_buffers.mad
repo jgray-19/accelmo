@@ -2,6 +2,7 @@
 -- ``orbit_val[coord]`` is a vector, ``orbit_jac[coord]`` an (nbpm x nknob) matrix and ``orbit_R[coord]`` the (nbpm x 4) transverse
 -- map rows used by ``compute_closed_orbit``.
 local orbit_n, orbit_names, orbit_val, orbit_jac, orbit_R, orbit_ready = 0, {}, {}, {}, {}, false
+local orbit_dpt = {}  -- d(orbit)/d(pt) at each BPM
 local orbit_row, orbit_row4 = vector(jac_cols), vector(4)
 
 local function knob_row(tpsa)
@@ -16,6 +17,7 @@ local function reset_orbit()
             orbit_val[coord] = vector(nbpms)
             orbit_jac[coord] = matrix(nbpms, jac_cols)
             orbit_R[coord] = matrix(nbpms, 4)
+            orbit_dpt[coord] = vector(nbpms)
         end
     end
     orbit_n = 0

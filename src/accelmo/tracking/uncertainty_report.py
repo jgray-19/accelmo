@@ -6,12 +6,12 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from accelmo.fitting.results import UncertaintyInfo
 from accelmo.fitting.uncertainty import sandwich_covariance
 
 if TYPE_CHECKING:
-    import numpy as np
-
     from accelmo.dashboard import FitDashboard
     from accelmo.runlog import RunLog
     from accelmo.tracking.session import TrackingSession
@@ -33,6 +33,11 @@ def uncertainty_info(collection: UncertaintyCollection | None) -> UncertaintyInf
         seconds=collection.seconds,
         note=_skipped_note(collection),
     )
+
+
+def knob_covariance(hessian: np.ndarray, n_params: int) -> np.ndarray:
+    """Posterior covariance of the first ``n_params`` parameters from the LM chi-square ``hessian``, priors included."""
+    return np.linalg.inv(0.5 * hessian)[:n_params, :n_params]
 
 
 def parameter_covariance(

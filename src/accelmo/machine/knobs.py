@@ -24,10 +24,12 @@ if TYPE_CHECKING:
     from accelmo.machine.accelerators import Accelerator
 
 _INDEXED_MULTIPOLE_RE = re.compile(r"^(knl|ksl)\[(\d+)\]$")
+#: A magnet at or below this |strength| is off and gets no knob (k1: m^-2); others: exactly zero.
+OFF_STRENGTHS = {"k1": 1e-6}
 
 
 class Element(NamedTuple):
-    """A model element a knob may sit on; ``nonzero`` lists its nonzero ``nonzero_attr`` strengths."""
+    """A model element a knob may sit on; ``nonzero`` lists its powered ``nonzero_attr`` strengths."""
 
     name: str
     kind: str

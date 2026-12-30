@@ -231,13 +231,13 @@ def test_lm_logs_held_out_validation_loss_on_the_training_scale(
 COMMON_Y_GAIN = 0.05
 
 
-@pytest.mark.parametrize("solver", ["lm", "sgd"])
+@pytest.mark.parametrize("solver", ["lm", "adam"])
 def test_zero_mean_y_gain_holds_the_fitted_y_gain_mean_at_zero(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface, solver: str
 ) -> None:
     """Every BPM reads y 5% high: the free fit has a y gain mean of order 1e-2 (the common scale is
     partly degenerate with the ACD starts), the zero-mean fit holds it at 0. With the magnets held
-    (SGD at a tiny rate) the x gains do not move."""
+    (Adam at a tiny rate) the x gains do not move."""
     data = tmp_path / "track_acd_common_gain.parquet"
     corrector_file, strengths, tune_knobs = _generate_acd_track(
         loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
@@ -287,10 +287,10 @@ def test_zero_mean_y_gain_holds_the_fitted_y_gain_mean_at_zero(
         f"{solver}: y gain mean free {free['y'].mean():+.6e} held {held['y'].mean():+.3e}; "
         f"max |x - x_free| {x_shift:.3e}"
     )
-    # measured 2026-12-04: free 2.2e-2 / 2.4e-2, held 1.5e-7 / 5.7e-7 (lm / sgd)
+    # measured 2026-12-04: free 2.2e-2 / 2.4e-2, held 1.5e-7 / 5.7e-7 (lm / adam)
     assert abs(free["y"].mean()) > 1e-2
     assert abs(held["y"].mean()) < 1e-4 * abs(free["y"].mean())
-    if solver == "sgd":
+    if solver == "adam":
         assert x_shift < 1e-12
 
 
@@ -341,13 +341,13 @@ def test_lm_knob_prior_shifts_a_knob_by_the_gaussian_posterior_mean(
         assert shift == pytest.approx(expected, rel=1e-3)
 
 
-def test_sgd_and_lm_give_the_same_gain_uncertainties(
+def test_adam_and_lm_give_the_same_gain_uncertainties(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface
 ) -> None:
-    """Same noise-free data, gain prior and start at the true magnets: the SGD fit (magnets held by
+    """Same noise-free data, gain prior and start at the true magnets: the Adam fit (magnets held by
     a tiny learning rate, gains at their least-squares values) and the LM fit report the same gain
     uncertainties, the prior included in both."""
-    data = tmp_path / "track_acd_sgd_gains.parquet"
+    data = tmp_path / "track_acd_adam_gains.parquet"
     corrector_file, strengths, tune_knobs = _generate_acd_track(
         loaded_psb_interface, 42, data, dpp_value=0.0, bpm_pattern=r"(?i)br3\.bpm.*"
     )
@@ -355,7 +355,7 @@ def test_sgd_and_lm_give_the_same_gain_uncertainties(
     for bpm, gain in GAINS.items():
         frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
     frame.to_parquet(data, index=False)
-    sgd = OptimiserConfig(
+    adam = OptimiserConfig(
         max_epochs=2, warmup_epochs=0, warmup_lr_start=1e-12, max_lr=1e-12, min_lr=1e-12
     )
 
@@ -380,9 +380,9 @@ def test_sgd_and_lm_give_the_same_gain_uncertainties(
         widths = ctrl.run().extra_uncertainties
         return {k: v for k, v in widths.items() if k.startswith("bpmgain.")}
 
-    from_sgd, from_lm = gain_widths(sgd), gain_widths(tracking_lm_config(LM_TEST_ITERATIONS))
-    ratio = np.array([from_sgd[k] / from_lm[k] for k in from_lm])
-    print(f"SGD / LM gain uncertainty: {ratio.min():.9f}..{ratio.max():.9f}")
-    assert set(from_sgd) == set(from_lm)
-    # measured 2026-12-04: within 7e-6 (the LM also refits the magnets; SGD holds them)
+    from_adam, from_lm = gain_widths(adam), gain_widths(tracking_lm_config(LM_TEST_ITERATIONS))
+    ratio = np.array([from_adam[k] / from_lm[k] for k in from_lm])
+    print(f"Adam / LM gain uncertainty: {ratio.min():.9f}..{ratio.max():.9f}")
+    assert set(from_adam) == set(from_lm)
+    # measured 2026-12-04: within 7e-6 (the LM also refits the magnets; Adam holds them)
     np.testing.assert_allclose(ratio, 1.0, rtol=2e-5)

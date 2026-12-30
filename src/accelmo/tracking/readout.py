@@ -48,8 +48,9 @@ class TrackingReadout:
             self._update_matrices()
 
     def _update_matrices(self) -> None:
-        m, dm, d2m = readout_matrices(self.params)
+        m, dm, d2m = readout_matrices(self.params[:, : self.layout.n_matrix])
         self.point_m, self.point_dm, self.point_d2m = (a[self.read_bpms] for a in (m, dm, d2m))
+        self.point_offset = self.layout.offsets(self.params)[self.read_bpms]
 
     def update(self, knobs: dict[str, float]) -> None:
         """Take the readout parameters among ``knobs``; the others keep their values."""
@@ -97,7 +98,7 @@ class TrackingReadout:
                     out = results[key.format(o=o)].copy()
                     out[..., self.read_points] = mapped[..., a]
                     results[key.format(o=o)] = out
-        reading = np.einsum("nab,pnb->pna", self.point_m, m)
+        reading = np.einsum("nab,pnb->pna", self.point_m, m) + self.point_offset
         for a, o in enumerate(PLANES):
             if o in compared:
                 out = results[o].copy()
@@ -119,8 +120,12 @@ class TrackingReadout:
         return results
 
     def _derivatives(self, m: np.ndarray) -> np.ndarray:
-        """``∂(M m)/∂p`` at each read point: ``(particles, read points, k, 2)``."""
-        return np.einsum("njab,pnb->pnja", self.point_dm, m)
+        """``∂(M m + o)/∂p`` at each read point: ``(particles, read points, k, 2)``."""
+        out = np.einsum("njab,pnb->pnja", self.point_dm, m)
+        if not self.layout.offset_planes:
+            return out
+        unit = np.eye(2)[[PLANES.index(p) for p in self.layout.offset_planes]]
+        return np.concatenate([out, np.broadcast_to(unit, (*out.shape[:2], *unit.shape))], 2)
 
     def read_residuals(
         self,
@@ -178,7 +183,9 @@ class TrackingReadout:
         """
         wr = w * r  # (p, n, 2)
         per_bpm = self.layout.per_bpm
-        columns = n_knobs + self.read_bpms[:, None] * per_bpm + np.arange(per_bpm)  # (n, k)
+        # Offsets enter linearly, so only the columns of M have second derivatives.
+        first = self.read_bpms[:, None] * per_bpm
+        columns = n_knobs + first + np.arange(self.layout.n_matrix)  # (n, k)
         # v[p, n, j, b] = Σ_a w r_a ∂M_ab/∂p_j
         v = np.einsum("pna,njab->pnjb", wr, self.point_dm)
         cross = np.einsum("pknb,pnjb->knj", results[TRACKED_DK][:, :n_knobs], v)

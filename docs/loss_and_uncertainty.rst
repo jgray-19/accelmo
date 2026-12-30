@@ -59,8 +59,13 @@ is
 
    \sigma_k = \sqrt{\operatorname{diag}\left(A^{-1} B A^{-1}\right)} ,
 
-with :math:`A = J^\mathsf{T} W J` and :math:`B` the measurement noise propagated through every
+with :math:`A` the normal matrix and :math:`B` the measurement noise propagated through every
 reading and start coordinate (:func:`~accelmo.fitting.uncertainty.sandwich_uncertainties`).
+``TrackingParameters.uncertainty_hessian`` chooses :math:`A` for a tracking fit. ``"true"``
+(default) is the full chi-square Hessian, :math:`\sum w \, (J J^\mathsf{T} + r \, \partial^2 m)`
+with :math:`r = m - d`, from second-order TPSA. ``"gauss_newton"`` drops the residual term,
+leaving :math:`J^\mathsf{T} W J`. The Levenberg-Marquardt steps always use Gauss-Newton.
+
 Eigenvalues of :math:`A` below a floor are raised to the
 floor, so a direction the data do not constrain gets a large, finite uncertainty.
 :meth:`~accelmo.tracking.fitter.TrackingFitter.check_degeneracy` lists those directions

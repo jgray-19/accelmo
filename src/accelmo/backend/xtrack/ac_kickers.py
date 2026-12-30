@@ -20,8 +20,10 @@ AC_KINDS = ("hackicker", "vackicker")
 AC_KIND = {name: AC_KINDS[plane] for name, plane, _ in KICKER_SPECS}
 
 
-def insert_ac_kickers(env: xt.Environment, names: list[str], accelerator: Accelerator) -> None:
-    """Before-marker, AC kickers and after-marker at the thin AC-dipole element (as MAD-NG)."""
+def insert_acd_markers(
+    env: xt.Environment, names: list[str], accelerator: Accelerator, *, kickers: bool
+) -> None:
+    """Before- and after-marker at the thin AC-dipole element, with the AC kickers between."""
     acd = accelerator.ac_dipole_name.lower()
     if acd not in names:
         raise ValueError(f"AC-dipole element {acd!r} is not in the sequence")
@@ -29,7 +31,7 @@ def insert_ac_kickers(env: xt.Environment, names: list[str], accelerator: Accele
     after = accelerator.acd_marker_name("after").lower()
     for marker in (before, after):
         env.new(marker, "Marker")
-    for kicker, plane, _ in KICKER_SPECS:
+    for kicker, plane, _ in KICKER_SPECS if kickers else ():
         env.elements[kicker] = xt.ACDipole(
             plane="h" if plane == 0 else "v", volt=0.0, freq=0.0, lag=0.0, ramp=FLAT_RAMP
         )
@@ -45,7 +47,14 @@ def insert_ac_kickers(env: xt.Environment, names: list[str], accelerator: Accele
         core = [f"{acd}_thin"]
         env.new(core[0], "Marker")
         first, last = [first], [last]
-    names[index : index + 1] = [*first, before, *core, *AC_KICKERS, after, *last]
+    names[index : index + 1] = [
+        *first,
+        before,
+        *core,
+        *(AC_KICKERS if kickers else ()),
+        after,
+        *last,
+    ]
 
 
 def bind_ac_voltage(

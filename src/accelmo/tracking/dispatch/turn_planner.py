@@ -58,13 +58,9 @@ def plan_turn_batches(
     *,
     num_workers: int,
     workers_per_batch: int,
-    num_batches: int,
     shuffle_turns: Callable[[list[int]], None],
 ) -> list[list[int]]:
-    """Batches of the training ``turns``; ``workers_per_batch`` is the largest fan-out of one.
-
-    ``num_batches`` is the MAD-NG sub-batching: a larger chunk is trimmed to a multiple of it.
-    """
+    """Batches of the training ``turns``, every turn in one; ``workers_per_batch`` is the largest fan-out of one."""
     turns_by_file = group_turns_by_file(turns, file_map)
     if not turns_by_file:
         return []
@@ -74,10 +70,7 @@ def plan_turn_batches(
 
     turn_batches: list[list[int]] = []
     for file_idx, count in sorted(per_file.items()):
-        for chunk in _split_even(turns_by_file[file_idx], count):
-            if len(chunk) >= num_batches:
-                chunk = chunk[: (len(chunk) // num_batches) * num_batches]
-            turn_batches.append(chunk)
+        turn_batches.extend(_split_even(turns_by_file[file_idx], count))
     LOGGER.debug(
         "%d turn batches x up to %d workers for %d turns in %d files",
         len(turn_batches),

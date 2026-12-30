@@ -136,16 +136,16 @@ def test_readout_derivatives_match_finite_differences(tmp_path) -> None:
         assert not sums[2].any()
 
 
-def _sgd_loop(worker):
-    from accelmo.tracking.sgd.loop import SGDLoop
+def _optimisation_loop(worker):
+    from accelmo.tracking.optimisation.loop import OptimisationLoop
 
-    loop = SGDLoop.__new__(SGDLoop)
-    loop.gain_names, loop.num_batches = worker.readout.names, 1
+    loop = OptimisationLoop.__new__(OptimisationLoop)
+    loop.gain_names = worker.readout.names
     return loop
 
 
 def _readout_steps(worker, model, params, steps) -> np.ndarray:
-    loop = _sgd_loop(worker)
+    loop = _optimisation_loop(worker)
     for _ in range(steps):
         _, _, results = _loss_and_grad(worker, model, params, readout_columns=False)
         knobs = _readout_knobs(worker, params[N_KNOBS:])

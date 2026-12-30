@@ -137,17 +137,22 @@ def scalars_panel(view: MonitorView) -> Model:
     return gridplot(figures, ncols=2, sizing_mode="stretch_width")
 
 
+PER_POINT_LOSSES = ("train_data_loss", "validation_loss")
+
+
 def loss_panel(view: MonitorView) -> Model:
-    """Training (and validation) loss against step, best step marked."""
+    """Training and validation chi-square per weighted point against step, best step marked."""
     history = view.history
-    if history.empty or "loss" not in history:
-        return message("No loss logged yet.")
+    names = [c for c in PER_POINT_LOSSES if c in history and history[c].notna().any()]
+    if history.empty or not names:
+        return message("No per-point loss logged yet.")
     fig = step_figure(
-        view, "Loss", y_axis_type="log" if _positive(history["loss"]) else "linear", height=420
+        view,
+        "Chi-square per weighted point",
+        y_axis_type="log" if all(_positive(history[c]) for c in names) else "linear",
+        height=420,
     )
-    for i, name in enumerate(
-        c for c in ("loss", "validation_loss") if c in history and history[c].notna().any()
-    ):
+    for i, name in enumerate(names):
         fig.line(
             history.index.to_numpy(),
             history[name],
@@ -156,10 +161,10 @@ def loss_panel(view: MonitorView) -> Model:
             line_width=2,
         )
     best = view.stage.best_step()
-    if best is not None and best in history.index:
+    if best is not None and best in history.index and names[0] == "train_data_loss":
         fig.scatter(
             [best],
-            [history.loc[best, "loss"]],
+            [history.loc[best, "train_data_loss"]],
             size=10,
             marker="star",
             color="gold",

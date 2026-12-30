@@ -174,8 +174,6 @@ def _closure_problem(ctrl: TrackingFitter) -> TrackingLMProblem:
         1,
         ctrl.parameters,
         ctrl._priors(),
-        None,
-        ctrl.machine.initial_model_values,
         closure=True,
     )
 
@@ -252,8 +250,6 @@ def test_acd_multiturn_closure_refuses_a_marker_without_finite_variance(
                 1,
                 ctrl.parameters,
                 ctrl._priors(),
-                None,
-                ctrl.machine.initial_model_values,
                 closure=True,
             )
     finally:

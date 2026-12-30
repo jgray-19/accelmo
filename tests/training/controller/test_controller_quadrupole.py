@@ -71,7 +71,7 @@ def _build_lhc_quad_controller(
 
     ctrl = make_fitter(
         ArcByArcTrackingPlan(bpm_start_points, bpm_end_points),
-        LHC(beam=1, kinetic_energy=6800, sequence_file=seq_b1, errors={"quad": {"k1"}}),
+        LHC(beam=1, energy=6800, sequence_file=seq_b1, errors={"quad": {"k1"}}),
         off_magnet_path,
         log=tmp_path / "engine_logfile.log",
         solver=optimiser_config or _make_optimiser_config_quad(),
@@ -122,7 +122,7 @@ def test_controller_quad_opt_simple_without_early_stopping_reaches_truth(
     controller_test_mode: str,
     optimiser_type: str,
 ) -> None:
-    """The SGD optimisers end to end (the other controller fits use Levenberg-Marquardt)."""
+    """The Adam and L-BFGS optimisers end to end (the other controller fits use Levenberg-Marquardt)."""
     ctrl, true_values = _build_lhc_quad_controller(
         tmp_path=tmp_path,
         seq_b1=seq_b1,

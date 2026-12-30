@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-from multiprocessing import shared_memory
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from accelmo.fitting.bpm_readout import PLANES, readout_matrices
 from accelmo.fitting.protocol import CalibratedReply, LossReply
+from accelmo.fitting.shared_block import SharedBlock
 from accelmo.poco.calibration import (
     CalibrationBlocks,
     add_series,
@@ -82,10 +82,11 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         #: Number of magnet knobs; ``n_knobs`` also counts the gain knobs.
         self.n_q = self.n_knobs - len(self._correctors) + int(self.fit_pt)
 
-    def _with_pt_column(self, jacobian: np.ndarray, column: np.ndarray) -> np.ndarray:
+    def _place_pt_column(self, jacobian: np.ndarray) -> np.ndarray:
         """The pt column goes after the magnet knobs and before the gain columns."""
         n_magnet = self.n_q - 1
-        return np.concatenate([jacobian[..., :n_magnet], column, jacobian[..., n_magnet:]], axis=2)
+        magnet, gains, pt = np.split(jacobian, [n_magnet, jacobian.shape[-1] - 1], axis=2)
+        return np.concatenate([magnet, pt, gains], axis=2)
 
     def _enter_state(self, role: str, knob_updates: dict[str, float]) -> None:
         """Enter *role*'s state with every corrector kick ``k`` set to ``k * (1 + g + gain knob)``.
@@ -111,35 +112,26 @@ class CalibratedClosedOrbitWorker(ClosedOrbitWorker):
         self.engine.set_knobs(knob_updates)
         spec = _spec(self.series[0])
         n_g, n_b, k = len(spec.correctors), spec.readout.size, spec.readout.per_bpm
-        buffer = self._shared_buffer(CalibrationBlocks.nbytes(self.n_q, n_g, n_b, k))
-        blocks = CalibrationBlocks(self.n_q, n_g, n_b, k, buffer)
+        if self._shared is None:
+            self._shared = SharedBlock.create(CalibrationBlocks.nbytes(self.n_q, n_g, n_b, k))
+        blocks = CalibrationBlocks(self.n_q, n_g, n_b, k, self._shared.buf)
         for series in self.series:
             if not self._evaluate_calibrated(series, knob_updates, spec, blocks):
                 return LossReply(self.worker_id, float("nan"))
         blocks.symmetrise()
         payload = blocks.to_payload()
-        payload["shared_memory"] = self._shared_block().name
+        payload["shared_memory"] = self._shared.name
         # The fitter reads the arrays from the shared block and everything else from the payload.
         return CalibratedReply(self.worker_id, blocks.loss, payload)
 
-    _shared: shared_memory.SharedMemory | None = None
-
-    def _shared_block(self, size: int = 0) -> shared_memory.SharedMemory:
-        """The worker's block of shared memory the blocks are accumulated in, created on first use and reused every iteration."""
-        if self._shared is None:
-            self._shared = shared_memory.SharedMemory(create=True, size=size)
-        return self._shared
-
-    def _shared_buffer(self, size: int):
-        """The buffer of :meth:`_shared_block`."""
-        return self._shared_block(size).buf
+    #: The calibration blocks, created on first use and reused every iteration.
+    _shared: SharedBlock | None = None
 
     def close(self) -> None:
         """Close the engine."""
         super().close()
         if self._shared is not None:
             self._shared.close()
-            self._shared.unlink()
             self._shared = None
 
     def _loss_only(self, knob_updates: dict[str, float]) -> LossReply:

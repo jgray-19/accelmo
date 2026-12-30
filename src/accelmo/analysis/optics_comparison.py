@@ -42,6 +42,7 @@ import numpy as np
 import pandas as pd
 
 from accelmo.backend import get_backend
+from accelmo.backend.protocol import END_MARKER
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.machine_state import resolve_machine_state
 
@@ -58,7 +59,7 @@ PLANES = ("x", "y")
 PHASE_OBSERVABLES = ("mu1", "mu2")
 BETA_OBSERVABLES = ("betx", "bety")
 DISPERSION_OBSERVABLES = ("dx", "dy")
-COUPLING_OBSERVABLES = ("f1001",)
+COUPLING_OBSERVABLES = ("f1001r", "f1001i")
 BETA_SOURCES = ("amplitude", "phase")
 DEFAULT_COLOURS = {"Base model": "0.4", "ACD multi-turn": "C0", "Kicker": "C1", "POCO": "C2"}
 #: Horizontal spacing of neighbouring models' points on the plot.
@@ -71,14 +72,15 @@ TUNE_SCALE = 1e3
 
 @dataclass(frozen=True)
 class FittedModel:
-    """A model: its measured optics folder, machine state and fitted knobs (none for the base)."""
+    """A model: its measured optics folder (if any), machine state and fitted knobs (none for the base)."""
 
     name: str
-    optics_dir: Path
+    optics_dir: Path | None
     machine_state: Mapping[str, float]
     knobs: pd.Series | None = None
     sigma: pd.Series | None = None
     covariance: pd.DataFrame | None = None
+    b2_errors: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,11 @@ class Prediction:
     points: list[tuple[str, ...]]
     value: np.ndarray
     sigma: np.ndarray | None
+    #: ``(2, n_points, n_points)`` knob covariance of ``value``, if known.
+    covariance: np.ndarray | None = None
+    #: ``(2, n_points, n_knobs)`` derivative of ``value`` and its knob names, if analytic.
+    jacobian: np.ndarray | None = None
+    knob_names: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,16 +105,25 @@ class Comparison:
     difference: np.ndarray
     sigma: np.ndarray
     measured: np.ndarray
+    #: Covariance of ``difference``: fitted parameters, plus the measured errors on the diagonal.
+    covariance: np.ndarray
+    #: Covariance of ``relative``.
+    relative_covariance: np.ndarray
+
+    @property
+    def model(self) -> np.ndarray:
+        """The model value on the measured branch."""
+        return self.measured + self.difference
 
     @property
     def relative(self) -> np.ndarray:
-        """Difference over the measured value."""
-        return self.difference / self.measured
+        """``(model - measured) / model``."""
+        return self.difference / self.model
 
     @property
     def relative_sigma(self) -> np.ndarray:
-        """Sigma over the measured value."""
-        return self.sigma / self.measured
+        """1-sigma of ``relative``."""
+        return np.sqrt(np.diag(self.relative_covariance))
 
 
 def read_knobs_csv(path: Path) -> tuple[pd.Series, pd.Series | None]:
@@ -133,22 +149,26 @@ def _knob_covariance(model: FittedModel, knob_names: Sequence[str]) -> np.ndarra
     return np.diag(model.sigma.reindex(index, fill_value=0.0).to_numpy(float) ** 2)
 
 
-def _solve_closed_twiss(
+def solve_closed_twiss(
     accelerator: Accelerator,
     model: FittedModel,
     observables: Sequence[str],
     magnet_range: str,
     *,
-    observe_end: bool = False,
-    complex_values: bool = False,
+    observe: Sequence[str] = (),
 ):
-    """Names, values ``(n_obs, n_bpms)``, Jacobian ``(n_obs, n_bpms, n_knobs)`` and the covariance.
+    """Names, values ``(n_obs, n_points)``, Jacobian ``(n_obs, n_points, n_knobs)``, knobs and covariance.
 
-    ``complex_values`` keeps the imaginary part of complex observables (RDTs), which the engine's
-    float solution drops.
+    The points are the BPMs and the elements ``observe``.
     """
     backend = get_backend(accelerator.backend)
-    probe = backend.open_model(accelerator, magnet_range=magnet_range)
+    # Some knobs exist only with the machine state applied (a powered sextupole's error, say).
+    probe = backend.open_model(
+        accelerator,
+        magnet_range=magnet_range,
+        machine_state=dict(model.machine_state),
+        b2_errors=model.b2_errors,
+    )
     knob_names = list(probe.knob_names)
     probe.close()
     fitted = model.knobs if model.knobs is not None else pd.Series(dtype=float)
@@ -157,7 +177,10 @@ def _solve_closed_twiss(
         raise ValueError(f"{model.name}: knobs the accelerator does not have: {unknown}")
     values = {name: float(fitted.get(name, 0.0)) for name in knob_names}
     config = WorkerConfig(
-        accelerator=accelerator, magnet_range=magnet_range, machine_state=dict(model.machine_state)
+        accelerator=accelerator,
+        magnet_range=magnet_range,
+        machine_state=dict(model.machine_state),
+        b2_errors=model.b2_errors,
     )
     engine = backend.ClosedOrbitEngine(
         config,
@@ -165,70 +188,66 @@ def _solve_closed_twiss(
         optics_names=list(observables),
         orbit_coords=[],
         worker_id=0,
-        observe_end=observe_end,
+        observe=observe,
     )
     try:
         engine.set_pt(0.0)
         engine.set_knobs(values)
         solution = engine.solve(tuple(observables))
         engine_knobs = list(engine.knob_names)
-        if solution is not None and complex_values:
-            columns = [*engine._value_columns, *engine._derivative_columns]
-            frame = engine.session.mad.closed_tbl.to_df(columns=["name", *columns])
-            n_bpms, n_obs, n_knobs = len(frame), len(observables), len(engine_knobs)
-            values = frame[engine._value_columns].to_numpy(complex).T
-            jacobian = (
-                frame[engine._derivative_columns]
-                .to_numpy(complex)
-                .reshape(n_bpms, n_obs, n_knobs)
-                .transpose(1, 0, 2)
-            )
     finally:
         engine.close()
     if solution is None:
         raise RuntimeError(f"{model.name}: the closed orbit is lost")
-    if not complex_values:
-        values, jacobian = solution.values, solution.jacobian[:, :, : len(engine_knobs)]
-    return list(solution.names), values, jacobian, _knob_covariance(model, engine_knobs)
+    covariance = _knob_covariance(model, engine_knobs)
+    return list(solution.names), solution.values, solution.jacobian, engine_knobs, covariance
 
 
 def _propagate(jacobian: np.ndarray, covariance: np.ndarray | None) -> np.ndarray | None:
     if covariance is None:
         return None
-    return np.sqrt(np.einsum("pik,kl,pil->pi", jacobian, covariance, jacobian))
+    return np.einsum("pik,kl,pjl->pij", jacobian, covariance, jacobian, optimize=True)
+
+
+def _prediction(
+    points, value: np.ndarray, jacobian: np.ndarray, knobs: list[str], covariance: np.ndarray | None
+) -> Prediction:
+    propagated = _propagate(jacobian, covariance)
+    sigma = None if propagated is None else np.sqrt(np.einsum("pii->pi", propagated))
+    return Prediction(points, value, sigma, propagated, jacobian, knobs)
 
 
 def model_phase_advance(
     accelerator: Accelerator, model: FittedModel, *, magnet_range: str = MAGNET_RANGE
 ) -> Prediction:
     """Advance between neighbouring BPMs (turns, x then y) with its propagated knob uncertainty."""
-    names, values, jacobian, covariance = _solve_closed_twiss(
+    names, values, jacobian, knobs, covariance = solve_closed_twiss(
         accelerator, model, PHASE_OBSERVABLES, magnet_range
     )
     advance = np.diff(values, axis=1)
     advance -= np.round(advance)
-    sigma = _propagate(np.diff(jacobian, axis=1), covariance)
-    return Prediction(list(itertools.pairwise(names)), advance, sigma)
+    pairs = list(itertools.pairwise(names))
+    return _prediction(pairs, advance, np.diff(jacobian, axis=1), knobs, covariance)
 
 
 def model_beta(
     accelerator: Accelerator, model: FittedModel, *, magnet_range: str = MAGNET_RANGE
 ) -> Prediction:
     """Beta function at every BPM (x then y) with its propagated knob uncertainty."""
-    names, values, jacobian, covariance = _solve_closed_twiss(
+    names, values, jacobian, knobs, covariance = solve_closed_twiss(
         accelerator, model, BETA_OBSERVABLES, magnet_range
     )
-    return Prediction([(name,) for name in names], values, _propagate(jacobian, covariance))
+    return _prediction([(name,) for name in names], values, jacobian, knobs, covariance)
 
 
 def model_dispersion(
     accelerator: Accelerator, model: FittedModel, *, magnet_range: str = MAGNET_RANGE
 ) -> Prediction:
     """Dispersion ``d(orbit)/d(pt)`` at every BPM (x then y, m) with its propagated knob uncertainty."""
-    names, values, jacobian, covariance = _solve_closed_twiss(
+    names, values, jacobian, knobs, covariance = solve_closed_twiss(
         accelerator, model, DISPERSION_OBSERVABLES, magnet_range
     )
-    return Prediction([(name,) for name in names], values, _propagate(jacobian, covariance))
+    return _prediction([(name,) for name in names], values, jacobian, knobs, covariance)
 
 
 def model_coupling(
@@ -236,27 +255,25 @@ def model_coupling(
 ) -> Prediction:
     """``|f1001|`` at every BPM (one row) with its propagated knob uncertainty.
 
-    ``d|f| = Re(conj(f) df) / |f|``, so the Jacobian of the modulus follows from the complex one.
+    ``d|f| = (Re f dRe f + Im f dIm f) / |f|``.
     """
-    names, values, jacobian, covariance = _solve_closed_twiss(
-        accelerator, model, COUPLING_OBSERVABLES, magnet_range, complex_values=True
+    names, values, jacobian, knobs, covariance = solve_closed_twiss(
+        accelerator, model, COUPLING_OBSERVABLES, magnet_range
     )
-    modulus = np.abs(values)
-    modulus_jacobian = np.real(np.conj(values)[:, :, None] * jacobian) / modulus[:, :, None]
-    return Prediction(
-        [(name,) for name in names], modulus, _propagate(modulus_jacobian, covariance)
-    )
+    modulus = np.hypot(*values)[None]
+    modulus_jacobian = (values[:, :, None] * jacobian).sum(axis=0)[None] / modulus[:, :, None]
+    points = [(name,) for name in names]
+    return _prediction(points, modulus, modulus_jacobian, knobs, covariance)
 
 
 def model_tune(
     accelerator: Accelerator, model: FittedModel, *, magnet_range: str = MAGNET_RANGE
 ) -> Prediction:
     """Fractional tunes (x then y) with their propagated knob uncertainty: the phase at ``$end``."""
-    _, values, jacobian, covariance = _solve_closed_twiss(
-        accelerator, model, PHASE_OBSERVABLES, magnet_range, observe_end=True
+    _, values, jacobian, knobs, covariance = solve_closed_twiss(
+        accelerator, model, PHASE_OBSERVABLES, magnet_range, observe=(END_MARKER,)
     )
-    sigma = _propagate(jacobian[:, -1:], covariance)
-    return Prediction([("Q",)], values[:, -1:], sigma)
+    return _prediction([("Q",)], values[:, -1:], jacobian[:, -1:], knobs, covariance)
 
 
 def read_measured_tune(optics_dir: Path) -> dict[str, pd.DataFrame]:
@@ -323,25 +340,146 @@ def read_measured_coupling(optics_dir: Path) -> dict[str, pd.DataFrame]:
     return {"f1001": frame}
 
 
-def compare(prediction: Prediction, measured: Mapping[str, pd.DataFrame]) -> dict[str, Comparison]:
-    """Per measured table (one per prediction row), ``model - measured`` on the shared points."""
+def _in_model_order(table: pd.DataFrame, points: Sequence[tuple[str, ...]]) -> pd.DataFrame:
+    """omc3 lists beam 2 pairs against the tracked (beam 4) order: flip them if that matches more."""
+    if table.index.nlevels != 2:
+        return table
+    flipped = table.set_axis(table.index.swaplevel())
+    known = set(points)
+    return flipped if len(known & set(flipped.index)) > len(known & set(table.index)) else table
+
+
+def amplitude_beta_derivatives(
+    optics_dir: Path, readout: Mapping[str, float]
+) -> dict[str, pd.DataFrame]:
+    """d(measured amplitude beta) / d(BPM gain) after the gains were removed from the data.
+
+    omc3 takes ``beta_i = A_i^2 / mean_j(A_j^2 / beta_model_j)``, ``A_j`` proportional to
+    ``1 / (1 + g_j)``, over the arc BPMs (every BPM of the table is taken as one).
+    """
+    import tfs
+
+    gains = {name.upper(): value for name, value in readout.items()}
+    result = {}
+    for plane in PLANES:
+        table = tfs.read(Path(optics_dir) / f"beta_amplitude_{plane}.tfs", index="NAME")
+        beta = table[f"BET{plane.upper()}"].to_numpy(float)
+        action = beta / table[f"BET{plane.upper()}MDL"].to_numpy(float)
+        names = [f"bpmgain.{plane}.{bpm}" for bpm in table.index]
+        inverse = 1 / (1 + np.array([gains[name.upper()] for name in names]))
+        matrix = 2 * np.outer(beta, action / action.sum() * inverse) - np.diag(2 * beta * inverse)
+        result[plane] = pd.DataFrame(
+            matrix, index=pd.MultiIndex.from_arrays([table.index]), columns=names
+        )
+    return result
+
+
+def dispersion_derivatives(
+    measured: Mapping[str, pd.DataFrame], readout: Mapping[str, float]
+) -> dict[str, pd.DataFrame]:
+    """d(measured dispersion) / d(BPM gain and roll), for ``R(roll) (D_raw / (1 + gain))``."""
+    values = {name.upper(): value for name, value in readout.items()}
+    index = measured["x"].index
+    bpms = list(index.get_level_values(0))
+    kinds = ("bpmgain.x", "bpmgain.y", "bpmroll")
+    gx, gy, theta = (np.array([values.get(f"{k}.{b}".upper(), 0.0) for b in bpms]) for k in kinds)
+    dx, dy = (measured[p].loc[index, "value"].to_numpy(float) for p in PLANES)
+    c, s = np.cos(theta), np.sin(theta)
+    x, y = c * dx + s * dy, -s * dx + c * dy  # before the rotation
+    names = [f"{kind}.{bpm}" for kind in kinds for bpm in bpms]
+    by_parameter = {
+        "x": (-c * x / (1 + gx), s * y / (1 + gy), -dy),
+        "y": (-s * x / (1 + gx), -c * y / (1 + gy), dx),
+    }
+    return {
+        plane: pd.DataFrame(
+            np.hstack([np.diag(d) for d in by_parameter[plane]]), index=index, columns=names
+        )[[name for name in names if name.upper() in values]]
+        for plane in PLANES
+    }
+
+
+def compare(
+    prediction: Prediction,
+    measured: Mapping[str, pd.DataFrame],
+    derivatives: Mapping[str, pd.DataFrame] | None = None,
+    covariance: pd.DataFrame | None = None,
+) -> dict[str, Comparison]:
+    """Per measured table (one per prediction row), ``model - measured`` on the shared points.
+
+    ``derivatives`` are d(measured)/d(fitted readout parameter) per plane; ``covariance`` is then
+    the joint one of knobs and readout, so that their correlation is propagated.
+    """
     result = {}
     for row, plane in enumerate(measured):
-        table = measured[plane]
+        table = _in_model_order(measured[plane], prediction.points)
         points = [point for point in prediction.points if point in table.index]
         columns = [prediction.points.index(point) for point in points]
         reference = table.loc[points]
         value = reference["value"].to_numpy(float)
         difference = prediction.value[row, columns] - value
-        model_sigma = 0.0 if prediction.sigma is None else prediction.sigma[row, columns]
-        sigma = np.hypot(model_sigma, reference["error"].to_numpy(float))
-        result[plane] = Comparison(points, difference, sigma, value)
+        if table.index.nlevels == 2:  # phase advances, in turns
+            difference -= np.round(difference)
+        model = value + difference
+        # relative = 1 - measured / model
+        by_model = value / model**2
+        error = reference["error"].to_numpy(float)
+        total = np.diag(error**2)
+        relative = np.diag((error / model) ** 2)
+        if derivatives is None:
+            if prediction.covariance is not None:
+                knobs = prediction.covariance[row][np.ix_(columns, columns)]
+            elif prediction.sigma is not None:
+                knobs = np.diag(prediction.sigma[row, columns] ** 2)
+            else:
+                knobs = np.zeros_like(total)
+            total += knobs
+            relative += knobs * np.outer(by_model, by_model)
+        else:
+            data = derivatives[plane].loc[points]
+            fitted = prediction.knob_names or []
+            names = list(fitted) + [name for name in data.columns if name not in fitted]
+            absent = sorted(set(data.columns) - set(covariance.index))
+            if absent:
+                raise ValueError(f"Readout parameters without a covariance: {absent}")
+            joint = covariance.reindex(index=names, columns=names, fill_value=0.0).to_numpy(float)
+            by_data = data.reindex(columns=names, fill_value=0.0).to_numpy(float)
+            by_knob = np.zeros_like(by_data)
+            if prediction.jacobian is not None:
+                by_knob[:, : len(fitted)] = prediction.jacobian[row][columns]
+            gradient = by_knob - by_data
+            total += gradient @ joint @ gradient.T
+            gradient = by_model[:, None] * by_knob - by_data / model[:, None]
+            relative += gradient @ joint @ gradient.T
+        sigma = np.sqrt(np.diag(total))
+        result[plane] = Comparison(points, difference, sigma, value, total, relative)
     return result
 
 
 def rms_percent(comparison: Comparison) -> float:
     """RMS over points of the relative difference, in percent."""
     return 100 * float(np.sqrt(np.mean(comparison.relative**2)))
+
+
+def _rms_sigma(values: np.ndarray, covariance: np.ndarray) -> float:
+    """Linearly propagated 1-sigma of the RMS of ``values``."""
+    gradient = values / (len(values) * np.sqrt(np.mean(values**2)))
+    return float(np.sqrt(gradient @ covariance @ gradient))
+
+
+def rms_percent_sigma(comparison: Comparison) -> float:
+    """1-sigma of :func:`rms_percent`, measured errors taken as independent."""
+    return 100 * _rms_sigma(comparison.relative, comparison.relative_covariance)
+
+
+def rms(comparison: Comparison) -> float:
+    """RMS over points of the absolute difference."""
+    return float(np.sqrt(np.mean(comparison.difference**2)))
+
+
+def rms_sigma(comparison: Comparison) -> float:
+    """1-sigma of :func:`rms`, measured errors taken as independent."""
+    return _rms_sigma(comparison.difference, comparison.covariance)
 
 
 def plot_comparison(
@@ -390,7 +528,8 @@ def plot_comparison(
                 capsize=2,
                 lw=1,
                 color=colours.get(name, f"C{number}"),
-                label=f"{name}: {rms_percent(comparison):.1f}",
+                label=f"{name}: {rms_percent(comparison):.2f} "
+                rf"$\pm$ {rms_percent_sigma(comparison):.2f}",
             )
         ax.set(ylabel=f"{plane}: {ylabel}")
         ax.set_xticks(x, [point_label(point) for point in points], rotation=60, fontsize=7)
@@ -457,6 +596,127 @@ def plot_tune_comparison(
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
+
+def score_fit(
+    accelerator: Accelerator,
+    knobs: Mapping[str, float],
+    covariance: pd.DataFrame,
+    optics_dir: Path,
+    output_dir: Path,
+    *,
+    machine_state: Mapping[str, float],
+    b2_errors: Path | None = None,
+    acd=None,
+    beta_source: str = "phase",
+    dispersion: Mapping[str, pd.DataFrame] | None = None,
+    readout: Mapping[str, float] | None = None,
+) -> pd.DataFrame:
+    """Score the base and fitted models against ``optics_dir``; writes ``scores.csv`` and plots.
+
+    Phase and beta come from the closed twiss, or from the tracked AC dipole when ``acd`` is
+    ``(AcdDrive, ACDOpticsAnalysisConfig)``. The measured beta is from ``beta_source``. The tune
+    is always the closed twiss one. ``|f1001|`` is scored (absolute RMS only) when ``optics_dir``
+    holds ``f1001.tfs``, and dispersion (absolute RMS only) when its measured ``value`` and
+    ``error`` per BPM are given as ``dispersion``, one table per plane.
+
+    ``readout`` holds the fitted ``bpmgain.*`` / ``bpmroll.*`` values that were removed from the
+    measurement: ``covariance`` must then cover them too, and their uncertainty is propagated into
+    amplitude beta and dispersion (not into ``|f1001|``).
+    """
+    fitted = pd.Series({name: value for name, value in knobs.items() if name != "pt"}, dtype=float)
+    models = [
+        FittedModel("Base model", optics_dir, machine_state, b2_errors=b2_errors),
+        FittedModel(
+            "Fit", optics_dir, machine_state, fitted, covariance=covariance, b2_errors=b2_errors
+        ),
+    ]
+    measured = {
+        "phase": read_measured_phase(optics_dir),
+        "beta": read_measured_beta(optics_dir, beta_source),
+        "tune": read_measured_tune(optics_dir),
+    }
+    if (Path(optics_dir) / "f1001.tfs").exists():
+        measured["coupling"] = read_measured_coupling(optics_dir)
+    if dispersion is not None:
+        measured["dispersion"] = dispersion
+    derivatives = {}
+    if readout:
+        if acd is not None or covariance is None:
+            raise ValueError("readout needs a covariance and the closed-twiss optics")
+        if beta_source == "amplitude":
+            derivatives["beta"] = amplitude_beta_derivatives(optics_dir, readout)
+        if dispersion is not None:
+            derivatives["dispersion"] = dispersion_derivatives(dispersion, readout)
+    results: dict[str, dict] = {quantity: {} for quantity in measured}
+    for model in models:
+        if acd is None:
+            predictions = {
+                "phase": model_phase_advance(accelerator, model),
+                "beta": model_beta(accelerator, model),
+            }
+        else:
+            from accelmo.analysis.acd_optics import model_acd_optics
+
+            values = fitted if model.knobs is not None else fitted * 0.0
+            predictions = model_acd_optics(
+                accelerator,
+                machine_state,
+                values,
+                model.covariance,
+                *acd,
+                b2_errors=b2_errors,
+            )
+        predictions["tune"] = model_tune(accelerator, model)
+        if "coupling" in measured:
+            predictions["coupling"] = model_coupling(accelerator, model)
+        if dispersion is not None:
+            predictions["dispersion"] = model_dispersion(accelerator, model)
+        for quantity, prediction in predictions.items():
+            results[quantity][model.name] = compare(
+                prediction, measured[quantity], derivatives.get(quantity), covariance
+            )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plot_comparison(
+        results["phase"],
+        output_dir / "phase.png",
+        title="BPM-to-BPM phase advance, model $-$ measured",
+        ylabel=r"model $-$ measured ($\times10^{-3}\cdot2\pi$)",
+        scale=PHASE_SCALE,
+        relative=False,
+        point_label=lambda pair: f"{_short(pair[0])}→{_short(pair[1])}",
+    )
+    plot_comparison(
+        results["beta"],
+        output_dir / "beta.png",
+        title=f"Beta from {beta_source}, model $-$ measured",
+        ylabel=r"$\Delta\beta/\beta$ (%)",
+        scale=BETA_SCALE,
+        relative=True,
+        point_label=lambda point: _short(point[0]),
+    )
+    plot_tune_comparison(results["tune"], output_dir / "tune.png", title="Tune, model $-$ measured")
+    # |f1001| and dispersion can be zero in the model: they have no relative error.
+    absolute = ("coupling", "dispersion")
+    rows = [
+        {
+            "quantity": quantity,
+            "model": name,
+            "plane": plane,
+            "rms": rms(comparison),
+            "rms_sigma": rms_sigma(comparison),
+            "rms_percent": np.nan if quantity in absolute else rms_percent(comparison),
+            "rms_percent_sigma": np.nan if quantity in absolute else rms_percent_sigma(comparison),
+        }
+        for quantity, by_model in results.items()
+        for name, planes in by_model.items()
+        for plane, comparison in planes.items()
+    ]
+    scores = pd.DataFrame(rows)
+    scores.to_csv(output_dir / "scores.csv", index=False)
+    logger.info("Scores against %s:\n%s", optics_dir, scores.to_string(index=False))
+    return scores
 
 
 def _short(name: str) -> str:

@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from accelmo.config import TrackingParameters
@@ -20,6 +21,7 @@ from tests.support.settings import LM_TEST_ITERATIONS, QUAD_RUNTIME, QUAD_TRACKI
 from tests.support.tracks import _generate_kicker_track
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from accelmo.backend.madng.session import MadInterface
@@ -35,6 +37,7 @@ def _build_kicker_controller(
     loaded_psb_interface: MadInterface,
     flattop_turns: int = 10,
     optimise_momenta: bool = False,
+    modify: Callable[[pd.DataFrame, str], None] | None = None,
     **parameters: object,
 ) -> tuple[TrackingFitter, dict[str, float]]:
     magnet_range = "$start/$end"
@@ -47,6 +50,10 @@ def _build_kicker_controller(
         dpp_value=0.0,
         bpm_pattern=r"(?i)br3\.bpm.*",
     )
+    if modify is not None:
+        frame = pd.read_parquet(off_magnet_path)
+        modify(frame, kicker_name)
+        frame.to_parquet(off_magnet_path, index=False)
     optimiser_config = tracking_lm_config(LM_TEST_ITERATIONS)
 
     ctrl = make_fitter(
@@ -262,3 +269,51 @@ def test_controller_quad_opt_with_kicker(
     # measured 2026-11-12: rel error = rel improvement = 5.2e-3 (one weak knob, 10 turns)
     assert rel_error < 1e-2
     assert rel_improvement < 1e-2
+
+
+#: Offsets (rad) of the launch momenta and gains the fit has to undo.
+KICK_OFFSET = {"px": 2e-6, "py": -1.5e-6}
+#: Zero mean: a common gain and a larger kick read the same.
+KICK_GAINS = {"BR3.BPM1L3": 0.03, "BR3.BPM4L3": -0.05, "BR3.BPM7L3": 0.02}
+
+
+def test_solved_kicker_start_recovers_the_kick_and_gains(
+    tmp_path: Path,
+    seq_psb: Path,
+    loaded_psb_interface: MadInterface,
+) -> None:
+    """With ``start_bpms`` the launch px, py come from the near BPMs, gains included."""
+    truth: dict[str, float] = {}
+
+    def modify(frame: pd.DataFrame, kicker: str) -> None:
+        start = (frame["name"] == kicker) & (frame["turn"] == frame["turn"].min())
+        for column, offset in KICK_OFFSET.items():
+            truth[column] = float(frame.loc[start, column].iloc[0])
+            frame.loc[start, column] += offset
+        for bpm, gain in KICK_GAINS.items():
+            frame.loc[frame["name"] == bpm, ["x", "y"]] *= 1.0 + gain
+
+    ctrl, magnet_strengths = _build_kicker_controller(
+        tmp_path=tmp_path,
+        seq_psb=seq_psb,
+        loaded_psb_interface=loaded_psb_interface,
+        flattop_turns=10,
+        modify=modify,
+        optimise_momenta=True,  # positions alone leave one kick underdetermined
+        start_bpms=8,
+        bpm_gain_sigma=1e4,  # flat: ten turns are outweighed by a narrower prior
+        zero_mean_gain_planes=("x", "y"),
+    )
+    result = ctrl.run()
+
+    ((_, px, _, py),) = ctrl.solved_starts
+    errors = {
+        bpm: max(abs(result.extra[f"bpmgain.{plane}.{bpm}"] - gain) for plane in "xy")
+        for bpm, gain in KICK_GAINS.items()
+    }
+    rel_error, _ = relative_truth_errors(result.knobs, magnet_strengths, ctrl.machine.initial_knobs)
+    print("px", px - truth["px"], "py", py - truth["py"], "gains", errors, "knobs", rel_error)
+    assert px == pytest.approx(truth["px"], abs=1e-12)  # measured: 1e-14
+    assert py == pytest.approx(truth["py"], abs=1e-12)
+    assert max(errors.values()) < 1e-8  # measured 2026-12-29: 3e-10
+    assert rel_error < 1e-4  # measured 2026-12-29: 1.4e-5

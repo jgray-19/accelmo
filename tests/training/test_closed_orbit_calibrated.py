@@ -16,7 +16,8 @@ sets one such kick; its change from the fitter's ``machine_state`` (the referenc
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -31,9 +32,6 @@ from accelmo.poco import (
 from accelmo.poco.calibrated import CalibratedClosedOrbitFitter
 from tests.support.calibrated_orbit import _fitter, _series
 from tests.support.closed_orbit import KWARGS, STATES, TRIM, _orbit, _quad_globals, _truth
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
 
@@ -504,3 +502,26 @@ def test_pt_shift_is_recovered_with_free_bends_held_at_zero_mean(seq_psb: Path) 
     assert len(bends) > 1
     assert result.fit_knobs["pt"] == pytest.approx(shift, abs=2e-6)
     assert np.mean(bends) == pytest.approx(0.0, abs=1e-8)
+
+
+def _mapped_shared_blocks() -> list[str]:
+    """Shared-memory blocks mapped by this process."""
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    return [line for line in maps if "/dev/shm/psm_" in line]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/self/maps")
+def test_a_finished_fit_keeps_no_worker_block_mapped(seq_k: Path) -> None:
+    """Neither a standalone fit nor its part of a joint fit holds the workers' deleted blocks."""
+    series = [_series(seq_k, _truth(seq_k, seed=7), "nominal", "k_dhz2l4")]
+    fitter = _fitter(seq_k, series, output_config=OutputConfig(write_run_log=False))
+    try:
+        fitter.run()
+        assert fitter.calibration_result
+        assert _mapped_shared_blocks() == []
+        with fitter.joint_objective() as objective:
+            assert objective.problem.evaluate(objective.initial, 0) is not None
+            assert _mapped_shared_blocks()
+        assert _mapped_shared_blocks() == []
+    finally:
+        fitter.close()

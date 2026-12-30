@@ -42,3 +42,12 @@ class OutputConfig:
     run_metadata: dict[str, Any] = field(default_factory=dict)
     engine_logfile: Path | None = None
     python_logfile: Path | None = None
+    #: omc3 optics folder of the measurement: every fit is then scored into ``score_dir``.
+    measured_optics: Path | None = None
+    score_dir: Path = Path("scores")
+    #: ``(AcdDrive, ACDOpticsAnalysisConfig)``: score with the tracked AC dipole (fast-changing optics).
+    acd_optics: tuple | None = None
+
+    def __post_init__(self) -> None:
+        if self.measured_optics is not None and not self.include_uncertainty:
+            raise ValueError("Scoring propagates the knob uncertainty: set include_uncertainty")

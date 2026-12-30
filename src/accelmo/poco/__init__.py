@@ -20,6 +20,7 @@ from accelmo.poco.fitter import (
     LevenbergMarquardtConfig,
     load_measurement,
 )
+from accelmo.poco.omc3_optics import load_omc3_optics, share_dispersion
 
 __all__ = [
     "CLOSED_ORBIT_OBSERVABLES",
@@ -31,4 +32,6 @@ __all__ = [
     "LevenbergMarquardtConfig",
     "closed_twiss_series",
     "load_measurement",
+    "load_omc3_optics",
+    "share_dispersion",
 ]

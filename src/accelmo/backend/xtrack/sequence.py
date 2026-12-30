@@ -74,5 +74,7 @@ def load_environment(sequence_file: Path) -> xt.Environment:
         if not cache.exists() or sequence_file.stat().st_mtime > cache.stat().st_mtime:
             # xsuite's parser rejects the `$` inside MAD-X names such as `arc10$start`
             text = _NAME_DOLLAR.sub("_", sequence_file.read_text())
-            xt.load(string=text, format="madx", _rbend_correct_k0=True).to_json(cache)
-        return xt.Environment.from_json(cache)
+            written = cache.with_suffix(".json.tmp")
+            xt.load(string=text, format="madx", _rbend_correct_k0=True).to_json(written)
+            written.replace(cache)  # readers hold no lock, so the cache appears complete
+    return xt.Environment.from_json(cache)

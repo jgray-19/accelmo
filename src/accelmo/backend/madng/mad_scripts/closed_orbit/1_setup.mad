@@ -37,6 +37,7 @@
 --                       empty when only orbit coordinates are observed
 --   orbit_coords      : ordered table of closed-orbit coordinates to report
 --   nbpms             : number of observed BPMs (sizes the orbit buffers)
+--   fit_pt            : also report d(orbit)/d(pt) (compute_closed_orbit)
 --
 -- After this script runs the worker drives it with, per iteration:
 --   loaded_sequence['<knob>']:set0(value)   -- update the knob constant part

@@ -4,6 +4,7 @@ function send_orbit_only()
     for _, coord in ipairs(orbit_coords) do
         python:send(orbit_val[coord], true)
         python:send(orbit_jac[coord], true)
+        if fit_pt then python:send(orbit_dpt[coord], true) end
     end
 end
 

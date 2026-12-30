@@ -86,6 +86,12 @@ Example
 machine limit (CPUs or open files). A fit with more workers than that (at least one per file
 and range) runs them in turns. All of them stay in memory.
 
+Without a ``runtime`` or ``tracking_data`` a tracking fit plans itself: as many workers as the
+limit allows, then the fewest batches with which they fit in the free memory. Any turn count
+works. Only when even one-turn batches do not fit are there fewer workers. A given
+``num_workers`` is the limit, a given ``num_batches`` the fewest batches. Adam steps once per
+batch, so it needs ``num_batches``.
+
 FitterOptions
 ~~~~~~~~~~~~~
 
@@ -101,9 +107,6 @@ FitterOptions
     uncertainty estimation and log files.
 ``checkpoint_config``
     :class:`~accelmo.tracking.config.models.CheckpointConfig`: periodic checkpoints and restart.
-``initial_conditions_callback``
-    Epoch-end hook that returns refreshed start coordinates for every worker, or
-    ``None`` to keep them.
 ``loss_callback``
     Called each epoch (LM: each accepted iteration) with the losses per weighted point.
 
@@ -114,7 +117,7 @@ Validation
 measurement files (shots) of each machine setting (momentum offset, machine state, b2 errors),
 taking the first ones in the order given. A setting with several files holds out at least one
 and trains at least one; a setting with one file has no validation. ``data_fraction`` is
-applied to the training turns. Kicker and multi-turn ACD fits have no validation.
+applied to the training and the held-out turns. Kicker and multi-turn ACD fits have no validation.
 
 Closed-orbit and closed-twiss fits
 ----------------------------------
@@ -135,6 +138,7 @@ Closed-orbit and closed-twiss fits
     (errors added in quadrature). Measured orbits are always passed in absolute.
 ``observables``
     ``x``, ``y``, and the phase advances ``mu1``, ``mu2`` (set per series).
+    ``q1``, ``q2`` and the parts of f1001 and f1010 (``f1001r``, ``f1001i``) are fitted when asked for.
 
 Accepted iterations are stored in ``fitter.history``. ``fitter.close()`` shuts down MAD-NG.
 

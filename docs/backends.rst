@@ -37,7 +37,7 @@ A backend is the module ``accelmo.backend.<name>.engines``
    * - ``ClosedOrbitEngine(config, init_knobs, *, optics_names, orbit_coords, worker_id, logfile, extra_knobs=None)``
      - ``knob_names``, ``fit_pt``, ``set_knobs``, ``get_vars``, ``set_vars``, ``set_pt``,
        ``set_warm_start``, ``solve(observables, *, jacobian=True) -> ClosedSolution | None``,
-       ``scale_globals``, ``close``. ``extra_knobs``, ``scale_globals`` and ``observe_end`` are
+       ``scale_globals``, ``close``. ``extra_knobs``, ``scale_globals`` and ``observe`` are
        MAD-NG only
    * - ``SECOND_DERIVATIVES``
      - ``True`` when ``TrackingEngine.second_order`` exists: ``madng`` and ``mixed``

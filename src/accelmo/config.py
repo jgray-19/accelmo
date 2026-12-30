@@ -136,11 +136,12 @@ class WorkerRuntime:
 class TrackingDataConfig:
     """Which tracking data the fit uses and how its turns are batched."""
 
-    # Batches each worker's turns are split into. Kicker and ACD multi-turn fits use 1
-    # whatever is set here: each worker holds a single track.
-    num_batches: int
+    # Fewest batches each worker's turns are split into; memory may need more. None (default)
+    # takes the fewest that fit. Adam steps once per batch, so it needs a number. Kicker and
+    # ACD multi-turn fits use 1 whatever is set here: each worker holds a single track.
+    num_batches: int | None = None
 
-    # Fraction of each file's training turns to use. Must be in (0, 1].
+    # Fraction of each file's turns to use, drawn at random. Must be in (0, 1].
     data_fraction: float = field(default=1.0)
 
     # Fraction of the files (shots) of each machine setting held out for the validation loss.
@@ -152,6 +153,8 @@ class TrackingDataConfig:
     optimise_momenta: bool = field(default=False)
 
     def __post_init__(self):
+        if self.num_batches is not None and self.num_batches < 1:
+            raise ValueError(f"TrackingDataConfig.num_batches must be >= 1, got {self.num_batches}")
         if not 0.0 < self.data_fraction <= 1.0:
             raise ValueError(
                 f"TrackingDataConfig.data_fraction must be in (0, 1], got {self.data_fraction}"
@@ -175,6 +178,10 @@ class TrackingParameters:
     # Gaussian prior of this width in rad. None fits no rolls; rolls need bpm_gain_sigma.
     bpm_roll_sigma: float | None = field(default=None)
 
+    # Also fit one offset per BPM and plane, reading = M (x, y) + o, with a Gaussian prior of this
+    # width per plane ("x", "y") in m. None fits no offsets; offsets need bpm_gain_sigma and absolute orbits.
+    bpm_offset_sigma: dict[str, float] | None = field(default=None)
+
     # Zero-centred Gaussian prior widths, as POCO's knob_sigmas: keyed by knob
     # name or terminal attribute (e.g. dk1l); a BPM gain named here overrides bpm_gain_sigma.
     knob_sigmas: dict[str, float] | None = field(default=None)
@@ -182,10 +189,12 @@ class TrackingParameters:
     # LM only: also fit every particle's start x, px, y, py.
     fit_start_coords: bool = field(default=False)
 
-    # LM only: the starts are functions of the BPM readout (gains, and rolls if fitted), s(g) = s_ref + S (g - g_ref),
-    # given by the initial-conditions callback as a StartGainMap; the gains' gradient and
-    # Gauss-Newton blocks include the path through the starts (docs/start_gain_chain_rule.md).
-    starts_follow_gains: bool = field(default=False)
+    # LM only: solve every start from its first ``start_bpms`` BPMs at each step, so the starts
+    # follow the fit (docs/start_chain_rule.md). Needs tracks from both AC-dipole markers.
+    start_bpms: int | None = field(default=None)
+
+    # Drive tunes (x, y) of each file, for the kick between the AC-dipole markers.
+    start_drive_tunes: tuple[tuple[float, float], ...] | None = field(default=None)
 
     # AC-kick files driven at one setting, as groups of file indices (the ``volt_f<i>`` knobs):
     # each group has one amplitude per plane and every file its own drive phase. Needs LM.
@@ -195,8 +204,17 @@ class TrackingParameters:
     # widths; the other parameters stay free. Used to score held-out files at frozen optics.
     held_knobs: dict[str, float] | None = field(default=None)
 
+    # Measured fractional natural tunes (x, y): a Gaussian prior on the fitted lattice's. LM only.
+    natural_tunes: tuple[float, float] | None = field(default=None)
+
+    # Width of that tune prior.
+    natural_tune_sigma: float = field(default=1e-5)
+
     # Planes ("x", "y") whose mean BPM gain is held at 0 (ZERO_MEAN_SIGMA prior); needs fitted gains.
     zero_mean_gain_planes: tuple[str, ...] = field(default=())
+
+    # Regex of magnet knobs whose mean error over their magnets is held at 0.
+    zero_mean_knob_pattern: str | None = field(default=None)
 
     # Width of that zero-mean gain prior (gain units).
     zero_mean_gain_sigma: float = field(default=ZERO_MEAN_SIGMA)
@@ -208,7 +226,7 @@ class TrackingParameters:
     @property
     def start_derivatives(self) -> bool:
         """Whether the workers return the start-coordinate derivative blocks."""
-        return self.fit_start_coords or self.starts_follow_gains
+        return self.fit_start_coords or self.start_bpms is not None
 
     def __post_init__(self):
         if self.uncertainty_hessian not in UNCERTAINTY_HESSIANS:
@@ -216,6 +234,8 @@ class TrackingParameters:
                 f"uncertainty_hessian must be one of {UNCERTAINTY_HESSIANS}, "
                 f"got {self.uncertainty_hessian!r}"
             )
+        if self.start_drive_tunes is not None and self.start_bpms is None:
+            raise ValueError("start_drive_tunes needs start_bpms")
         if self.bpm_roll_sigma is not None and self.bpm_gain_sigma is None:
             raise ValueError("bpm_roll_sigma needs fitted gains (bpm_gain_sigma)")
         if self.kick_groups is not None:
@@ -224,6 +244,8 @@ class TrackingParameters:
                 raise ValueError("kick_groups must be non-empty groups of distinct file indices")
         if self.zero_mean_gain_planes and self.bpm_gain_sigma is None:
             raise ValueError("zero_mean_gain_planes needs fitted gains (bpm_gain_sigma)")
+        if self.natural_tune_sigma <= 0:
+            raise ValueError(f"natural_tune_sigma must be > 0, got {self.natural_tune_sigma}")
         if self.zero_mean_gain_sigma <= 0:
             raise ValueError(f"zero_mean_gain_sigma must be > 0, got {self.zero_mean_gain_sigma}")
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.config import WorkerRuntime
+from accelmo.fitting.priors import knob_mean_prior
 from accelmo.fitting.protocol import Evaluate, LossReply, ReferenceReply, distribute
 from accelmo.machine.machine_state import resolve_machine_state
 from accelmo.poco.fitter import (
@@ -133,6 +134,10 @@ class ClosedOrbitFitter(LMFitter):
     With ``shared_reference`` (default) the reference orbit that reference-subtracted
     series are compared to is solved once per iteration by one extra worker, in
     parallel with the signal solves, instead of once per series.
+
+    ``zero_mean_knob_pattern`` (regex, full match on the knob name) holds the mean error over the
+    magnets of the matching knobs at 0: a fitted common ``pt`` shift is degenerate with the mean
+    bend kick.
     """
 
     worker_class = ClosedOrbitWorker
@@ -157,6 +162,7 @@ class ClosedOrbitFitter(LMFitter):
         shared_reference: bool = True,
         b2_errors: Path | None = None,
         debug: bool = False,
+        zero_mean_knob_pattern: str | None = None,
     ) -> None:
         if not series:
             raise ValueError("series must contain at least one closed-orbit series")
@@ -174,6 +180,7 @@ class ClosedOrbitFitter(LMFitter):
                     f"Closed-orbit series {item.label or '<unnamed>'!r} has no measurements"
                 )
 
+        self.zero_mean_knob_pattern = zero_mean_knob_pattern
         self.observable_names = observables
         self.series = tuple(series)
         self.shared_reference = shared_reference
@@ -202,6 +209,13 @@ class ClosedOrbitFitter(LMFitter):
         self.loss_only_trials = all(
             name in ORBIT_COORDS for item in self.series for name in item.observables or observables
         )
+
+    def _knob_constraints(self, param_names: list[str]) -> list:
+        """The zero-mean prior of the magnet knobs over ``param_names``, if asked for."""
+        if self.zero_mean_knob_pattern is None:
+            return []
+        members = self.machine.model.knob_plan.members
+        return [knob_mean_prior(self.zero_mean_knob_pattern, param_names, members)]
 
     def _group_payloads(self, payloads):
         """Spread the series over the workers and, if it pays, add the shared-reference worker."""

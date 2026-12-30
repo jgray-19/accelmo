@@ -1,7 +1,7 @@
 """Checkpoint persistence and knob-remapping for the optimisation loop.
 
 The :class:`OptimisationCheckpointer` owns everything related to saving and
-restoring an :class:`~accelmo.tracking.sgd.loop.SGDLoop`:
+restoring an :class:`~accelmo.tracking.optimisation.loop.OptimisationLoop`:
 serialising loop/optimiser state to JSON, deciding when a checkpoint is due, and
 remapping a saved optimiser state onto the loop's current knob layout when the
 two differ. It reads and writes the loop's state directly through a back
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.tracking.config.models import CheckpointConfig
-    from accelmo.tracking.sgd.loop import SGDLoop
+    from accelmo.tracking.optimisation.loop import OptimisationLoop
 
 LOGGER = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class OptimisationCheckpointer:
 
     def __init__(
         self,
-        loop: SGDLoop,
+        loop: OptimisationLoop,
         checkpoint_config: CheckpointConfig | None = None,
     ) -> None:
         self._loop = loop
