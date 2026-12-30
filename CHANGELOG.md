@@ -5,9 +5,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ## [Unreleased]
 
 ### Added
+- `accelmo.correction`: trims that bring an effective model to the design optics (`match_optics`, `OpticsGoals`, `load_correctors`, `Correction.write` for omc3 knob files), with exact derivatives, trim sizes and strength limits. `min_gain` leaves insensitive circuits at exactly zero.
 - `accelmo.optics`: `OpticsFitter` fits magnet knobs to omc3 results (`load_omc3_optics`) or MAD-X/xsuite twiss tables (`from_twiss`) with MAD-NG's twiss, alone or in a `JointFitter`: phase, beta, alpha, dispersion, tunes and the parts of f1001 and f1010. `orbit_sigma` (off by default) holds the closed orbit at the initial model's; that biases a fit whose errors move the true orbit (e.g. through bumps). `share_dispersion` shares one dispersion between momenta.
 - `run_levenberg_marquardt` and `LevenbergMarquardtOptimiser` take `bounds`.
 - `ClosedOrbitFitter(zero_mean_knob_pattern=...)` and `TrackingParameters.zero_mean_knob_pattern` hold the mean error over the magnets of the matching knobs at 0.
+- `LHC.corrector_files()`: omc3's corrector lists of the beam.
 
 ### Changed
 - `start_bpms` takes one start solve per point: an accepted point applies it, trials are compared with the loss there, and the gradient includes it. A fit does not report convergence while the start step is significant (`docs/start_chain_rule.md`).

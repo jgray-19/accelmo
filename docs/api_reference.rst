@@ -102,6 +102,10 @@ Closed-Orbit Fitting (POCO)
    accelmo.optics
    accelmo.optics.data
    accelmo.optics.fitter
+   accelmo.correction
+   accelmo.correction.correctors
+   accelmo.correction.goals
+   accelmo.correction.match
    accelmo.momentum_reference
 
 

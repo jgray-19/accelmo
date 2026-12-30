@@ -31,6 +31,7 @@ FORBIDDEN = {
         "analysis",
         "momentum_reference",
         "joint",
+        "correction",
         "optics",
     },
     "optimisers": {
@@ -40,11 +41,12 @@ FORBIDDEN = {
         "tracking",
         "poco",
         "joint",
+        "correction",
         "optics",
     },
-    "fitting": {"tracking", "poco", "momentum_reference", "joint", "optics"},
-    "tracking": {"poco", "momentum_reference", "joint", "optics"},
-    "poco": {"tracking", "momentum_reference", "joint", "optics"},
+    "fitting": {"tracking", "poco", "momentum_reference", "joint", "correction", "optics"},
+    "tracking": {"poco", "momentum_reference", "joint", "correction", "optics"},
+    "poco": {"tracking", "momentum_reference", "joint", "correction", "optics"},
     # Run logs and the monitor know nothing about machines or fitters: the machine
     # side plugs in through ``accelmo.monitor.OpticsSource``.
     "runlog": {
@@ -55,6 +57,7 @@ FORBIDDEN = {
         "poco",
         "monitor",
         "joint",
+        "correction",
         "optics",
     },
     "monitor": {
@@ -64,9 +67,10 @@ FORBIDDEN = {
         "tracking",
         "poco",
         "joint",
+        "correction",
         "optics",
     },
-    "backend": {"tracking", "poco", "momentum_reference", "joint", "optics"},
+    "backend": {"tracking", "poco", "momentum_reference", "joint", "correction", "optics"},
     # The dashboard draws plain numbers; the fitters feed it.
     "dashboard": {
         "backend",
@@ -77,10 +81,12 @@ FORBIDDEN = {
         "monitor",
         "runlog",
         "joint",
+        "correction",
         "optics",
     },
-    "analysis": {"tracking", "momentum_reference", "joint", "optics"},
-    "optics": {"poco", "tracking", "momentum_reference", "joint"},
+    "analysis": {"tracking", "momentum_reference", "joint", "correction", "optics"},
+    "correction": {"tracking", "momentum_reference", "joint"},
+    "optics": {"poco", "tracking", "momentum_reference", "joint", "correction"},
 }
 
 #: Libraries owned by one backend subpackage.

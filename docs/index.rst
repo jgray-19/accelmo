@@ -93,6 +93,7 @@ and ``fcc_loco``).
    fit_families
    measurement_data
    loss_and_uncertainty
+   correction
    tracking_tour
    architecture
    backends

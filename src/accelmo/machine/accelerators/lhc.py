@@ -186,6 +186,18 @@ class LHC(BaseLHC, Accelerator):
         }
         return LHC(**{**kwargs, **overrides})
 
+    def corrector_files(self) -> tuple[Path, ...]:
+        """omc3's corrector lists of this beam, for :func:`accelmo.correction.load_correctors`."""
+        from omc3.model.accelerators.lhc import Lhc
+
+        folder = Lhc.DEFAULT_CORRECTORS_DIR
+        own = folder / f"correctors_b{self.beam}"
+        return (
+            own / "beta_correctors.json",
+            own / "coupling_correctors.json",
+            folder / "triplet_correctors.json",
+        )
+
     def _mqs_circuits(self) -> dict[str, list[str]]:
         """The MQS magnets of every arc skew quadrupole circuit, by circuit (``KQS.L8B1``)."""
         circuits: dict[str, list[str]] = {}
