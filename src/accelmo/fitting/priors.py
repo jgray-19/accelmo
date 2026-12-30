@@ -73,12 +73,38 @@ class LinearPrior:
         return self.rows @ params - self.target, self.rows
 
 
-def ridge_prior(name: str, sigma: np.ndarray, centre: np.ndarray | None = None) -> LinearPrior:
-    """``p_i ~ N(centre_i, σ_i²)`` for every ``σ_i > 0`` (``σ_i = 0`` leaves ``p_i`` free)."""
-    sigma = np.asarray(sigma, dtype=float)
-    held = np.flatnonzero(sigma > 0)
-    centre = np.zeros(len(sigma)) if centre is None else np.asarray(centre, dtype=float)
-    return LinearPrior(name, np.eye(len(sigma))[held], centre[held], sigma[held])
+class RidgePrior:
+    """``p_i ~ N(centre_i, σ_i²)`` for every ``σ_i > 0`` (``σ_i = 0`` leaves ``p_i`` free).
+
+    A :class:`LinearPrior` with diagonal rows, kept as vectors: :class:`Priors` adds it
+    without forming them.
+    """
+
+    per_working_point = False
+
+    def __init__(self, name: str, sigma: np.ndarray, centre: np.ndarray | None = None) -> None:
+        sigma = np.asarray(sigma, dtype=float)
+        self.name = name
+        self.n_params = len(sigma)
+        self.held = np.flatnonzero(sigma > 0)
+        centre = np.zeros(len(sigma)) if centre is None else np.asarray(centre, dtype=float)
+        self.weight = 1.0 / sigma[self.held]
+        self.target = centre[self.held] / sigma[self.held]
+
+    def whitened(self, params: np.ndarray) -> np.ndarray:
+        """``r = (p - centre) / σ`` of the held parameters."""
+        return self.weight * params[self.held] - self.target
+
+    def residual(self, params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """See :meth:`Prior.residual`."""
+        jacobian = np.zeros((len(self.held), self.n_params))
+        jacobian[np.arange(len(self.held)), self.held] = self.weight
+        return self.whitened(params), jacobian
+
+
+def ridge_prior(name: str, sigma: np.ndarray, centre: np.ndarray | None = None) -> RidgePrior:
+    """See :class:`RidgePrior`."""
+    return RidgePrior(name, sigma, centre)
 
 
 def mean_prior(
@@ -134,20 +160,29 @@ class Priors:
         self.priors = list(priors)
         self.n_params = n_params
 
-    def _residuals(self, params: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
-        return [prior.residual(params) for prior in self.priors]
+    @staticmethod
+    def _whitened(prior: Prior, params: np.ndarray) -> np.ndarray:
+        if isinstance(prior, RidgePrior):
+            return prior.whitened(params)
+        return prior.residual(params)[0]
 
     def loss(self, params: np.ndarray) -> float:
         """The prior loss."""
-        return float(sum(r @ r for r, _ in self._residuals(params)))
+        return float(sum(r @ r for r in (self._whitened(p, params) for p in self.priors)))
 
     def terms(self, params: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         """Loss, gradient and Gauss-Newton Hessian."""
         loss, grad, hessian = 0.0, np.zeros(self.n_params), np.zeros((self.n_params,) * 2)
-        for r, jac in self._residuals(params):
+        for prior in self.priors:
+            if isinstance(prior, RidgePrior):
+                r = prior.whitened(params)
+                grad[prior.held] += 2.0 * prior.weight * r
+                hessian[prior.held, prior.held] += 2.0 * prior.weight**2
+            else:
+                r, jac = prior.residual(params)
+                grad += 2.0 * jac.T @ r
+                hessian += 2.0 * jac.T @ jac
             loss += float(r @ r)
-            grad += 2.0 * jac.T @ r
-            hessian += 2.0 * jac.T @ jac
         return loss, grad, hessian
 
     def precision(self, params: np.ndarray) -> np.ndarray:
@@ -156,5 +191,4 @@ class Priors:
 
     def pulls(self, params: np.ndarray) -> dict[str, np.ndarray]:
         """Each prior's whitened residual ``(f(p) - target) / σ`` at ``params``."""
-        results = self._residuals(params)
-        return {prior.name: r for prior, (r, _) in zip(self.priors, results, strict=True)}
+        return {prior.name: self._whitened(prior, params) for prior in self.priors}

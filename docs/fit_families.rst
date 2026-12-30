@@ -154,10 +154,10 @@ Levenberg-Marquardt.
      - Nothing; ``accelerator.optimise_energy`` fits ``pt`` (orbit observables only).
        ``zero_mean_knob_pattern`` holds the mean error over the magnets of the matching knobs
        at 0, which removes the degeneracy of ``pt`` with the mean dipole error
-   * - :class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter`
-     - Same
-     - BPM gains and corrector kick gains, with Gaussian priors ``sigma_bpm`` and
-       ``sigma_corrector``. ``zero_mean_gain_planes`` holds the mean BPM gain of a plane at 0
+   * - The same fitter with ``sigma_bpm``
+     - Closed orbits
+     - BPM gains and, with ``sigma_corrector``, corrector kick gains, with those Gaussian
+       priors. ``zero_mean_gain_planes`` holds the mean BPM gain of a plane at 0
        and ``zero_mean_roll`` the mean BPM roll (priors of width ``ZERO_MEAN_SIGMA``; the gain
        planes log a warning at every fit)
 

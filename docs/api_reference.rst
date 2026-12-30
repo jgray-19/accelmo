@@ -35,7 +35,6 @@ Primary Entry Points
    accelmo.fitting.results.FitResult
    accelmo.poco.closed_orbit.ClosedOrbitFitter
    accelmo.poco.closed_orbit.ClosedOrbitSeries
-   accelmo.poco.calibrated.CalibratedClosedOrbitFitter
    accelmo.poco.closed_orbit.closed_twiss_series
    accelmo.joint.JointFitter
    accelmo.optimisers.levenberg_marquardt.LevenbergMarquardtConfig
@@ -95,14 +94,12 @@ Closed-Orbit Fitting (POCO)
 
    accelmo.poco
    accelmo.poco.closed_orbit
-   accelmo.poco.calibrated
    accelmo.poco.fitter
    accelmo.poco.calibration
    accelmo.poco.omc3_optics
    accelmo.poco.workers
    accelmo.poco.workers.closed_orbit
    accelmo.poco.workers.closed_twiss
-   accelmo.poco.workers.calibrated
    accelmo.momentum_reference
 
 

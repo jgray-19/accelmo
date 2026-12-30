@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     import numpy as np
 
+    from accelmo.fitting.shared_block import SharedMatrix
     from accelmo.fitting.shared_reference import SharedReference
 
 
@@ -125,11 +126,11 @@ class GradReply(LossReply):
     """One evaluation's loss and gradient.
 
     ``normal`` is ``JᵀWJ`` (the chi² Gauss-Newton Hessian is twice it), sent only when
-    curvature is asked for.
+    curvature is asked for; a closed-orbit worker leaves it in its shared memory.
     """
 
     grad: np.ndarray
-    normal: np.ndarray | None = None
+    normal: np.ndarray | SharedMatrix | None = None
 
 
 @dataclass
@@ -180,14 +181,6 @@ class NearReply:
 
     worker_id: int
     blocks: list[StartBlocks]
-
-
-@dataclass
-class CalibratedReply(LossReply):
-    """A calibrated worker's full evaluation; its arrays are in shared memory."""
-
-    #: Sizes of the blocks and the shared-memory name; ``None`` if the orbit was lost.
-    blocks: dict[str, Any] | None = None
 
 
 @dataclass

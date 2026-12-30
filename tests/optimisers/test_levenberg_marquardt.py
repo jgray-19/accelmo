@@ -338,3 +338,22 @@ def test_bounded_step_is_the_minimum_inside_the_box() -> None:
     np.testing.assert_allclose(slope[~(at_low | at_high)], 0.0, atol=1e-9)
     assert np.all(slope[at_low] > 0)
     assert np.all(slope[at_high] < 0)
+
+
+@pytest.mark.parametrize(
+    ("hessian", "grad", "step"),
+    [
+        # Singular: the minimum-norm step.
+        ([[1.0, 1.0], [1.0, 1.0]], [1.0, 1.0], [-0.5, -0.5]),
+        # Indefinite: the factorisation fails part way, LU must see the unchanged matrix.
+        ([[4.0, 8.0], [8.0, 4.0]], [12.0, 12.0], [-1.0, -1.0]),
+    ],
+)
+def test_non_positive_definite_system_is_solved_by_lu_and_warns(
+    caplog: pytest.LogCaptureFixture, hessian: list, grad: list, step: list
+) -> None:
+    matrix = np.array(hessian)
+    solved = LevenbergMarquardtOptimiser().solve_step(matrix, np.array(grad))
+    np.testing.assert_allclose(solved, step, rtol=1e-14)
+    np.testing.assert_array_equal(matrix, hessian)
+    assert "not positive definite" in caplog.text

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from accelmo.poco.calibrated import _CalibratedProblem
 from accelmo.poco.fitter import _KnobProblem
 from accelmo.tracking import fitter as fitter_module
 from accelmo.tracking.fitter import tracking_lm_config
@@ -85,7 +84,7 @@ def test_calibrated_fit_returns_the_last_accepted_gains(
     seq_k: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fitter = _calibrated_fitter(seq_k)
-    _interrupt_after_one_step(monkeypatch, _CalibratedProblem)
+    _interrupt_after_one_step(monkeypatch, _KnobProblem)
     try:
         result = fitter.run()
     finally:

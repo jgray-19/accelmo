@@ -1,4 +1,4 @@
-"""Calibrated closed-orbit series and fitter."""
+"""Closed-orbit series and fitters with BPM and corrector calibration."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ import numpy as np
 from accelmo.fitting.config import SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
+    ClosedOrbitFitter,
     ClosedOrbitMeasurement,
     ClosedOrbitSeries,
     LevenbergMarquardtConfig,
 )
-from accelmo.poco.calibrated import CalibratedClosedOrbitFitter
 from tests.support.closed_orbit import KWARGS, STATES, TRIM, _orbit, _quad_globals, _truth
 
 if TYPE_CHECKING:
@@ -39,13 +39,13 @@ def _series(
     )
 
 
-def _fitter(seq_k: Path, series: list[ClosedOrbitSeries], **kwargs) -> CalibratedClosedOrbitFitter:
-    return CalibratedClosedOrbitFitter(
+def _fitter(seq_k: Path, series: list[ClosedOrbitSeries], **kwargs) -> ClosedOrbitFitter:
+    return ClosedOrbitFitter(
         accelerator=PSB(ring=3, sequence_file=seq_k, **KWARGS),
         sequence_config=SequenceConfig(magnet_range="$start/$end"),
         series=series,
         lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        **kwargs,
+        **{"sigma_bpm": 1e-2, "sigma_corrector": 1e-2, **kwargs},
     )
 
 
@@ -74,7 +74,7 @@ def orbit_fitter(seq: Path, labels: list[str], **kwargs):
     return _fitter(
         seq,
         series,
-        fit_corrector_gains=False,
+        sigma_corrector=None,
         sigma_bpm=0.1,
         knob_sigmas={"dx": 1e-9, "dy": 1e-9},
         kick_prefix="kbr3",

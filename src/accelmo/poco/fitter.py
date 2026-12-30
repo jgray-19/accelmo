@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +14,7 @@ from accelmo.dashboard import FitDashboard
 from accelmo.fitting.bpm_readout import roll_names
 from accelmo.fitting.lifecycle import run_with_workers
 from accelmo.fitting.lm_loop import FitInterrupted, LMPoint, LMProblem, run_levenberg_marquardt
+from accelmo.fitting.objective import FitObjective
 from accelmo.fitting.pool import WorkerPool
 from accelmo.fitting.priors import (
     Priors,
@@ -23,14 +25,19 @@ from accelmo.fitting.protocol import Evaluate, LossReply, Start
 from accelmo.fitting.reduction import reduce_replies, total_loss
 from accelmo.fitting.results import FitDiagnostics, FitResult
 from accelmo.fitting.setup import MachineSetup
-from accelmo.fitting.uncertainty import covariance, hessian_uncertainties, warn_if_singular
+from accelmo.fitting.uncertainty import (
+    covariance,
+    hessian_uncertainties,
+    standard_deviations,
+    warn_if_singular,
+)
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.fitting.worker_logging import with_worker_log
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
 from accelmo.poco.workers.closed_twiss import OBSERVABLE_KINDS, Observable, ObservableKind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
     from accelmo.config import WorkerRuntime
@@ -112,10 +119,11 @@ DEFAULT_OBSERVABLES: tuple[str, ...] = (
 
 
 class _KnobProblem(LMProblem):
-    """The closed-orbit objective over the shared knobs, summed over the workers.
+    """The closed-orbit objective over the fitted parameters, summed over the workers.
 
     The workers return the physical chi²; ``priors`` are centred on the ideal zero-error lattice
-    (not on the optimisation start).
+    (not on the optimisation start). The first ``n_knobs`` of ``knob_names`` are model knobs (all
+    of them by default), the rest the data's own parameters.
     """
 
     def __init__(
@@ -126,8 +134,10 @@ class _KnobProblem(LMProblem):
         history: list,
         *,
         loss_only_trials: bool,
+        n_knobs: int | None = None,
     ) -> None:
         self.knob_names = knob_names
+        self.n_knobs = len(knob_names) if n_knobs is None else n_knobs
         self.evaluate_workers = evaluate_workers
         self.priors = priors
         self.history = history
@@ -146,15 +156,17 @@ class _KnobProblem(LMProblem):
             raise ValueError("The workers returned no Gauss-Newton matrix")
         if reduced.particle_lost:
             return LMPoint(reduced.loss, reduced.grad, 2.0 * reduced.normal, failed=True)
-        if iteration == 0:
+        # BPM and corrector gains share a scale, so their data matrix is always singular
+        if iteration == 0 and self.n_knobs == len(self.knob_names):
             warn_if_singular(reduced.normal, self.knob_names)  # before the prior is added
         loss, grad, hessian = self.priors.terms(params)
-        return LMPoint(
-            reduced.loss + loss, reduced.grad + grad, 2.0 * reduced.normal + hessian, failed=False
-        )
+        reduced.normal *= 2.0
+        reduced.normal += hessian
+        return LMPoint(reduced.loss + loss, reduced.grad + grad, reduced.normal, failed=False)
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
-        self.history.append((self.knobs(params), float(point.loss)))
+        knobs = dict(list(self.knobs(params).items())[: self.n_knobs])
+        self.history.append((knobs, float(point.loss)))
 
 
 class LMFitter:
@@ -197,11 +209,17 @@ class LMFitter:
         self.lm_config = lm_config or LevenbergMarquardtConfig()
         self.sequence_config = sequence_config
         self.diagnostics: FitDiagnostics | None = None
+        #: Fitted parameters that are not model knobs, after the knobs, and their prior widths.
+        self.extra_names: list[str] = []
+        self.extra_widths = np.zeros(0)
+        #: Their fitted values and 1-sigma uncertainties after :meth:`run`.
+        self.extra_result: dict[str, float] = {}
+        self.extra_uncertainties: dict[str, float] = {}
         #: ``(knobs, loss)`` of every accepted iteration, in order
         self.history: list[tuple[dict[str, float], float]] = []
-        #: Posterior inverse covariance (data + prior) at the best knobs of the last run, in knob order.
+        #: Posterior inverse covariance (data + prior) at the best point of the last run, in parameter order.
         self.posterior_normal: np.ndarray | None = None
-        #: Posterior covariance over the knobs and extra parameters, set by solvers that have it.
+        #: Posterior covariance over the knobs and extra parameters, set if there are extra ones.
         self.posterior_covariance: pd.DataFrame | None = None
         self.dashboard = FitDashboard(self.fit_label)
         self.dashboard.skip("data")
@@ -275,6 +293,8 @@ class LMFitter:
             sigmas = np.zeros(len(knob_names))
         elif normal_matrix is None:
             sigmas = np.full(len(knob_names), np.nan)
+        elif self.posterior_covariance is not None:
+            sigmas = standard_deviations(self.posterior_covariance.to_numpy())
         else:
             sigmas = hessian_uncertainties(normal_matrix)
         posterior = self.posterior_covariance
@@ -282,7 +302,6 @@ class LMFitter:
             posterior is None
             and normal_matrix is not None
             and self.machine.output_config.include_uncertainty
-            and sigmas.size == len(knob_names)
         ):
             posterior = pd.DataFrame(covariance(normal_matrix), knob_names, knob_names)
         result = FitResult(
@@ -291,8 +310,8 @@ class LMFitter:
                 dict(zip(knob_names, sigmas.tolist(), strict=False))
             ),
             diagnostics=self.diagnostics,
-            extra=self._extra_result(),
-            extra_uncertainties=self._extra_uncertainties(),
+            extra=dict(self.extra_result),
+            extra_uncertainties=dict(self.extra_uncertainties),
             fit_knobs=dict(knobs),
             covariance=posterior,
         )
@@ -312,6 +331,8 @@ class LMFitter:
         self.diagnostics = None
         self.posterior_normal = None
         self.posterior_covariance = None
+        self.extra_result = {}
+        self.extra_uncertainties = {}
 
     def start_workers(self, pool: WorkerPool) -> None:
         """Spawn one worker per payload in ``pool``, each at the initial knobs."""
@@ -322,15 +343,14 @@ class LMFitter:
 
     def _interrupted_knobs(self, interrupt: FitInterrupted) -> dict[str, float]:
         """The knobs at the best point of an interrupted fit."""
-        return interrupt.problem.knobs(interrupt.best)
+        return self._split(interrupt.best)
 
-    def _extra_result(self) -> dict[str, float]:
-        """Fitted parameters that are not model knobs."""
-        return {}
-
-    def _extra_uncertainties(self) -> dict[str, float]:
-        """1-sigma uncertainties of :meth:`_extra_result`."""
-        return {}
+    def _split(self, params: np.ndarray) -> dict[str, float]:
+        """The knobs of ``params``; the rest goes to :attr:`extra_result`."""
+        knob_names = self.machine.knob_names
+        values = params.tolist()
+        self.extra_result = dict(zip(self.extra_names, values[len(knob_names) :], strict=True))
+        return dict(zip(knob_names, values[: len(knob_names)], strict=True))
 
     def _worker_config(self, measured_bpms: list[str]) -> WorkerConfig:
         """Full-ring worker config; BPMs without a measurement are bad, so twiss does not observe them."""
@@ -347,48 +367,92 @@ class LMFitter:
             python_logfile=self.machine.output_config.python_logfile,
         )
 
+    def _param_names(self) -> list[str]:
+        """The model knobs, then the extra parameters."""
+        return list(self.machine.knob_names) + self.extra_names
+
+    def _initial(self, names: list[str]) -> np.ndarray:
+        """The starting value of each of ``names``."""
+        return np.array([float(self.machine.initial_knobs.get(name, 0.0)) for name in names])
+
+    def _widths(self) -> np.ndarray:
+        """The zero-centred prior width of each parameter (0 = free)."""
+        return np.concatenate([self.knob_sigma, self.extra_widths])
+
+    def _constraints(self, names: list[str]) -> list:
+        """Priors on the parameters ``names`` beyond their widths."""
+        return []
+
+    def _problem(self, channels, names: list[str], priors: Priors) -> _KnobProblem:
+        """The objective over ``names``, evaluated by the workers behind ``channels``."""
+        return _KnobProblem(
+            names,
+            lambda knobs, **kwargs: self._evaluate_workers(channels, knobs, **kwargs),
+            priors,
+            self.history,
+            loss_only_trials=self._loss_only_trials(),
+            n_knobs=len(self.machine.knob_names),
+        )
+
+    def _loss_only_trials(self) -> bool:
+        """Whether this fit's trial points are evaluated with the loss alone."""
+        return self.loss_only_trials and not self.machine.accelerator.optimise_energy
+
+    @contextmanager
+    def joint_objective(self) -> Iterator[FitObjective]:
+        """This fit's part of a joint fit (:class:`~accelmo.joint.JointFitter`), workers running."""
+        names = self._param_names()
+        pool = WorkerPool(max_busy=self.runtime.worker_limit)
+        try:
+            self.start_workers(pool)
+            yield FitObjective(
+                self._problem(pool.channels, names, Priors([], len(names))),
+                names,
+                self._initial(names),
+                self._widths(),
+                self._constraints(names),
+            )
+        finally:
+            pool.stop()
+
     def _solve(self, channels, run_log) -> tuple[dict[str, float], np.ndarray | None]:
-        """Levenberg-Marquardt solve over the shared knobs; returns the best knobs and the posterior normal matrix there.
+        """Levenberg-Marquardt solve over every parameter; returns the best knobs and the posterior normal matrix there.
 
         The closed twiss is close to linear in the knob strengths over the range
         a fit explores, so a curvature-preconditioned step converges in a few
         iterations and, unlike plain gradient descent, resolves the weakly
         conditioned directions made identifiable by the multi-delta measurements.
         """
-        knob_names = list(self.machine.knob_names)
-        initial = np.array(
-            [float(self.machine.initial_knobs[name]) for name in knob_names], dtype=float
+        names = self._param_names()
+        initial = self._initial(names)
+        priors = Priors(
+            [ridge_prior("knob", self._widths()), *self._constraints(names)], len(names)
         )
-        problem = _KnobProblem(
-            knob_names,
-            lambda knobs, **kwargs: self._evaluate_workers(channels, knobs, **kwargs),
-            Priors(
-                [ridge_prior("knob", self.knob_sigma), *self._knob_constraints(knob_names)],
-                len(knob_names),
-            ),
-            self.history,
-            loss_only_trials=self.loss_only_trials and not self.machine.accelerator.optimise_energy,
-        )
-        self.begin_dashboard_fit(knob_names, initial)
+        problem = self._problem(channels, names, priors)
+        self.begin_dashboard_fit(names, initial)
         optimiser, self.diagnostics = run_levenberg_marquardt(
             initial,
             problem,
             self.lm_config,
             run_log=run_log,
-            param_names=knob_names,
+            param_names=names,
             dashboard=self.dashboard,
         )
+        knobs = self._split(optimiser.best.value)
         # Half the chi² Hessian (prior included) at the best point is the posterior inverse covariance.
         hessian = optimiser.best_hessian
-        return problem.knobs(optimiser.best.value), None if hessian is None else 0.5 * hessian
+        if hessian is None:
+            return knobs, None
+        normal = 0.5 * hessian
+        if self.extra_names and self.machine.output_config.include_uncertainty:
+            joint = covariance(normal)
+            joint = 0.5 * (joint + joint.T)
+            self.posterior_covariance = pd.DataFrame(joint, names, names)
+            sigma = standard_deviations(joint)[len(knobs) :]
+            self.extra_uncertainties = dict(zip(self.extra_names, sigma.tolist(), strict=True))
+        return knobs, normal
 
-    def _knob_constraints(self, param_names: list[str]) -> list:
-        """Priors on the knobs beyond their widths."""
-        return []
-
-    def begin_dashboard_fit(
-        self, param_names: list[str], initial: np.ndarray, gain_names: list[str] | None = None
-    ) -> None:
+    def begin_dashboard_fit(self, param_names: list[str], initial: np.ndarray) -> None:
         """Start the dashboard's fit stage for parameters ``param_names`` starting at ``initial``."""
         self.dashboard.begin_fit(
             max_epochs=self.lm_config.max_iterations,
@@ -396,8 +460,8 @@ class LMFitter:
             n_params=len(param_names),
             start_knobs=dict(zip(param_names, initial.tolist(), strict=True)),
             knob_sigmas=dict(zip(self.machine.knob_names, self.knob_sigma, strict=True)),
-            gain_names=gain_names or [],
-            roll_names=roll_names(gain_names or []),
+            gain_names=self.extra_names,
+            roll_names=roll_names(self.extra_names),
             loss_is_total=True,
             unit="iter",
             rate_name="λ",

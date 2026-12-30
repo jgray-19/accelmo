@@ -19,8 +19,7 @@ Two families of fit are provided:
      - :class:`~accelmo.tracking.fitter.TrackingFitter`
    * - Closed orbit
      - Closed orbit and phase advance, at one or more machine states
-     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`,
-       :class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter`
+     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`
    * - Closed twiss
      - Closed orbit, phase advance, beta and dispersion
      - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` with

@@ -12,8 +12,8 @@ There are two fitting engines, built the same way:
 - **Tracking** (``tracking``): ``TrackingFitter``, given a ``TrackingPlan``, fits
   turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.optimisation``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
-- **POCO** (``poco``): ``ClosedOrbitFitter`` and ``CalibratedClosedOrbitFitter`` fit
-  closed-orbit and closed-twiss series with
+- **POCO** (``poco``): ``ClosedOrbitFitter`` fits closed-orbit and closed-twiss series,
+  with BPM and corrector gains if asked, with
   Levenberg-Marquardt (``fitting.lm_loop``).
 
 Both compose a :class:`~accelmo.fitting.setup.MachineSetup`: the MAD-NG model and its BPMs,

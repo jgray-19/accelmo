@@ -13,7 +13,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Changed
 - `start_bpms` takes one start solve per point: an accepted point applies it, trials are compared with the loss there, and the gradient includes it. A fit does not report convergence while the start step is significant (`docs/start_chain_rule.md`).
 - `LMProblem.on_accept` may replace `point.loss`, and `LevenbergMarquardtOptimiser` gains `rebase` and takes `pending` (`LMPoint.pending`); `JointFitter` passes accepted points to its members' `on_accept`.
-- BPM offset priors have a width per plane: `CalibratedClosedOrbitFitter(sigma_bpm_offset={"x": ..., "y": ...})` (replaces `bpm_offset_planes`) and `TrackingParameters.bpm_offset_sigma`.
+- `CalibratedClosedOrbitFitter` is gone: `ClosedOrbitFitter` fits BPM gains with `sigma_bpm` and corrector gains with `sigma_corrector` (both off by default; `sigma_corrector` replaces `fit_corrector_gains`), and `calibration_result` is `FitResult.extra`. Gains and knobs are solved in one dense Levenberg-Marquardt system, so damping now acts on the BPM gains too and `posterior_normal` covers every parameter.
+- A closed-orbit worker leaves its normal matrix in shared memory instead of sending it through the pipe, and simple Gaussian priors are added without forming their Jacobian.
+- BPM offset priors have a width per plane: `ClosedOrbitFitter(sigma_bpm_offset={"x": ..., "y": ...})` (replaces `bpm_offset_planes`) and `TrackingParameters.bpm_offset_sigma`.
 - The natural-tune prior of multi-turn fits takes about 1 s per evaluation instead of 80 s for 1200 LHC knobs: `RingTunes` joins second-order maps of ring sectors. Same tunes and derivatives.
 - The natural-tune prior also covers bend, quadrupole offset (`.dk0l`, `.dx`, `.dy`) knobs and uses the momentum of the file closest to 0.
 - A fitted `pt` in closed-orbit fits has an exact derivative (no forward difference) and needs orbit observables only.

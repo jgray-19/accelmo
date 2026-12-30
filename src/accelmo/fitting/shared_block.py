@@ -2,8 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from multiprocessing import resource_tracker, shared_memory
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+#: Summing matrices is memory-bound; more threads than this gain little.
+SUM_THREADS = 16
 
 
 class SharedBlock:
@@ -43,3 +55,36 @@ class SharedBlock:
         self._memory.close()
         if self._owner:
             self._memory.unlink()
+
+
+@dataclass(frozen=True)
+class SharedMatrix:
+    """A ``size`` x ``size`` float matrix left in its sender's block: what a reply carries for it."""
+
+    name: str
+    size: int
+
+
+def add_shared(matrices: Sequence[SharedMatrix], total: np.ndarray) -> None:
+    """Add the matrices, in order, to ``total``; no sender may have written its block since replying."""
+    blocks, views = [], []
+    threads = min(SUM_THREADS, len(os.sched_getaffinity(0)))
+    bounds = np.linspace(0, len(total), 4 * threads + 1, dtype=int)
+
+    def add_rows(start: int, stop: int) -> None:
+        for view in views:
+            total[start:stop] += view[start:stop]
+
+    try:
+        for matrix in matrices:
+            blocks.append(SharedBlock.attach(matrix.name))
+            count = matrix.size * matrix.size
+            views.append(
+                np.frombuffer(blocks[-1].buf, np.float64, count).reshape(matrix.size, matrix.size)
+            )
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(add_rows, bounds[:-1], bounds[1:]))
+    finally:
+        views.clear()
+        for block in blocks:
+            block.close()

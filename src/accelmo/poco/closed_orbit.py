@@ -1,17 +1,25 @@
-"""Closed-orbit fitter: LOCO-style machine-state comparisons and measured closed twiss."""
+"""Closed-orbit fitter: LOCO-style machine-state comparisons and measured closed twiss, with BPM and corrector calibration."""
 
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from accelmo.config import WorkerRuntime
-from accelmo.fitting.priors import knob_mean_prior
+from accelmo.fitting.bpm_readout import ReadoutLayout, readout_sigmas
+from accelmo.fitting.priors import (
+    ZERO_MEAN_SIGMA,
+    knob_mean_prior,
+    mean_prior,
+    readout_mean_priors,
+)
 from accelmo.fitting.protocol import Evaluate, LossReply, ReferenceReply, distribute
 from accelmo.machine.machine_state import resolve_machine_state
+from accelmo.poco.calibration import CalibrationSpec
 from accelmo.poco.fitter import (
     DEFAULT_OBSERVABLES,
     MEASUREMENT_COLUMNS,
@@ -41,6 +49,11 @@ if TYPE_CHECKING:
     from accelmo.machine.accelerators import Accelerator
 
 LOGGER = logging.getLogger(__name__)
+
+ZERO_MEAN_GAIN_WARNING = (
+    "zero_mean_gain_planes %s: a prior holds the mean BPM gain of these planes at 0, a convention: the BPM and corrector "
+    "gains of a plane share a scale the data cannot fix, so that plane's corrector gains absorb it."
+)
 
 
 @dataclass(frozen=True)
@@ -138,6 +151,26 @@ class ClosedOrbitFitter(LMFitter):
     ``zero_mean_knob_pattern`` (regex, full match on the knob name) holds the mean error over the
     magnets of the matching knobs at 0: a fitted common ``pt`` shift is degenerate with the mean
     bend kick.
+
+    With ``sigma_bpm`` the BPM readout ``M = diag(1 + b_x, 1 + b_y) R(θ)`` is fitted too, and with
+    ``sigma_corrector`` a gain ``(1 + g)`` on every ``<kick_prefix><corrector>`` kick a series' own ``machine_state``
+    sets (its change from the fitter's ``machine_state`` is worked out internally; a series may set any number, none
+    included). ``sigma_bpm`` / ``sigma_corrector`` are Gaussian priors that also fix the ``b``/``g`` scale degeneracy.
+    ``sigma_bpm_roll`` (rad) also fits one roll per BPM (MAD tilt convention, :mod:`accelmo.fitting.bpm_readout`);
+    rolls need ``x`` and ``y`` observables in every series. ``sigma_bpm_offset`` (plane -> Gaussian prior width, orbit
+    units) also fits one BPM offset per BPM in each of its planes; it acts on absolute orbit planes only, as it cancels
+    in an orbit difference. The gains are in the result's ``extra``. Calibration needs every series to observe the same
+    BPMs and solves each series' own reference.
+
+    Without ``sigma_corrector`` no kick is scaled: the mode for absolute orbits, where every corrector's standing kick
+    is part of the orbit and only the correctors some series sets could be given a gain. ``corrector_gain_pattern``
+    (regex, full match on the upper-case corrector name) gives a gain only to the correctors it matches; the others'
+    kicks are taken as exact. ``zero_mean_gain_pattern`` holds the mean gain of the fitted correctors it matches at 0,
+    removing the common scale those correctors share with the BPM gains (it goes to the BPMs).
+    ``zero_mean_gain_planes`` holds the mean BPM gain of each named plane at 0 instead (the scale goes to that plane's
+    correctors) and logs a warning at every fit. ``zero_mean_roll`` holds the mean BPM roll at 0. Zero means are priors
+    of width :data:`~accelmo.fitting.priors.ZERO_MEAN_SIGMA` (knobs:
+    :data:`~accelmo.fitting.priors.KNOB_MEAN_SIGMA`, weighted by magnets).
     """
 
     worker_class = ClosedOrbitWorker
@@ -163,7 +196,28 @@ class ClosedOrbitFitter(LMFitter):
         b2_errors: Path | None = None,
         debug: bool = False,
         zero_mean_knob_pattern: str | None = None,
+        *,
+        sigma_bpm: float | None = None,
+        sigma_bpm_roll: float | None = None,
+        sigma_bpm_offset: Mapping[str, float] | None = None,
+        sigma_corrector: float | None = None,
+        kick_prefix: str = "k_",
+        corrector_gain_pattern: str | None = None,
+        zero_mean_gain_pattern: str | None = None,
+        zero_mean_gain_planes: tuple[str, ...] = (),
+        zero_mean_roll: bool = False,
     ) -> None:
+        calibration_options = (
+            sigma_bpm_roll,
+            sigma_bpm_offset,
+            sigma_corrector,
+            corrector_gain_pattern,
+            zero_mean_gain_pattern,
+            zero_mean_gain_planes,
+            zero_mean_roll,
+        )
+        if sigma_bpm is None and any(calibration_options):
+            raise ValueError("Calibration options need the BPM gains: give sigma_bpm")
         if not series:
             raise ValueError("series must contain at least one closed-orbit series")
         observables = tuple(observables)
@@ -181,6 +235,17 @@ class ClosedOrbitFitter(LMFitter):
                 )
 
         self.zero_mean_knob_pattern = zero_mean_knob_pattern
+        self.sigma_bpm = sigma_bpm
+        self.sigma_bpm_roll = sigma_bpm_roll
+        self.sigma_bpm_offset = dict(sigma_bpm_offset or {})
+        self.sigma_corrector = sigma_corrector
+        self.kick_prefix = kick_prefix
+        self.corrector_gain_pattern = corrector_gain_pattern
+        self.zero_mean_gain_pattern = zero_mean_gain_pattern
+        self.zero_mean_gain_planes = tuple(zero_mean_gain_planes)
+        self.zero_mean_roll = bool(zero_mean_roll)
+        #: The calibration layout; ``None`` without ``sigma_bpm``.
+        self.calibration_spec: CalibrationSpec | None = None
         self.observable_names = observables
         self.series = tuple(series)
         self.shared_reference = shared_reference
@@ -210,17 +275,99 @@ class ClosedOrbitFitter(LMFitter):
             name in ORBIT_COORDS for item in self.series for name in item.observables or observables
         )
 
-    def _knob_constraints(self, param_names: list[str]) -> list:
-        """The zero-mean prior of the magnet knobs over ``param_names``, if asked for."""
-        if self.zero_mean_knob_pattern is None:
-            return []
-        members = self.machine.model.knob_plan.members
-        return [knob_mean_prior(self.zero_mean_knob_pattern, param_names, members)]
+    def _constraints(self, names: list[str]) -> list:
+        """The zero-mean priors over ``names``: corrector gains, magnet knobs, BPM gains and rolls."""
+        priors = []
+        if self.zero_mean_gain_pattern is not None:
+            priors.append(self._zero_mean_correctors(names))
+        if self.zero_mean_knob_pattern is not None:
+            members = self.machine.model.knob_plan.members
+            priors.append(knob_mean_prior(self.zero_mean_knob_pattern, names, members))
+        if self.zero_mean_gain_planes:
+            LOGGER.warning(ZERO_MEAN_GAIN_WARNING, self.zero_mean_gain_planes)
+        priors += readout_mean_priors(
+            names, self.zero_mean_gain_planes, ZERO_MEAN_SIGMA, roll=self.zero_mean_roll
+        )
+        return priors
+
+    def _zero_mean_correctors(self, names: list[str]):
+        """The prior holding the mean gain of the correctors matching ``zero_mean_gain_pattern`` at 0."""
+        start = len(self.machine.knob_names)
+        group = np.array(
+            [
+                start + i
+                for i, corrector in enumerate(self.calibration_spec.correctors)
+                if re.fullmatch(self.zero_mean_gain_pattern, corrector)
+            ],
+            dtype=int,
+        )
+        if not len(group):
+            raise ValueError(
+                f"zero_mean_gain_pattern {self.zero_mean_gain_pattern!r} matches no fitted corrector"
+            )
+        return mean_prior("corrector gain mean", group, len(names), ZERO_MEAN_SIGMA)
+
+    def _loss_only_trials(self) -> bool:
+        """As the base class, but a calibrated fit keeps loss-only trials with a fitted ``pt``."""
+        if self.calibration_spec is None:
+            return super()._loss_only_trials()
+        return self.loss_only_trials
+
+    def _calibrate(self, payloads) -> None:
+        """Tag every series with the global gain layout and add its parameters to the fit."""
+        bpms = tuple(payloads[0][1].bpm_names)
+        if any(tuple(data.bpm_names) != bpms for _, data in payloads):
+            raise ValueError("Calibration fits need every series to observe the same BPMs")
+        # Every kick a series' own state sets gets a gain; a series that sets none (an off-momentum orbit, say) has none.
+        correctors = ()
+        if self.sigma_corrector is not None:
+            kicks = (
+                name
+                for item in self.series
+                for name in resolve_machine_state(item.machine_state)
+                if name.startswith(self.kick_prefix)
+            )
+            correctors = tuple(
+                corrector
+                for corrector in dict.fromkeys(
+                    name[len(self.kick_prefix) :].upper() for name in kicks
+                )
+                if self.corrector_gain_pattern is None
+                or re.fullmatch(self.corrector_gain_pattern, corrector)
+            )
+        readout = ReadoutLayout(
+            bpms,
+            rolls=self.sigma_bpm_roll is not None,
+            offset_planes=tuple(self.sigma_bpm_offset),
+        )
+        self.calibration_spec = CalibrationSpec(readout, correctors, self.kick_prefix)
+        for _, data in payloads:
+            data.calibration = self.calibration_spec
+        self.extra_names = self.calibration_spec.names
+        self.extra_widths = np.concatenate(
+            [
+                np.full(len(correctors), self.sigma_corrector or 0.0),
+                readout_sigmas(
+                    readout.names, self.sigma_bpm, self.sigma_bpm_roll, self.sigma_bpm_offset
+                ),
+            ]
+        )
+        LOGGER.info(
+            "Calibration: %d BPMs x %d readout parameters, %d correctors",
+            len(bpms),
+            readout.per_bpm,
+            len(correctors),
+        )
 
     def _group_payloads(self, payloads):
-        """Spread the series over the workers and, if it pays, add the shared-reference worker."""
+        """Spread the series over the workers and, if it pays, add the shared-reference worker.
+
+        The gains act on each series' own reference too, so a calibrated fit has no shared one.
+        """
+        if self.sigma_bpm is not None:
+            self._calibrate(payloads)
         grouped = self._spread_payloads(payloads)
-        if self.shared_reference:
+        if self.shared_reference and self.sigma_bpm is None:
             grouped = self._add_reference_worker(payloads, grouped)
         return grouped
 

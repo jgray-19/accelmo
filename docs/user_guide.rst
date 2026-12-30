@@ -149,9 +149,9 @@ For closed-twiss fits (orbit, beta, phase, dispersion), use
 ``use_errors=False`` normalises every observable family equally. ``knob_sigmas`` adds a
 Gaussian prior.
 
-:class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter` also fits BPM gains
-(prior ``sigma_bpm``) and one gain per ``k_<corrector>`` kick in a ``machine_state``
-(prior ``sigma_corrector``). ``fit_corrector_gains=False`` fits BPM gains only.
+With ``sigma_bpm`` the fitter also fits BPM gains, and with ``sigma_corrector`` one gain
+per ``k_<corrector>`` kick in a ``machine_state``; both are Gaussian prior widths. The
+fitted gains are in ``result.extra``.
 
 Degeneracy analysis
 -------------------

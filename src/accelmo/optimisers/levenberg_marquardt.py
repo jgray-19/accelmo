@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import lsq_linear
 from threadpoolctl import threadpool_limits
 
 from accelmo.optimisers.base import BestTracker
+
+logger = logging.getLogger(__name__)
 
 # More threads make the dense solve spike next to live worker processes
 SOLVE_BLAS_THREADS = 8
@@ -256,21 +260,27 @@ class LevenbergMarquardtOptimiser:
         return np.select([step.active_mask < 0, step.active_mask > 0], [low, high], point)
 
     def solve_step(self, hessian: np.ndarray, grad: np.ndarray) -> np.ndarray:
-        """Solve ``(H + lambda diag(H)) step = -grad`` for the LM step."""
+        """Solve ``(H + lambda diag(H)) step = -grad``: by Cholesky, by LU if not positive definite."""
         damped = self._damped(hessian)
         with threadpool_limits(limits=SOLVE_BLAS_THREADS, user_api="blas"):
+            # The transpose of a symmetric C-ordered copy is Fortran-ordered: factored in place.
+            try:
+                return cho_solve(cho_factor(damped.T, overwrite_a=True), -grad)
+            except np.linalg.LinAlgError:
+                logger.warning("LM matrix is not positive definite; solving it with LU")
+            damped = self._damped(hessian)  # the failed factorisation overwrote it
             try:
                 return np.linalg.solve(damped, -grad)
             except np.linalg.LinAlgError:
                 return np.linalg.lstsq(damped, -grad, rcond=None)[0]
 
     def _damped(self, hessian: np.ndarray) -> np.ndarray:
-        """``H + lambda diag(H)``."""
-        damped = np.asarray(hessian, dtype=float)
+        """``H + lambda diag(H)``, as a new array."""
+        damped = np.array(hessian, dtype=float)
         if self.damping > 0.0:
             diag = np.abs(np.diag(damped))
             floor = 1e-12 * max(1.0, float(np.max(diag)))
-            damped = damped + np.diag(self.damping * np.maximum(diag, floor))
+            damped[np.diag_indices_from(damped)] += self.damping * np.maximum(diag, floor)
         return damped
 
     def state_dict(self) -> dict[str, Any]:
