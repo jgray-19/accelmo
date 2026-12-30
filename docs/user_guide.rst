@@ -119,8 +119,8 @@ taking the first ones in the order given. A setting with several files holds out
 and trains at least one; a setting with one file has no validation. ``data_fraction`` is
 applied to the training and the held-out turns. Kicker and multi-turn ACD fits have no validation.
 
-Closed-orbit and closed-twiss fits
-----------------------------------
+Closed-orbit fits
+-----------------
 
 :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` fits knobs to one or more
 :class:`~accelmo.poco.closed_orbit.ClosedOrbitSeries` with Levenberg-Marquardt
@@ -137,21 +137,42 @@ Closed-orbit and closed-twiss fits
     fitter's ``machine_state`` to the series' state and need a ``reference`` orbit
     (errors added in quadrature). Measured orbits are always passed in absolute.
 ``observables``
-    ``x``, ``y``, and the phase advances ``mu1``, ``mu2`` (set per series).
-    ``q1``, ``q2`` and the parts of f1001 and f1010 (``f1001r``, ``f1001i``) are fitted when asked for.
+    ``x`` and ``y``.
 
 Accepted iterations are stored in ``fitter.history``. ``fitter.close()`` shuts down MAD-NG.
 
-For closed-twiss fits (orbit, beta, phase, dispersion), use
-``series=closed_twiss_series(measurements, observables)``
-(:func:`~accelmo.poco.closed_orbit.closed_twiss_series`), where ``measurements`` maps
-``pt`` to a measured optics dataframe. Weights are the inverse measurement variances;
-``use_errors=False`` normalises every observable family equally. ``knob_sigmas`` adds a
-Gaussian prior.
+Weights are the inverse measurement variances; ``use_errors=False`` normalises every
+observable family equally. ``knob_sigmas`` adds a Gaussian prior.
 
 With ``sigma_bpm`` the fitter also fits BPM gains, and with ``sigma_corrector`` one gain
 per ``k_<corrector>`` kick in a ``machine_state``; both are Gaussian prior widths. The
 fitted gains are in ``result.extra``.
+
+Optics fits
+-----------
+
+:class:`~accelmo.optics.fitter.OpticsFitter` takes one measured-optics frame per ``pt``, from
+:func:`~accelmo.optics.data.load_omc3_optics` or
+:func:`~accelmo.optics.data.from_twiss` (a MAD-X or xsuite twiss table with one sigma per
+family fitted: beta relative, the rest absolute).
+
+.. code-block:: python
+
+   from accelmo.optics import OpticsFitter, from_twiss, load_omc3_optics
+
+   datasets = {0.0: load_omc3_optics("optics_0"), pt: load_omc3_optics("optics_p")}
+   datasets = {0.0: from_twiss(table, "madx", {"betx": 0.01, "mu1": 1e-3, "dx": 5e-3})}
+   fitter = OpticsFitter(accelerator, datasets, knob_sigmas=sigmas)
+   result = fitter.run()
+   fitter.close()
+
+By default ``mu1``, ``mu2``, ``betx``, ``bety``, ``dx`` and ``dy`` are fitted where the frame has
+them; ``observables`` adds ``alfx``, ``alfy``, ``dpx``, ``dpy``, ``q1``, ``q2`` and the parts of
+f1001 and f1010. A fitter has one ``machine_state``; join several, or a
+``ClosedOrbitFitter`` of measured orbits, with :class:`~accelmo.joint.JointFitter`.
+
+``orbit_sigma`` (off by default) holds the closed orbit at that of the initial model, bumps
+included, per ``pt``. It biases a fit whose errors move the true orbit (e.g. through bumps).
 
 Degeneracy analysis
 -------------------

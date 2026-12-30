@@ -39,7 +39,6 @@ def _open(backend: str, seq_psb: Path):
     engine = module.ClosedOrbitEngine(
         WorkerConfig(accelerator=accelerator, magnet_range="$start/$end"),
         knobs,
-        optics_names=[],
         orbit_coords=OBSERVABLES,
         worker_id=0,
         extra_knobs=gain_knobs,

@@ -277,19 +277,13 @@ class ClosedOrbitEngine:
         config: WorkerConfig,
         init_knobs: Mapping[str, float],
         *,
-        optics_names: Sequence[str],
         orbit_coords: Sequence[str],
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
-        observe: Sequence[str] = (),
         live_variables: Sequence[str] = (),
     ) -> None:
         del worker_id, logfile, live_variables  # expressions cost nothing when tracking
-        if observe:
-            raise NotImplementedError("xtrack backend: rows at BPMs only (observe)")
-        if optics_names:
-            raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
         self.model = _model(config, init_knobs)
         for configure in (
             self.model.line.configure_sextupole_model,
@@ -362,6 +356,13 @@ class ClosedOrbitEngine:
     def close(self) -> None:
         """Release the line."""
         self.model.close()
+
+
+class OpticsEngine:
+    """Not implemented for xtrack."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
 
 
 def open_model(

@@ -81,12 +81,10 @@ def _engine(accelerator: PSB, kind: str):
     config = WorkerConfig(
         accelerator=accelerator, magnet_range=MAGNET_RANGE, machine_state=CORRECTOR_STATE
     )
-    engine = backend.ClosedOrbitEngine(
+    engine = backend.OpticsEngine(
         config,
         dict.fromkeys(names, 0.0),
         optics_names=list(OBSERVABLES[kind]),
-        orbit_coords=[],
-        worker_id=0,
         observe=(END_MARKER,) if kind == "tune" else (),
     )
     engine.set_pt(0.0)

@@ -1,7 +1,7 @@
 """Fitted models against measured optics: BPM-to-BPM phase advance and beta beating, with propagated uncertainties.
 
 A fit gives knob values and 1-sigma knob uncertainties. One parametric closed twiss
-(:class:`accelmo.backend.protocol.ClosedOrbitEngine`) gives the optics at every BPM and its
+(:class:`accelmo.backend.protocol.OpticsEngine`) gives the optics at every BPM and its
 derivative with respect to every knob, so an observable and its uncertainty follow from
 ``sigma^2 = J C J^T`` with ``C`` the knob covariance (diagonal when only per-knob sigmas are
 known, the full matrix when one is given).
@@ -182,14 +182,7 @@ def solve_closed_twiss(
         machine_state=dict(model.machine_state),
         b2_errors=model.b2_errors,
     )
-    engine = backend.ClosedOrbitEngine(
-        config,
-        values,
-        optics_names=list(observables),
-        orbit_coords=[],
-        worker_id=0,
-        observe=observe,
-    )
+    engine = backend.OpticsEngine(config, values, optics_names=list(observables), observe=observe)
     try:
         engine.set_pt(0.0)
         engine.set_knobs(values)

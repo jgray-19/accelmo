@@ -1,4 +1,4 @@
-"""Closed-orbit worker: absolute or reference-subtracted orbit series, and absolute closed-twiss series.
+"""Closed-orbit worker: absolute or reference-subtracted orbit series.
 
 With a :class:`~accelmo.poco.calibration.CalibrationSpec` on its series the worker fits ``M_bpm model(q, kicks *
 (1 + g_corrector))`` to the measured orbit changes (``M`` the BPM readout). Every calibrated corrector that is on (a
@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from accelmo.backend.protocol import END_MARKER
 from accelmo.fitting.protocol import GradReply, LossReply, ReferenceReply
 from accelmo.fitting.shared_block import SharedBlock, SharedMatrix
 from accelmo.fitting.shared_reference import ReferencePublisher, ReferenceReader
@@ -30,10 +29,8 @@ from accelmo.poco.calibration import (
     observed_planes,
     readout_at,
 )
-from accelmo.poco.workers.closed_twiss import (
-    OBSERVABLE_KINDS,
+from accelmo.poco.workers.orbit_residuals import (
     ORBIT_COORDS,
-    TUNE_PHASE,
     Observable,
     align_observables,
     weighted_chi2,
@@ -49,7 +46,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 CLOSED_ORBIT_OBSERVABLES = ("x", "y")
 _NO_MESSAGE = object()  # no reference message received yet in this iteration
-SUPPORTED_OBSERVABLES = tuple(OBSERVABLE_KINDS)
+SUPPORTED_OBSERVABLES = ORBIT_COORDS
 
 
 @dataclass
@@ -103,27 +100,27 @@ class SeriesState:
     #: 1 for an orbit plane fitted relative to the reference state, 0 for an absolute one.
     subtract: np.ndarray
     #: Model BPM order the alignments below were made for.
-    twiss_bpm_order: list[str] | None = None
+    model_bpm_order: list[str] | None = None
     #: Per measurement: ``(observables, targets, weights)`` in model BPM order.
     alignment: list[tuple[list[Observable], Any, Any]] | None = None
 
     def aligned(self) -> tuple[list[str], list[tuple[list[Observable], Any, Any]]]:
         """The model BPM order and per-measurement ``(observables, targets, weights)``."""
-        if self.twiss_bpm_order is None or self.alignment is None:
+        if self.model_bpm_order is None or self.alignment is None:
             raise RuntimeError(f"Series {self.index} is not aligned to the model BPMs yet")
-        return self.twiss_bpm_order, self.alignment
+        return self.model_bpm_order, self.alignment
 
-    def align(self, twiss_names: list[str], worker_id: int) -> None:
+    def align(self, model_names: list[str], worker_id: int) -> None:
         """Align every measurement's targets and weights to the model BPM order."""
         alignment = []
         for measurement in self.data.measurements:
             alignment.append(
                 align_observables(
-                    measurement.observables, self.measured_index, twiss_names, worker_id=worker_id
+                    measurement.observables, self.measured_index, model_names, worker_id=worker_id
                 )
             )
         self.alignment = alignment
-        self.twiss_bpm_order = twiss_names
+        self.model_bpm_order = model_names
 
 
 def validate_series(data: ClosedOrbitSeriesData) -> None:
@@ -147,18 +144,6 @@ def validate_series(data: ClosedOrbitSeriesData) -> None:
                 "Every measurement in a closed-orbit series must use the same "
                 f"observable order, got {other} after {names}"
             )
-
-    # Optics are fitted as measured in one twiss, never as a delta against a reference
-    # state: such a series takes one measurement and only absolute orbit planes.
-    if any(name not in CLOSED_ORBIT_OBSERVABLES for name in names):
-        if len(data.measurements) != 1:
-            raise ValueError("A closed-twiss series takes exactly one measurement")
-        relative = [
-            n for n in names if n in CLOSED_ORBIT_OBSERVABLES and n not in data.absolute_planes
-        ]
-        if relative:
-            raise ValueError(f"A closed-twiss series fits orbit planes {relative} only as absolute")
-        return
 
     absolute = tuple(dict.fromkeys(data.absolute_planes))
     unknown = set(absolute) - set(names)
@@ -193,22 +178,17 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
     def _set_observables(self, observables: list[Observable], pt: float) -> None:
         """The observables the engine evaluates and the momentum it starts at."""
         self.observables = list(observables)
-        self.orbit_coords = [obs.name for obs in self.observables if obs.name in ORBIT_COORDS]
-        self.optics_names = [obs.name for obs in self.observables if obs.name not in ORBIT_COORDS]
-        #: A tune is read as the phase advance at the sequence end, one more row of the engine.
-        self.fits_tune = any(name in TUNE_PHASE for name in self.optics_names)
+        self.orbit_coords = [obs.name for obs in self.observables]
         self.pt = float(pt)
 
     def _make_engine(self, knobs: dict[str, float]):
         return self.backend.ClosedOrbitEngine(
             self.config,
             knobs,
-            optics_names=list(dict.fromkeys(TUNE_PHASE.get(n, n) for n in self.optics_names)),
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
             live_variables=self._live_variables(),
-            observe=(END_MARKER,) if self.fits_tune else (),
             # None keeps a fitted pt among the engine knobs; a list (calibration) takes it out
             extra_knobs=None
             if self.spec is None
@@ -259,8 +239,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         ``values`` is ``(n_observables, n_bpms)`` and ``jacobian`` ``(n_observables, n_bpms,
         n_knobs)``; ``None`` when the closed orbit is lost, so the optimiser backtracks.
         """
-        names = [obs.name for obs in observables]
-        solution = self.engine.solve([TUNE_PHASE.get(name, name) for name in names])
+        solution = self.engine.solve([obs.name for obs in observables])
         if solution is None:
             LOGGER.warning(
                 "Worker %s: closed orbit not found%s; flagging step for backtrack",
@@ -268,14 +247,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 context,
             )
             return None
-        if not self.fits_tune:
-            return solution.names, solution.values, solution.jacobian
-        values, jacobian = solution.values[:, :-1], solution.jacobian[:, :-1]
-        for row, name in enumerate(names):
-            if name in TUNE_PHASE:
-                values[row] = solution.values[row, -1]
-                jacobian[row] = solution.jacobian[row, -1]
-        return solution.names[:-1], values, jacobian
+        return solution.names, solution.values, solution.jacobian
 
     #: The block holding the normal matrix, created on first use and reused every iteration.
     _normal_block: SharedBlock | None = None
@@ -307,9 +279,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             if index == 0:
                 self._set_observables(first.observables, first.pt)
             names = [o.name for o in first.observables]
-            if [n for n in names if n in ORBIT_COORDS] + [
-                n for n in names if n not in ORBIT_COORDS
-            ] != (self.orbit_coords + self.optics_names):
+            if names != self.orbit_coords:
                 raise ValueError(
                     f"Every series in a worker needs the same observables, got {names}"
                 )
@@ -395,15 +365,15 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         solved = self._solve(series.observables, context=context)
         if solved is None:
             return None
-        twiss_names, values, jacobian = solved
-        if series.twiss_bpm_order != twiss_names:
-            series.align(twiss_names, self.worker_id)
+        model_names, values, jacobian = solved
+        if series.model_bpm_order != model_names:
+            series.align(model_names, self.worker_id)
         return values, jacobian
 
     def _orbit_plain(self, series: SeriesState, *, context: str = ""):
         """Closed-orbit values ``(n_observables, n_bpms)`` without knob derivatives; ``None`` if the orbit is lost.
 
-        The series must be orbit-only and already aligned by a full evaluation.
+        The series must already be aligned by a full evaluation.
         """
         solution = self.engine.solve([obs.name for obs in series.observables], jacobian=False)
         if solution is None:
@@ -413,7 +383,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 context,
             )
             return None
-        if solution.names != series.twiss_bpm_order:
+        if solution.names != series.model_bpm_order:
             raise RuntimeError("loss-only orbit BPM order differs from the aligned series")
         return solution.values
 
@@ -677,7 +647,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             for index, model in self._models(series, knob_updates, self._model_and_jacobian):
                 if model is None:
                     return None
-                part = weighted_least_squares(*model, *series.aligned()[1][index])
+                part = weighted_least_squares(*model, *series.aligned()[1][index][1:])
                 gradient += part[0]
                 loss += part[1]
                 normal_matrix += part[2]

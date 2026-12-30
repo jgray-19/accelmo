@@ -5,8 +5,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ## [Unreleased]
 
 ### Added
-- `accelmo.poco.load_omc3_optics` reads an omc3 results folder for a closed-twiss fit; `share_dispersion` shares one dispersion between momenta.
-- Closed-twiss fits of the tunes (`q1`, `q2`) and of the parts of f1001 and f1010; phase fits with BPMs read in one plane.
+- `accelmo.optics`: `OpticsFitter` fits magnet knobs to omc3 results (`load_omc3_optics`) or MAD-X/xsuite twiss tables (`from_twiss`) with MAD-NG's twiss, alone or in a `JointFitter`: phase, beta, alpha, dispersion, tunes and the parts of f1001 and f1010. `orbit_sigma` (off by default) holds the closed orbit at the initial model's; that biases a fit whose errors move the true orbit (e.g. through bumps). `share_dispersion` shares one dispersion between momenta.
 - `run_levenberg_marquardt` and `LevenbergMarquardtOptimiser` take `bounds`.
 - `ClosedOrbitFitter(zero_mean_knob_pattern=...)` and `TrackingParameters.zero_mean_knob_pattern` hold the mean error over the magnets of the matching knobs at 0.
 
@@ -18,12 +17,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - BPM offset priors have a width per plane: `ClosedOrbitFitter(sigma_bpm_offset={"x": ..., "y": ...})` (replaces `bpm_offset_planes`) and `TrackingParameters.bpm_offset_sigma`.
 - The natural-tune prior of multi-turn fits takes about 1 s per evaluation instead of 80 s for 1200 LHC knobs: `RingTunes` joins second-order maps of ring sectors. Same tunes and derivatives.
 - The natural-tune prior also covers bend, quadrupole offset (`.dk0l`, `.dx`, `.dy`) knobs and uses the momentum of the file closest to 0.
-- A fitted `pt` in closed-orbit fits has an exact derivative (no forward difference) and needs orbit observables only.
+- A fitted `pt` in closed-orbit fits has an exact derivative (no forward difference).
 - The zero-mean knob prior is weighted by magnets and near exact (`KNOB_MEAN_SIGMA`).
-- `ClosedOrbitEngine` takes `observe` (element names) instead of `observe_end`; `END_MARKER` is in `accelmo.backend.protocol`.
+- `closed_twiss_series` and the optics observables of `ClosedOrbitFitter` are gone: use `OpticsFitter`, jointly with `ClosedOrbitFitter` for measured orbits. `ClosedOrbitEngine` solves orbits only; the twiss solve is `OpticsEngine`. `END_MARKER` is in `accelmo.backend.protocol`.
 
 ### Fixed
-- Closed-twiss phase residuals are wrapped to the nearest turn: a close BPM pair measured on the other side of 0 gave a residual of 1.
+- Optics phase residuals are wrapped to the nearest turn: a close BPM pair measured on the other side of 0 gave a residual of 1.
 - A step of a multi-turn fit on which the closed orbit is lost is rejected; the natural-tune prior raised a `ValueError`.
 
 ## [0.0.5] - 2026-12-18

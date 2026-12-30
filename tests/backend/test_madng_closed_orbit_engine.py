@@ -34,7 +34,7 @@ def _engine(seq_psb: Path):
     knobs = dict.fromkeys(model.knob_names, 0.0)
     model.close()
     engine = get_backend("madng").ClosedOrbitEngine(
-        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0
+        config, knobs, orbit_coords=["x", "y"], worker_id=0
     )
     engine.set_pt(0.0)
     return engine, knobs
@@ -83,7 +83,7 @@ def test_pt_column_is_the_twiss_dispersion(seq_psb: Path) -> None:
     tws = model.run_twiss(deltap=accelerator.pt2dp(PT_OFFSET), observe=1)
     model.close()
     engine = get_backend("madng").ClosedOrbitEngine(
-        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0
+        config, knobs, orbit_coords=["x", "y"], worker_id=0
     )
     engine.set_pt(PT_OFFSET)
     solution = engine.solve(["x", "y"])

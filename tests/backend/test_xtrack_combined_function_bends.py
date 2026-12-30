@@ -154,7 +154,6 @@ def test_corrector_gain_jacobian_matches_madng(tmp_path: Path) -> None:
         engine = get_backend(backend).ClosedOrbitEngine(
             config,
             knobs,
-            optics_names=[],
             orbit_coords=["x", "y"],
             worker_id=0,
             extra_knobs=["gain_h", "gain_v"],
@@ -184,7 +183,6 @@ def test_machine_state_set_after_the_knobs_moves_the_optics(tmp_path: Path) -> N
         engine = get_backend(backend).ClosedOrbitEngine(
             config,
             knobs,
-            optics_names=[],
             orbit_coords=["x", "y"],
             worker_id=0,
             live_variables=["k_h", "kqf"],

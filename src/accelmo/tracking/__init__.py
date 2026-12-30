@@ -2,7 +2,7 @@
 
 :class:`TrackingFitter` takes a plan (:mod:`accelmo.tracking.plans`) saying what is tracked. It
 shares the machine setup, worker pool and results of :mod:`accelmo.fitting` with the closed-orbit
-and closed-twiss fitters of :mod:`accelmo.poco`.
+fitters of :mod:`accelmo.poco`.
 """
 
 from accelmo.tracking.config import (

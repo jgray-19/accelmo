@@ -1,4 +1,4 @@
-"""Levenberg-Marquardt base fitter of POCO and the measured-optics observables."""
+"""Levenberg-Marquardt base fitter of POCO and the measured-orbit observables."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from accelmo.fitting.uncertainty import (
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.fitting.worker_logging import with_worker_log
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
-from accelmo.poco.workers.closed_twiss import OBSERVABLE_KINDS, Observable, ObservableKind
+from accelmo.poco.workers.orbit_residuals import Observable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -48,74 +48,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-#: Measurement columns backing each fittable observable, as
-#: ``observable -> (value column, error column)`` in the measured
-#: optics frame.
-#:
-#: ``mu1``/``mu2`` are special: the measured frame carries the *cumulative* phase
-#: and its cumulative variance, which are differenced into per-interval advances
-#: (with the variance difference) by :func:`_advance_targets`.
-#:
-#: ``betx``/``bety``/``alfx``/``alfy`` are the physical-plane projections, never
-#: ``beta11``/``beta22``/``alfa11``/``alfa22`` (MAD-NG's generalised-mode
-#: columns, only meaningful with ``coupling=true`` -- see
-#: ``mad_scripts/closed_orbit``). Phase advance has no such projected name in
-#: MAD-NG (confirmed against its own optical-function name list: only
-#: ``mu``/``dmu`` with a mode-index suffix exist, no ``mux``/``muy``), so
-#: ``mu1``/``mu2`` remain mode-indexed on both sides here.
-MEASUREMENT_COLUMNS: dict[str, tuple[str, str]] = {
-    "x": ("X", "ERRX"),
-    "y": ("Y", "ERRY"),
-    "betx": ("BETX", "ERRBETX"),
-    "bety": ("BETY", "ERRBETY"),
-    "alfx": ("ALFX", "ERRALFX"),
-    "alfy": ("ALFY", "ERRALFY"),
-    "dx": ("DX", "ERRDX"),
-    "dy": ("DY", "ERRDY"),
-    "dpx": ("DPX", "ERRDPX"),
-    "dpy": ("DPY", "ERRDPY"),
-    # ``MUX``/``MUY`` are what ``build_twiss_from_measurements`` names the
-    # cumulative phase it accumulates from the measured adjacent advances, paired
-    # with the cumulative ``mu1_var``/``mu2_var``. Both are differenced back into
-    # per-interval advances by :func:`_advance_targets`.
-    "mu1": ("MUX", "mu1_var"),
-    "mu2": ("MUY", "mu2_var"),
-    # One value for the ring, repeated on every row.
-    "q1": ("Q1", "ERRQ1"),
-    "q2": ("Q2", "ERRQ2"),
-    # Real and imaginary part of the coupling resonance driving terms.
-    "f1001r": ("F1001R", "ERRF1001R"),
-    "f1001i": ("F1001I", "ERRF1001I"),
-    "f1010r": ("F1010R", "ERRF1010R"),
-    "f1010i": ("F1010I", "ERRF1010I"),
-}
-
-#: Observables fitted when the caller does not choose: everything the closed
-#: twiss and an omc3 optics measurement independently have in common, except the
-#: tune and the coupling, which a caller asks for. All of
-#: them are fitted by default: each family constrains a different combination of
-#: the knobs, and inverse-variance weighting gives a noisy family little weight.
-#: Narrow this only to isolate an effect, as the tests do.
-#:
-#: ``dpx``/``dpy`` are the one exclusion, and it is required for correctness:
-#: omc3 does not measure them independently but *derives* them from
-#: ``DX``/``DY`` through the model transfer matrix, so including them counts one
-#: measurement twice. In the vertical it is worse than redundant - the derivation
-#: assumes no vertical dispersion source exists anywhere, which is exactly the
-#: hypothesis a ``Dy`` fit is testing. They remain available for callers whose
-#: dispersion errors come from somewhere else.
-DEFAULT_OBSERVABLES: tuple[str, ...] = (
-    "x",
-    "y",
-    "betx",
-    "bety",
-    "alfx",
-    "alfy",
-    "mu1",
-    "mu2",
-    "dx",
-    "dy",
-)
+#: Measurement columns of each orbit observable, ``observable -> (value column, error column)``.
+MEASUREMENT_COLUMNS: dict[str, tuple[str, str]] = {"x": ("X", "ERRX"), "y": ("Y", "ERRY")}
 
 
 class _KnobProblem(LMProblem):
@@ -170,7 +104,7 @@ class _KnobProblem(LMProblem):
 
 
 class LMFitter:
-    """Shared lifecycle and Levenberg-Marquardt solve of the full-ring closed-orbit/closed-twiss fitters.
+    """Shared lifecycle and Levenberg-Marquardt solve of the full-ring closed-orbit fitters.
 
     Subclasses set ``worker_class`` and build :attr:`worker_payloads`, one
     ``(WorkerConfig, data)`` per worker, in their own ``__init__``.
@@ -418,7 +352,7 @@ class LMFitter:
     def _solve(self, channels, run_log) -> tuple[dict[str, float], np.ndarray | None]:
         """Levenberg-Marquardt solve over every parameter; returns the best knobs and the posterior normal matrix there.
 
-        The closed twiss is close to linear in the knob strengths over the range
+        The closed orbit is close to linear in the knob strengths over the range
         a fit explores, so a curvature-preconditioned step converges in a few
         iterations and, unlike plain gradient descent, resolves the weakly
         conditioned directions made identifiable by the multi-delta measurements.
@@ -475,7 +409,7 @@ class LMFitter:
 
 
 def load_measurement(measurement: pd.DataFrame, observables: tuple[str, ...]) -> pd.DataFrame:
-    """Validate a measured optics set (DataFrame indexed by BPM name) for the fit.
+    """Validate a measured orbit (DataFrame indexed by BPM name) for the fit.
 
     Args:
         measurement: DataFrame carrying the columns listed in :data:`MEASUREMENT_COLUMNS`.
@@ -505,24 +439,6 @@ def load_measurement(measurement: pd.DataFrame, observables: tuple[str, ...]) ->
     return measurement
 
 
-def _advance_targets(
-    measurement: pd.DataFrame, bpms: list[str], value_column: str, var_column: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per-interval phase advance, its variance and the interval ends from a cumulative measurement.
-
-    ``build_twiss_from_measurements`` accumulates the measured adjacent advances
-    into a cumulative phase (and a cumulative variance), so differencing
-    consecutive BPMs recovers exactly the independent advances that were measured
-    - and their independent variances. The modulo keeps the result in ``[0, 1)``
-    to match the wrapped model advance. A BPM without a phase in this plane ends no
-    interval: the interval runs on to the next one that has it.
-    """
-    phase = measurement.loc[bpms, value_column].to_numpy(dtype=float)
-    cumulative_var = measurement.loc[bpms, var_column].to_numpy(dtype=float)
-    ends = np.flatnonzero(np.isfinite(phase))
-    return np.mod(np.diff(phase[ends]), 1.0), np.diff(cumulative_var[ends]), ends
-
-
 def measured_bpms(all_bpms: list[str], measurement: pd.DataFrame, label: str) -> list[str]:
     """The model BPMs that have a measurement, in model order; at least two."""
     bpms = [bpm for bpm in all_bpms if bpm in measurement.index]
@@ -546,17 +462,8 @@ def build_observable(
 ) -> Observable:
     """Extract one observable's targets and variances from a measurement frame."""
     value_column, err_column = MEASUREMENT_COLUMNS[name]
-    kind, ends = OBSERVABLE_KINDS[name], None
-
-    if kind is ObservableKind.ADVANCE:
-        # The phase "error" column is already a cumulative *variance*, so
-        # differencing gives the per-interval variance directly.
-        targets, variances, ends = _advance_targets(measurement, bpms, value_column, err_column)
-    else:
-        rows = bpms[:1] if kind is ObservableKind.TUNE else bpms
-        targets = measurement.loc[rows, value_column].to_numpy(dtype=float)
-        errors = measurement.loc[rows, err_column].to_numpy(dtype=float)
-        variances = errors**2
+    targets = measurement.loc[bpms, value_column].to_numpy(dtype=float)
+    variances = measurement.loc[bpms, err_column].to_numpy(dtype=float) ** 2
 
     usable = np.isfinite(variances) & (variances > 0)
     if use_errors and not np.any(usable):
@@ -576,7 +483,7 @@ def build_observable(
     if not use_errors:
         # Weight each family by the inverse of its own mean square target. Without
         # this an unweighted fit would be dominated by whichever family happens to
-        # carry the largest numbers (beta in metres against orbit in millimetres),
+        # carry the largest numbers,
         # which is a units artefact rather than a statement about information.
         # Safe only because *no* family carries real variances in this branch.
         scale = float(np.mean(targets[np.isfinite(targets)] ** 2)) if targets.size else 1.0
@@ -592,4 +499,4 @@ def build_observable(
             usable.size,
         )
 
-    return Observable(name=name, targets=targets, variances=variances, ends=ends)
+    return Observable(name=name, targets=targets, variances=variances)

@@ -18,12 +18,11 @@ Two families of fit are provided:
      - Turn-by-turn BPM data tracked through the model
      - :class:`~accelmo.tracking.fitter.TrackingFitter`
    * - Closed orbit
-     - Closed orbit and phase advance, at one or more machine states
+     - Closed orbits, at one or more machine states
      - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`
-   * - Closed twiss
-     - Closed orbit, phase advance, beta and dispersion
-     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` with
-       :func:`~accelmo.poco.closed_orbit.closed_twiss_series`
+   * - Optics
+     - Measured phase advance, beta, dispersion, tunes and coupling
+     - :class:`~accelmo.optics.fitter.OpticsFitter`
 
 All fitters return a :class:`~accelmo.fitting.results.FitResult`.
 

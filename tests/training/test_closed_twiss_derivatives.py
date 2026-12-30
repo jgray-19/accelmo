@@ -9,7 +9,12 @@ import pytest
 
 from accelmo.backend.madng import MadInterface
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, PYTHON_IN_MAD
+from accelmo.backend.madng.scripts import (
+    CLOSED_ORBIT_SCRIPT,
+    KNOBS,
+    OPTICS_SCRIPT,
+    PYTHON_IN_MAD,
+)
 from accelmo.machine.accelerators import PSB
 from tests.support.closed_twiss import (
     _fake_measurement,
@@ -48,10 +53,12 @@ def test_observables_are_consistent_with_an_independent_twiss(seq_psb: Path) -> 
     ]
     mad["optics_columns"] = columns
     mad["orbit_coords"] = []
+    mad["map_order"] = 2
+    mad["fit_pt"] = False
     mad.send(
         "\n".join(
             line
-            for line in CLOSED_ORBIT_SCRIPT.splitlines()
+            for line in OPTICS_SCRIPT.splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         )
     )
@@ -95,6 +102,8 @@ def _analytic_orbit_jacobian(
     mad["knob_names"] = knobs
     mad["optics_columns"] = []
     mad["orbit_coords"] = ["x", "y"]
+    mad["map_order"] = 1
+    mad["fit_pt"] = False
     mad["nbpms"] = len(iface.all_bpms)
     mad.send(KNOBS.read_text())
     mad.send(
@@ -175,7 +184,7 @@ def test_orbit_jacobian_matches_finite_differences(
             )
 
 
-def test_closed_twiss_worker_pins_the_method():
-    """The worker bypasses ``run_twiss`` and must pin the integrator itself."""
-    script = CLOSED_ORBIT_SCRIPT
+def test_closed_twiss_engine_pins_the_method():
+    """The engine bypasses ``run_twiss`` and must pin the integrator itself."""
+    script = OPTICS_SCRIPT
     assert "method   = orbit_method" in script

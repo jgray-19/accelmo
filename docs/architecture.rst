@@ -12,9 +12,13 @@ There are two fitting engines, built the same way:
 - **Tracking** (``tracking``): ``TrackingFitter``, given a ``TrackingPlan``, fits
   turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.optimisation``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
-- **POCO** (``poco``): ``ClosedOrbitFitter`` fits closed-orbit and closed-twiss series,
+- **POCO** (``poco``): ``ClosedOrbitFitter`` fits closed-orbit series,
   with BPM and corrector gains if asked, with
   Levenberg-Marquardt (``fitting.lm_loop``).
+
+Measured optics are fitted by ``OpticsFitter`` (``optics``): MAD-NG's own parametric ``twiss``
+in one process, the closed orbit optionally held where the initial model has it, the same
+Levenberg-Marquardt loop.
 
 Both compose a :class:`~accelmo.fitting.setup.MachineSetup`: the MAD-NG model and its BPMs,
 the knobs and their starting values and the output settings. Workers run with a
@@ -115,8 +119,10 @@ Imports only point down this list; the two engines never import each other
     off the validation files; ``tracking.optimisation`` holds the optimisation loop, learning-rate schedule,
     checkpointing and initial-condition hook; ``tracking.config`` the measurement, kicker
     and checkpoint settings.
+``accelmo.optics``
+    ``OpticsFitter`` and the loaders of omc3 folders and twiss tables. Imports neither engine.
 ``accelmo.poco``
-    The POCO engine: Levenberg-Marquardt fitters for closed-orbit and closed-twiss
+    The POCO engine: Levenberg-Marquardt fitters for closed-orbit
     data, priors, BPM-gain and corrector calibration, and their workers
     (``poco.workers``).
 ``accelmo.fitting``

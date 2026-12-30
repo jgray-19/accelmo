@@ -34,11 +34,13 @@ A backend is the module ``accelmo.backend.<name>.engines``
      - ``set_knobs``, ``load_particles``, ``set_pts``, ``set_start_coords``,
        ``set_turn_offset``, ``preflight``, ``track(batch, *, start_derivatives) -> TrackResult``,
        ``track_plain``, ``begin_second_order``, ``second_order``, ``close``
-   * - ``ClosedOrbitEngine(config, init_knobs, *, optics_names, orbit_coords, worker_id, logfile, extra_knobs=None)``
+   * - ``ClosedOrbitEngine(config, init_knobs, *, orbit_coords, worker_id, logfile, extra_knobs=None)``
      - ``knob_names``, ``fit_pt``, ``set_knobs``, ``get_vars``, ``set_vars``, ``set_pt``,
        ``set_warm_start``, ``solve(observables, *, jacobian=True) -> ClosedSolution | None``,
-       ``scale_globals``, ``close``. ``extra_knobs``, ``scale_globals`` and ``observe`` are
-       MAD-NG only
+       ``scale_globals``, ``close``. ``extra_knobs`` and ``scale_globals`` are MAD-NG only
+   * - ``OpticsEngine(config, init_knobs, *, optics_names, orbit_coords=(), logfile=None, extra_knobs=None, observe=())``
+     - Parametric closed ``twiss``: ``solve(observables) -> ClosedSolution | None`` and the
+       methods above. MAD-NG only
    * - ``SECOND_DERIVATIVES``
      - ``True`` when ``TrackingEngine.second_order`` exists: ``madng`` and ``mixed``
    * - ``closed_orbit_table(accelerator, magnet_strengths, pt, machine_state, columns)``
@@ -74,7 +76,7 @@ Adding a backend
    ``machine_state`` and ``b2_errors``, build the knobs from
    ``plan_knobs(accelerator, elements)`` (``accelmo.machine.knobs``) and select BPMs with
    ``lua_to_regex(accelerator.bpm_pattern)``.
-3. Write ``TrackingEngine``, ``ClosedOrbitEngine``, ``open_model``, ``closed_orbit_table``
+3. Write ``TrackingEngine``, ``ClosedOrbitEngine``, ``OpticsEngine``, ``open_model``, ``closed_orbit_table``
    and ``SECOND_DERIVATIVES`` as in `Backend interface`_. ``preflight`` tracks one particle
    and returns ``{"observed", "expected", "lost"}``. Unsupported features raise
    ``NotImplementedError`` in a constructor or method.

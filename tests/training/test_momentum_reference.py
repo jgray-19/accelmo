@@ -134,8 +134,11 @@ def _measurement(
     # Beta noise above is relative, so its declared error scales with beta.
     for column, key in (("BETX", "ERRBETX"), ("BETY", "ERRBETY")):
         measurement[key] = RESOLUTIONS[key] * measurement[column]
-    measurement["mu1_var"] = np.arange(len(measurement)) * PHASE_SIGMA**2
-    measurement["mu2_var"] = np.arange(len(measurement)) * PHASE_SIGMA**2
+    for plane in "XY":
+        advance = np.mod(np.diff(measurement[f"MU{plane}"].to_numpy()), 1.0)
+        measurement[f"PHASE{plane}"] = np.append(advance, np.nan)
+        measurement[f"ERRPHASE{plane}"] = PHASE_SIGMA
+        measurement[f"NAME2{plane}"] = [*measurement.index[1:], None]
     return measurement
 
 

@@ -15,7 +15,7 @@ Two engines
      - POCO (``accelmo.poco``)
    * - Measurement
      - Turn-by-turn BPM data: ``x``, ``px``, ``y``, ``py`` per turn
-     - Closed orbit, or closed twiss (orbit, beta, phase, dispersion), at one or more momenta
+     - Closed orbits at one or more momenta; measured optics with ``accelmo.optics``
    * - Model side
      - MAD-NG ``track`` from measured start coordinates, with the knobs as TPSA parameters
      - MAD-NG closed-orbit solve and parametric ``twiss`` with the knobs as TPSA parameters
@@ -148,16 +148,17 @@ Levenberg-Marquardt.
      - Fitted in addition to the knobs
    * - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`
      - :class:`~accelmo.poco.closed_orbit.ClosedOrbitSeries`: closed orbits (``x``, ``y``),
-       each with a ``pt`` and a ``machine_state``; a closed-twiss series
-       (:func:`~accelmo.poco.closed_orbit.closed_twiss_series`) adds beta, alpha, phase and
-       dispersion at one ``pt``, with absolute orbit planes
-     - Nothing; ``accelerator.optimise_energy`` fits ``pt`` (orbit observables only).
+       each with a ``pt`` and a ``machine_state``
+     - Nothing; ``accelerator.optimise_energy`` fits ``pt``.
        ``zero_mean_knob_pattern`` holds the mean error over the magnets of the matching knobs
        at 0, which removes the degeneracy of ``pt`` with the mean dipole error
    * - The same fitter with ``sigma_bpm``
      - Closed orbits
      - BPM gains and, with ``sigma_corrector``, corrector kick gains, with those Gaussian
        priors. ``zero_mean_gain_planes`` holds the mean BPM gain of a plane at 0
+   * - :class:`~accelmo.optics.fitter.OpticsFitter`
+     - omc3 folders or twiss tables: phase, beta, alpha, dispersion, tunes and coupling per ``pt``
+     - Nothing; ``orbit_sigma`` optionally holds the closed orbit at the initial model's
        and ``zero_mean_roll`` the mean BPM roll (priors of width ``ZERO_MEAN_SIGMA``; the gain
        planes log a warning at every fit)
 

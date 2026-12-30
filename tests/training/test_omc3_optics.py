@@ -1,4 +1,4 @@
-"""omc3 results folders as closed-twiss measurements, up to a fit of tunes and coupling."""
+"""omc3 results folders and twiss tables as optics measurements, up to a fit of tunes and coupling."""
 
 from __future__ import annotations
 
@@ -11,13 +11,8 @@ import tfs
 
 from accelmo.backend.madng import MadInterface
 from accelmo.machine.accelerators import PSB
-from accelmo.poco import load_omc3_optics, share_dispersion
-from accelmo.poco.fitter import build_observable
-from accelmo.poco.workers.closed_twiss import (
-    Observable,
-    align_observables,
-    weighted_least_squares,
-)
+from accelmo.optics import from_twiss, load_omc3_optics, share_dispersion
+from accelmo.optics.fitter import _block
 from tests.support.closed_twiss import _fitted, _knob_names
 
 if TYPE_CHECKING:
@@ -80,42 +75,73 @@ def test_lost_bpm_and_reversed_ring(seq_psb: Path, tmp_path: Path) -> None:
     lost = twiss.index[4]
     _write_omc3(tmp_path / "omc3", twiss, {"X": lost})
     frame = load_omc3_optics(tmp_path / "omc3", error_floor={"F1001R": RDT_ERROR})
-    assert np.isnan(frame.loc[lost, ["MUX", "BETX", "mu1_var"]].astype(float)).all()
-    assert np.isfinite(frame.loc[lost, ["MUY", "BETY", "mu2_var"]].astype(float)).all()
+    assert np.isnan(frame.loc[lost, ["PHASEX", "BETX", "ERRPHASEX"]].astype(float)).all()
+    assert np.isfinite(frame.loc[lost, ["PHASEY", "BETY", "ERRPHASEY"]].astype(float)).all()
     assert (frame["ERRF1001R"] == RDT_ERROR).all()
     assert (frame["ERRF1001I"] == 0).all()
 
-    observable = build_observable("mu1", frame, list(twiss.index), use_errors=True, pt=0.0)
-    kept = twiss.index[observable.ends]
-    assert lost not in kept
-    assert len(kept) == len(twiss) - 1
+    position = {name: i for i, name in enumerate([*twiss.index, "$end"])}
+    block = _block("mu1", frame, position, 0.0)
+    start, stop = twiss.index[block.start], twiss.index[block.at]
+    assert lost not in start and lost not in stop
+    assert len(start) == len(twiss) - 2  # omc3's closing step is dropped
+    mu = twiss["mu1"]
     np.testing.assert_allclose(
-        (observable.targets - np.diff(twiss.loc[kept, "mu1"]) + 0.5) % 1, 0.5, atol=1e-12
+        (block.target - (mu[stop].to_numpy() - mu[start].to_numpy()) + 0.5) % 1, 0.5, atol=1e-12
     )
-    np.testing.assert_allclose(observable.variances, PHASE_ERROR**2, rtol=1e-9)
+    np.testing.assert_allclose(block.weight, 1 / PHASE_ERROR, rtol=1e-9)
 
     backwards = load_omc3_optics(tmp_path / "omc3", reverse=True)
-    names = [n for n in reversed(twiss.index) if n != lost]
     forward = load_omc3_optics(tmp_path / "omc3")
-    np.testing.assert_allclose(
-        np.diff(backwards.loc[names, "MUX"]) % 1,
-        -np.diff(forward.loc[names, "MUX"]) % 1,
-        atol=1e-12,
-    )
+    pairs = forward.dropna(subset="PHASEX")
+    flipped = backwards.loc[pairs["NAME2X"]]
+    assert list(flipped["NAME2X"]) == list(pairs.index)
+    np.testing.assert_array_equal(flipped["PHASEX"], pairs["PHASEX"])
+    names = [n for n in twiss.index if n != lost]
     for name, sign in {"ALFX": -1, "BETX": 1, "F1001R": 1, "F1001I": -1}.items():
         np.testing.assert_array_equal(backwards.loc[names, name], sign * forward.loc[names, name])
 
 
 def test_advance_of_a_close_pair_may_be_measured_below_zero() -> None:
     """Model +2e-4 turns, measured -1e-4 (written as 0.9999): the residual is 3e-4, not 1."""
-    mu, jacobian = np.array([0.3, 0.3002]), np.array([[1.0], [2.0]])
-    measured = Observable("mu1", np.array([0.9999]), np.array([1e-8]), np.array([0, 1]))
-    observables, targets, weights = align_observables(
-        [measured], {"A": 0, "B": 1}, ["A", "B"], worker_id=0
+    frame = pd.DataFrame(
+        {"PHASEX": [0.9999], "ERRPHASEX": [1e-4], "NAME2X": ["B"]}, index=pd.Index(["A"])
     )
-    grad, chi2, _ = weighted_least_squares(mu[None], jacobian[None], observables, targets, weights)
-    assert chi2 == pytest.approx((3e-4 / 1e-4) ** 2, rel=1e-6)
-    assert grad[0] == pytest.approx(2 * 3e-4 / 1e-8, rel=1e-6)
+    block = _block("mu1", frame, {"A": 0, "B": 1, "$end": 2}, 0.0)
+    residual, jacobian = block.residual(
+        np.array([0.3, 0.3002, 4.2]), np.array([[1.0], [2.0], [5.0]]), 2
+    )
+    assert residual[0] == pytest.approx(3.0, rel=1e-6)
+    assert jacobian[0, 0] == pytest.approx(1.0 / 1e-4, rel=1e-12)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("code", ["madx", "xsuite"])
+def test_twiss_table_is_in_mad_conventions(code: str, reverse: bool) -> None:
+    """Phase advances along the model's order, the tunes, relative beta errors and d/dpt."""
+    beta0 = 0.5
+    mu = np.array([0.1, 0.7, 1.9])
+    sign = -1.0 if reverse else 1.0
+    order = slice(None, None, -1) if reverse else slice(None)
+    table = pd.DataFrame(
+        {
+            "name": ["a", "b", "c"][order],
+            "betx": np.array([2.0, 4.0, 8.0])[order],
+            "mux": (mu if not reverse else 2.0 - mu[::-1]),
+            "dx": sign * np.array([1.0, 2.0, 3.0])[order] * (beta0 if code == "xsuite" else 1.0),
+        }
+    )
+    table.attrs = {"q1" if code == "madx" else "qx": 4.17}
+    sigmas = {"mu1": 1e-3, "q1": 1e-4, "betx": 0.01, "dx": 5e-3}
+    frame = from_twiss(table, code, sigmas, beta0=beta0, reverse=reverse)
+
+    assert frame.attrs["observables"] == tuple(sigmas)
+    assert list(frame.loc[["A", "B"], "NAME2X"]) == ["B", "C"]
+    np.testing.assert_allclose(frame.loc[["A", "B"], "PHASEX"], [0.6, 0.2], atol=1e-12)
+    np.testing.assert_allclose(frame.loc[["A", "B", "C"], "BETX"], [2.0, 4.0, 8.0])
+    np.testing.assert_allclose(frame.loc[["A", "B", "C"], "ERRBETX"], [0.02, 0.04, 0.08])
+    np.testing.assert_allclose(frame.loc[["A", "B", "C"], "DX"], [1.0, 2.0, 3.0])
+    np.testing.assert_allclose(frame["Q1"], 0.17, atol=1e-12)
 
 
 def test_shared_dispersion_weighs_as_one_measurement() -> None:

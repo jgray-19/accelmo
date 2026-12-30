@@ -11,8 +11,8 @@ Two families of fit are provided:
 | Fit | Data | Entry points |
 |---|---|---|
 | Tracking | Turn-by-turn BPM data, tracked through the model | `TrackingFitter` with a tracking plan |
-| Closed orbit | Closed orbit and phase advance, at one or more machine states | `ClosedOrbitFitter` |
-| Closed twiss | Closed orbit, phase advance, beta and dispersion | `ClosedOrbitFitter` with `closed_twiss_series` |
+| Closed orbit | Closed orbits, at one or more machine states | `ClosedOrbitFitter` |
+| Optics | Measured phase advance, beta, dispersion, tunes and coupling | `OpticsFitter` |
 
 Supported machines: LHC, PSB, SPS and FCC.
 

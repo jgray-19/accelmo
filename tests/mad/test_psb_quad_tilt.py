@@ -133,9 +133,7 @@ def test_tilt_jacobian_at_zero_matches_finite_difference(seq_psb: Path) -> None:
     model = backend.open_model(accelerator, magnet_range="$start/$end")
     knobs = dict.fromkeys(model.knob_names, 0.0)
     model.close()
-    engine = backend.ClosedOrbitEngine(
-        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0
-    )
+    engine = backend.ClosedOrbitEngine(config, knobs, orbit_coords=["x", "y"], worker_id=0)
     engine.set_pt(0.0)
     try:
         engine.set_warm_start("base")

@@ -20,6 +20,7 @@ from pymadng_utils.mad.ac_kickers import (
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_ORBIT_SCRIPT,
+    OPTICS_SCRIPT,
     OPTIMISE_FOR_TRACKING,
     PARTICLE_MAPS,
     PYTHON_IN_MAD,
@@ -31,7 +32,7 @@ from accelmo.backend.madng.scripts import (
     TRACKING_OBSERVABLES,
 )
 from accelmo.backend.madng.session import MadInterface
-from accelmo.backend.protocol import ClosedSolution, SecondOrderBlocks, TrackResult
+from accelmo.backend.protocol import END_MARKER, ClosedSolution, SecondOrderBlocks, TrackResult
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -314,44 +315,40 @@ def _knob_monomial(index: int, n_knobs: int) -> str:
     return "0" * index + "1" + "0" * (n_knobs - index - 1)
 
 
-class ClosedOrbitEngine:
-    """Parametric closed orbit (``cofind`` + one ``track``) or closed twiss in MAD-NG.
+class _RingEngine:
+    """A MAD-NG process holding the closed ring with its knobs as parameters of ``x0map``.
 
-    Optical functions and their knob derivatives come from twiss's ``trkopt`` columns; the
-    orbit coordinates from the saved map (``mad_scripts/closed_orbit``). With ``extra_knobs``
-    (calibration fits) those zero-valued knobs follow the magnet knobs and ``pt`` is never fitted.
+    With ``extra_knobs`` those zero-valued knobs follow the magnet knobs and ``pt`` is never fitted.
     """
+
+    #: Order of the parametric map and the script solving it.
+    MAP_ORDER: int
+    SCRIPT: str
 
     def __init__(
         self,
         config: WorkerConfig,
         init_knobs: Mapping[str, float],
-        *,
-        optics_names: Sequence[str],
-        orbit_coords: Sequence[str],
-        worker_id: int,
-        logfile: Path | None = None,
-        extra_knobs: Sequence[str] | None = None,
-        observe: Sequence[str] = (),
-        live_variables: Sequence[str] = (),
+        logfile: Path | None,
+        observe: Sequence[str],
     ) -> None:
-        del worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile)
         raise_jit_limits(self.session.mad)
-        mad = self.session.mad
         for name in observe:
             self.session.observe_element(name, unobserve_first=False)
-        self.optics_names = list(optics_names)
-        #: MAD-NG function and part (``.real`` or ``.imag``) of each optics name.
-        self._parts = [_complex_part(name) for name in self.optics_names]
-        functions = list(dict.fromkeys(function for function, _ in self._parts))
-        self.orbit_coords = list(orbit_coords)
-        #: ``pt`` is fitted (as a common shift of every measurement's momentum) when MAD created it as a knob.
-        self.fit_pt = "pt" in self.session.knob_names
-        if self.fit_pt and optics_names:
-            raise ValueError(
-                "A fitted pt needs orbit observables only: optics have no pt derivative"
-            )
+        #: Knobs are plain numbers (after a plain solve) until the next full solve.
+        self._plain = False
+
+    def _install(
+        self,
+        config: WorkerConfig,
+        extra_knobs: Sequence[str] | None,
+        live_variables: Sequence[str],
+        columns: Sequence[str],
+        orbit_coords: Sequence[str],
+    ) -> None:
+        """Make the knobs TPSA parameters and load :attr:`SCRIPT`."""
+        mad = self.session.mad
         if extra_knobs is not None:
             if extra_knobs:
                 mad.send("\n".join(f"loaded_sequence['{knob}'] = 0" for knob in extra_knobs))
@@ -359,22 +356,14 @@ class ClosedOrbitEngine:
         #: Parametric knobs in Jacobian column order (magnet knobs, then extra knobs).
         self.knob_names = self.session.fitted_knobs_without_pt()
         self.n_knobs = len(self.knob_names)
-        #: ``trkopt`` columns of each function: its value, then its knob derivatives.
-        self._columns = {
-            f: [f"{f}_", *(f"{f}_{_knob_monomial(i, self.n_knobs)}" for i in range(self.n_knobs))]
-            for f in functions
-        }
-        mad["optics_columns"] = [column for columns in self._columns.values() for column in columns]
-        mad["orbit_coords"] = self.orbit_coords
+        mad["optics_columns"] = list(columns)
+        mad["orbit_coords"] = list(orbit_coords)
+        mad["map_order"] = self.MAP_ORDER
         mad["fit_pt"] = self.fit_pt
-        mad.send(CLOSED_ORBIT_SCRIPT)
+        mad.send(self.SCRIPT)
         mad["orbit_method"] = config.accelerator.CLOSED_ORBIT_METHOD
         make_sequence_static(mad, live_variables)
         self._live = frozenset(live_variables)
-        self._solver = "compute_closed_twiss()" if self.optics_names else "compute_closed_orbit()"
-        #: Knobs are plain numbers (after a ``jacobian=False`` solve) until the next full solve.
-        self._plain = False
-        self._names: list[str] | None = None
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_knobs`."""
@@ -414,58 +403,6 @@ class ClosedOrbitEngine:
             return False
         return bool(found)
 
-    def _set_plain(self, *, plain: bool) -> None:
-        """Switch the knobs between plain numbers and TPSA parameters (one MAD call per switch)."""
-        if plain != self._plain:
-            self.session.mad.send("knobs_to_plain()" if plain else "knobs_to_param()")
-            self._plain = plain
-
-    def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
-        """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
-        if not jacobian:
-            return self._solve_plain(observables)
-        self._set_plain(plain=False)
-        if not self._found(self._solver, "closed-orbit solve"):
-            return None
-        mad = self.session.mad
-        n_knobs = self.n_knobs
-        if not self.optics_names:
-            names, values, jac = read_orbit_only(mad, len(self.orbit_coords), n_knobs, self.fit_pt)
-            rows = dict(zip(self.orbit_coords, zip(values, jac, strict=True), strict=True))
-        else:
-            optics_columns = [column for columns in self._columns.values() for column in columns]
-            frame = mad.closed_tbl.to_df(columns=["name", *self.orbit_coords, *optics_columns])
-            names = list(frame["name"])
-            n_bpms = len(names)
-            tables = {f: frame[columns].to_numpy() for f, columns in self._columns.items()}
-            rows = {}
-            for name, (function, part) in zip(self.optics_names, self._parts, strict=True):
-                table = getattr(tables[function], part).astype(float)
-                rows[name] = (table[:, 0], table[:, 1:])
-            if self.orbit_coords:
-                mad.send("send_orbit_jacobian()")
-                for coord in self.orbit_coords:
-                    jac = np.asarray(mad.recv(), dtype=float).reshape(n_bpms, n_knobs)
-                    rows[coord] = (frame[coord].to_numpy(dtype=float), jac)
-        self._names = names
-        return ClosedSolution(
-            names,
-            np.array([rows[name][0] for name in observables]),
-            np.array([rows[name][1] for name in observables]),
-        )
-
-    def _solve_plain(self, observables: Sequence[str]) -> ClosedSolution | None:
-        if self.optics_names:
-            raise NotImplementedError("loss-only evaluation supports orbit observables only")
-        if self._names is None:
-            raise RuntimeError("loss-only orbit needs the BPM order from a prior full solve")
-        self._set_plain(plain=True)
-        if not self._found("compute_orbit_plain()", "loss-only orbit"):
-            return None
-        mad = self.session.mad
-        rows = {coord: np.asarray(mad.recv(), dtype=float).ravel() for coord in self.orbit_coords}
-        return ClosedSolution(self._names, np.array([rows[name] for name in observables]), None)
-
     def close(self) -> None:
         """Close the MAD-NG process."""
         self.session.silence()
@@ -480,6 +417,135 @@ class ClosedOrbitEngine:
         mad["scale_knobs"] = [knob for _, _, _, knob in scaled]
         mad.send(SCALE_GLOBALS.read_text())
         mad.send(np.array([[kick, gain] for _, kick, gain, _ in scaled], dtype=np.float64))
+
+
+class ClosedOrbitEngine(_RingEngine):
+    """Parametric closed orbit in MAD-NG: ``cofind`` and one parametric ``track``."""
+
+    MAP_ORDER = 1
+    SCRIPT = CLOSED_ORBIT_SCRIPT
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        *,
+        orbit_coords: Sequence[str],
+        worker_id: int,
+        logfile: Path | None = None,
+        extra_knobs: Sequence[str] | None = None,
+        live_variables: Sequence[str] = (),
+    ) -> None:
+        del worker_id
+        super().__init__(config, init_knobs, logfile, ())
+        self.orbit_coords = list(orbit_coords)
+        #: ``pt`` is fitted (as a common shift of every measurement's momentum) when MAD created it as a knob.
+        self.fit_pt = "pt" in self.session.knob_names
+        self._install(config, extra_knobs, live_variables, (), self.orbit_coords)
+        self._names: list[str] | None = None
+
+    def _set_plain(self, *, plain: bool) -> None:
+        """Switch the knobs between plain numbers and TPSA parameters (one MAD call per switch)."""
+        if plain != self._plain:
+            self.session.mad.send("knobs_to_plain()" if plain else "knobs_to_param()")
+            self._plain = plain
+
+    def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
+        """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
+        if not jacobian:
+            return self._solve_plain(observables)
+        self._set_plain(plain=False)
+        if not self._found("compute_closed_orbit()", "closed-orbit solve"):
+            return None
+        names, values, jac = read_orbit_only(
+            self.session.mad, len(self.orbit_coords), self.n_knobs, self.fit_pt
+        )
+        rows = dict(zip(self.orbit_coords, zip(values, jac, strict=True), strict=True))
+        self._names = names
+        return ClosedSolution(
+            names,
+            np.array([rows[name][0] for name in observables]),
+            np.array([rows[name][1] for name in observables]),
+        )
+
+    def _solve_plain(self, observables: Sequence[str]) -> ClosedSolution | None:
+        if self._names is None:
+            raise RuntimeError("loss-only orbit needs the BPM order from a prior full solve")
+        self._set_plain(plain=True)
+        if not self._found("compute_orbit_plain()", "loss-only orbit"):
+            return None
+        mad = self.session.mad
+        rows = {coord: np.asarray(mad.recv(), dtype=float).ravel() for coord in self.orbit_coords}
+        return ClosedSolution(self._names, np.array([rows[name] for name in observables]), None)
+
+
+class OpticsEngine(_RingEngine):
+    """MAD-NG's parametric closed ``twiss``: optics and closed orbit with their knob derivatives.
+
+    ``optics_names`` are MAD-NG optical functions (``f1001r``, ``f1001i``: the parts of a driving
+    term), read with their derivatives from twiss's ``trkopt`` columns. ``observe`` adds rows at
+    elements that are not BPMs; at the sequence end ``$end`` the phase advance is the tune.
+    """
+
+    MAP_ORDER = 2
+    SCRIPT = OPTICS_SCRIPT
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        *,
+        optics_names: Sequence[str],
+        orbit_coords: Sequence[str] = (),
+        logfile: Path | None = None,
+        extra_knobs: Sequence[str] | None = None,
+        observe: Sequence[str] = (),
+        live_variables: Sequence[str] = (),
+    ) -> None:
+        super().__init__(config, init_knobs, logfile, observe)
+        self.optics_names = list(optics_names)
+        #: MAD-NG function and part (``.real`` or ``.imag``) of each optics name.
+        self._parts = [_complex_part(name) for name in self.optics_names]
+        functions = list(dict.fromkeys(function for function, _ in self._parts))
+        self.orbit_coords = list(orbit_coords)
+        self.fit_pt = False
+        if "pt" in self.session.knob_names:
+            raise ValueError("Optics have no pt derivative: pt cannot be fitted")
+        n_knobs = len(extra_knobs or ()) + len(self.session.knob_names)
+        #: ``trkopt`` columns of each function: its value, then its knob derivatives.
+        self._columns = {
+            f: [f"{f}_", *(f"{f}_{_knob_monomial(i, n_knobs)}" for i in range(n_knobs))]
+            for f in functions
+        }
+        columns = [column for group in self._columns.values() for column in group]
+        self._install(config, extra_knobs, live_variables, columns, self.orbit_coords)
+
+    def solve(self, observables: Sequence[str]) -> ClosedSolution | None:
+        """``observables`` (optics and orbit coordinates) at every row; ``None`` if the orbit is lost."""
+        if not self._found("compute_closed_twiss()", "closed twiss"):
+            return None
+        mad = self.session.mad
+        columns = [column for group in self._columns.values() for column in group]
+        frame = mad.closed_tbl.to_df(columns=["name", *self.orbit_coords, *columns])
+        names = list(frame["name"])
+        tables = {f: frame[group].to_numpy() for f, group in self._columns.items()}
+        rows = {}
+        for name, (function, part) in zip(self.optics_names, self._parts, strict=True):
+            table = getattr(tables[function], part).astype(float)
+            rows[name] = (table[:, 0], table[:, 1:])
+        if self.orbit_coords:
+            mad.send("send_orbit_jacobian()")
+            # The orbit hook is not called at the sequence end: no orbit slopes there.
+            tracked = [i for i, name in enumerate(names) if name != END_MARKER]
+            for coord in self.orbit_coords:
+                jac = np.full((len(names), self.n_knobs), np.nan)
+                jac[tracked] = np.asarray(mad.recv(), dtype=float).reshape(-1, self.n_knobs)
+                rows[coord] = (frame[coord].to_numpy(dtype=float), jac)
+        return ClosedSolution(
+            names,
+            np.array([rows[name][0] for name in observables]),
+            np.array([rows[name][1] for name in observables]),
+        )
 
 
 def open_model(

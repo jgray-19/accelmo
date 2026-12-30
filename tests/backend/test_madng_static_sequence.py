@@ -39,7 +39,7 @@ def _orbit(seq: Path, state: dict[str, float], live: list[str], later: dict[str,
     knobs = dict.fromkeys(probe.knob_names, 0.0)
     probe.close()
     engine = get_backend("madng").ClosedOrbitEngine(
-        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0, live_variables=live
+        config, knobs, orbit_coords=["x", "y"], worker_id=0, live_variables=live
     )
     try:
         engine.set_pt(0.0)

@@ -34,7 +34,7 @@ def test_warm_solve_equals_cold_solve(seq_psb: Path) -> None:
         accelerator=accelerator, magnet_range="$start/$end", machine_state=CORRECTOR_STATE
     )
     engine = backend.ClosedOrbitEngine(
-        config, dict.fromkeys(names, 0.0), optics_names=[], orbit_coords=["x", "y"], worker_id=0
+        config, dict.fromkeys(names, 0.0), orbit_coords=["x", "y"], worker_id=0
     )
     engine.set_pt(0.0)
     rng = np.random.default_rng(8)

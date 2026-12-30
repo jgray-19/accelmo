@@ -1,49 +1,25 @@
--- Closed-orbit setup (first of the closed_orbit/ scripts).
+-- Closed-orbit setup (first of the closed_orbit/ scripts, shared with optics/closed_twiss.mad).
 --
--- Sets up a parametric *closed* twiss: the optimisation knobs become TPSA
--- parameters on the sequence, so twiss returns the periodic solution together
--- with the derivative of every optical function with respect to every knob.
+-- The optimisation knobs become TPSA parameters on the sequence, so the periodic
+-- solution comes with its derivative with respect to every knob. The closed orbit
+-- needs a first-order map (``compute_closed_orbit``: plain ``cofind`` and one
+-- parametric track); optical functions are first order in the phase space
+-- variables, so their knob derivatives need order 2.
 --
--- There is no seeded starting point. twiss runs cofind for the parametric closed
--- orbit and then normalises the parametric one-turn map, so the closed orbit,
--- beta, alpha, phase and dispersion at every BPM are the periodic solution of the
--- ring as a function of the knobs. Nothing is taken from the measurement except
--- the targets themselves.
---
--- The optical functions come from twiss's own ``trkopt``: each requested name is
--- added as an mtable column and filled with ``optfun(m, name, ..., mt, nf0)`` as
--- the map is tracked. That is strictly better than reading them back out of
--- a saved map afterwards - twiss shares one memoisation table per element (so the
--- beta/phase TPSA is built once, not once per knob), it references the phase to
--- the normal form at the origin, and the results arrive as plain columns instead
--- of one damap per BPM. Encoding the knob monomial in the requested name is what
--- turns each column into a derivative: ``beta11_`` is the value and
--- ``beta11_0..010..0`` is d(beta11)/d(knob i).
---
--- The closed orbit is the exception: ``x``/``y`` are not optical functions, so
--- their knob derivatives are recorded by an ``atexit`` hook (``save_orbit_jac``) as twiss
--- tracks, straight from each BPM's TPSA. No per-BPM maps are saved, which avoids copying
--- large damaps (many knobs, many BPMs).
---
--- When *only* orbit coordinates are observed (``optics_columns`` is empty) none of
--- that machinery is needed, and ``compute_closed_orbit`` replaces ``twiss``: a plain
--- ``cofind`` finds the closed orbit and ONE parametric pass gives its knob derivatives.
--- See ``compute_closed_orbit`` below.
---
--- Assumes the following globals are already defined (set by the worker):
---   loaded_sequence   : the sequence to compute the closed twiss of
+-- Assumes the following globals are already defined (set by the engine):
+--   loaded_sequence   : the sequence to solve
 --   knob_names        : ordered table of optimisation-knob variable names
 --   optics_columns    : ordered table of trkopt names (values then derivatives);
---                       empty when only orbit coordinates are observed
+--                       empty for the closed orbit
+--   map_order         : 1 for the closed orbit, 2 for optics
 --   orbit_coords      : ordered table of closed-orbit coordinates to report
 --   nbpms             : number of observed BPMs (sizes the orbit buffers)
 --   fit_pt            : also report d(orbit)/d(pt) (compute_closed_orbit)
 --
 -- After this script runs the worker drives it with, per iteration:
 --   loaded_sequence['<knob>']:set0(value)   -- update the knob constant part
---   compute_closed_twiss()                  -- returns success flag (optics observed)
---   compute_closed_orbit()                  -- same, when only orbits are observed
---   <read optics_columns via closed_tbl:to_df>
+--   compute_closed_orbit()                  -- returns success flag
+--   compute_closed_twiss()                  -- same for optics; read closed_tbl:to_df
 --   send_orbit_jacobian()                   -- one matrix per orbit coordinate
 
 local matrix, vector in MAD
@@ -58,22 +34,14 @@ num_knobs = #knob_names
 jac_cols = math.max(num_knobs, 1)
 
 -- Identity parametric map over the 6 phase-space coords + one parameter per knob.
---
--- With optical functions observed, mo=2 (not 1) is required: they are first order
--- in the phase space variables, so their knob derivatives are order-2 monomials
--- (one coordinate slot times one parameter slot). gphys asserts this directly,
--- e.g. nf_bet: "damap order is too low %d < %d" for maxord < 1 + mon:ord(). po=1
--- keeps the parameters first order, so no knob-knob cross terms are carried - the
--- Gauss-Newton Hessian only ever needs the first derivatives.
---
--- Orbit-only needs mo=1: d(orbit)/d(knob) is the pure-parameter monomial, which is
--- order 1, and the phase-space linearisation is order 1 as well.
-orbit_only = #optics_columns == 0
+-- With optical functions mo=2 is required (gphys asserts it, e.g. nf_bet: "damap
+-- order is too low"); po=1 keeps the parameters first order, so no knob-knob cross
+-- terms are carried: the Gauss-Newton Hessian only needs first derivatives.
 x0map = MAD.damap {
     nv = 6,
     np = num_knobs,
-    mo = orbit_only and 1 or 2,
-    to = orbit_only and 1 or 2, -- MAD-NG >= 1.2 defaults to=mo+po
+    mo = map_order,
+    to = map_order, -- MAD-NG >= 1.2 defaults to=mo+po
     po = 1,
     pn = knob_names,
 }

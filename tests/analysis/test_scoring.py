@@ -25,8 +25,8 @@ from accelmo.analysis.optics_comparison import (
 )
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
+from accelmo.optics import OpticsFitter
 from accelmo.optimisers.levenberg_marquardt import LevenbergMarquardtConfig
-from accelmo.poco import ClosedOrbitFitter, closed_twiss_series
 from tests.support.closed_twiss import DELTAS, _fake_measurement, _knob_names
 from tests.support.measured_optics import write_optics
 
@@ -149,10 +149,11 @@ def test_a_finished_fit_scores_itself(seq_psb: Path, tmp_path: Path) -> None:
     write_optics(optics, accelerator, FittedModel("truth", optics, {}, pd.Series(truth)))
     measurements = {d: _fake_measurement(seq_psb, truth, d, kwargs) for d in DELTAS}
 
-    fitter = ClosedOrbitFitter(
-        accelerator=accelerator,
+    fitter = OpticsFitter(
+        accelerator,
+        measurements,
+        observables=("betx", "bety", "mu1", "mu2"),
         sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=closed_twiss_series(measurements, ("betx", "bety", "mu1", "mu2")),
         lm_config=LevenbergMarquardtConfig(max_iterations=40),
         output_config=OutputConfig(
             write_run_log=False, measured_optics=optics, score_dir=tmp_path / "scores"

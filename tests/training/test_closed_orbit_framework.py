@@ -25,7 +25,7 @@ from accelmo.poco.workers.closed_orbit import (
     ClosedOrbitSeriesData,
     ClosedOrbitWorker,
 )
-from accelmo.poco.workers.closed_twiss import Observable
+from accelmo.poco.workers.orbit_residuals import Observable
 
 if TYPE_CHECKING:
     from pathlib import Path

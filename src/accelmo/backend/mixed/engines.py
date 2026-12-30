@@ -12,6 +12,7 @@ from accelmo.backend.madng import engines as madng
 from accelmo.backend.madng.engines import (
     SECOND_DERIVATIVES,
     ClosedOrbitEngine,
+    OpticsEngine,
     closed_orbit_table,
     open_model,
 )
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SECOND_DERIVATIVES",
     "ClosedOrbitEngine",
+    "OpticsEngine",
     "TrackingEngine",
     "closed_orbit_table",
     "open_model",

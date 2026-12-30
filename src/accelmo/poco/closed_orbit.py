@@ -1,4 +1,4 @@
-"""Closed-orbit fitter: LOCO-style machine-state comparisons and measured closed twiss, with BPM and corrector calibration."""
+"""Closed-orbit fitter: LOCO-style machine-state comparisons, with BPM and corrector calibration."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from accelmo.fitting.protocol import Evaluate, LossReply, ReferenceReply, distri
 from accelmo.machine.machine_state import resolve_machine_state
 from accelmo.poco.calibration import CalibrationSpec
 from accelmo.poco.fitter import (
-    DEFAULT_OBSERVABLES,
     MEASUREMENT_COLUMNS,
     LevenbergMarquardtConfig,
     LMFitter,
@@ -31,13 +30,11 @@ from accelmo.poco.fitter import (
 )
 from accelmo.poco.workers.closed_orbit import (
     CLOSED_ORBIT_OBSERVABLES,
-    SUPPORTED_OBSERVABLES,
     ClosedOrbitMeasurementData,
     ClosedOrbitSeriesData,
     ClosedOrbitWorker,
     validate_series,
 )
-from accelmo.poco.workers.closed_twiss import ORBIT_COORDS
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -114,26 +111,6 @@ class ClosedOrbitSeries:
     #: Planes fitted as absolute orbits; every other orbit plane is fitted as ``orbit - reference``.
     absolute_planes: tuple[str, ...] = ()
     label: str = ""
-    #: This series' own observables, overriding the fitter-wide default. A closed-twiss
-    #: series (optics, one measurement, absolute orbit planes) sets this.
-    observables: tuple[str, ...] = ()
-
-
-def closed_twiss_series(
-    measurements: Mapping[float, pd.DataFrame], observables: tuple[str, ...] = DEFAULT_OBSERVABLES
-) -> list[ClosedOrbitSeries]:
-    """One absolute closed-twiss series per measured momentum ``pt`` (key) and optics frame."""
-    observables = tuple(observables)
-    planes = tuple(name for name in observables if name in CLOSED_ORBIT_OBSERVABLES)
-    return [
-        ClosedOrbitSeries(
-            (ClosedOrbitMeasurement(frame, pt=float(pt)),),
-            absolute_planes=planes,
-            label=f"pt={float(pt):+.3e}",
-            observables=observables,
-        )
-        for pt, frame in measurements.items()
-    ]
 
 
 class ClosedOrbitFitter(LMFitter):
@@ -175,6 +152,7 @@ class ClosedOrbitFitter(LMFitter):
 
     worker_class = ClosedOrbitWorker
     supports_energy = True
+    loss_only_trials = True
     log_suffix = "closed_orbit_opt"
     fit_label = "Closed-orbit"
 
@@ -271,9 +249,6 @@ class ClosedOrbitFitter(LMFitter):
             debug=debug,
         )
         self.worker_payloads = self._create_series_payloads()
-        self.loss_only_trials = all(
-            name in ORBIT_COORDS for item in self.series for name in item.observables or observables
-        )
 
     def _constraints(self, names: list[str]) -> list:
         """The zero-mean priors over ``names``: corrector gains, magnet knobs, BPM gains and rolls."""
@@ -444,24 +419,15 @@ class ClosedOrbitFitter(LMFitter):
         payloads = []
         for item in self.series:
             label = item.label or "<unnamed>"
-            item_observables = item.observables or self.observable_names
-            unsupported = [name for name in item_observables if name not in SUPPORTED_OBSERVABLES]
-            if unsupported:
-                raise ValueError(
-                    f"Closed-orbit series {label!r} requested {unsupported}; "
-                    f"supported are {SUPPORTED_OBSERVABLES}"
-                )
             relative = tuple(
-                name
-                for name in item_observables
-                if name in CLOSED_ORBIT_OBSERVABLES and name not in item.absolute_planes
+                name for name in self.observable_names if name not in item.absolute_planes
             )
             frames = [
                 load_measurement(
                     difference_orbit(
                         measurement.orbit, measurement.reference, relative, item.label
                     ),
-                    item_observables,
+                    self.observable_names,
                 )
                 for measurement in item.measurements
             ]
@@ -477,7 +443,7 @@ class ClosedOrbitFitter(LMFitter):
                             build_observable(
                                 name, frame, bpms, self.use_errors, float(measurement.pt)
                             )
-                            for name in item_observables
+                            for name in self.observable_names
                         ],
                         pt=float(measurement.pt),
                         reference_pt=float(measurement.reference_pt),

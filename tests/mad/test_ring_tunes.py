@@ -162,14 +162,12 @@ def test_orbit_knobs_and_momentum_move_the_tunes(seq_psb: Path) -> None:
     knobs = list(iface.knob_names)
     iface.close()
     values = np.random.default_rng(2).normal(0.0, 1e-4, len(knobs))
-    engine = get_backend("madng").ClosedOrbitEngine(
+    engine = get_backend("madng").OpticsEngine(
         WorkerConfig(
             accelerator=accelerator, magnet_range=MAGNET_RANGE, machine_state=state, b2_errors=None
         ),
         dict(zip(knobs, values, strict=True)),
         optics_names=list(PHASE_OBSERVABLES),
-        orbit_coords=[],
-        worker_id=0,
         observe=(END_MARKER,),
     )
     try:

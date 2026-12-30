@@ -1,4 +1,4 @@
-"""The Levenberg-Marquardt iteration shared by every closed-orbit / closed-twiss fitter."""
+"""The Levenberg-Marquardt iteration shared by every closed-orbit and optics fitter."""
 
 from __future__ import annotations
 

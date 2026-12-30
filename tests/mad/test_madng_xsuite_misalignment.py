@@ -83,6 +83,8 @@ class MadngOrbit:
         ]
         mad["optics_columns"] = []  # orbit only, as the fitter does for x / y observables
         mad["orbit_coords"] = list(COORDS)
+        mad["map_order"] = 1
+        mad["fit_pt"] = False
         mad["nbpms"] = self.iface.nbpms
         mad.send(KNOBS.read_text())
         mad.send("\n".join(kept))

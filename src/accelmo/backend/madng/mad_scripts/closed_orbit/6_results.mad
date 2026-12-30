@@ -25,9 +25,3 @@ function compute_orbit_plain()
     local ok = pcall(compute_orbit_plain_core)
     if not ok then python:send(false, true) end
 end
-
--- Send d(orbit coordinate)/d(knob) as one (nbpm x nknob) matrix per coordinate, as recorded by ``save_orbit_jac`` during
--- the twiss track (no per-BPM maps are saved). The scalar orbit is already a plain twiss column.
-function send_orbit_jacobian()
-    for _, coord in ipairs(orbit_coords) do python:send(orbit_jac[coord], true) end
-end
