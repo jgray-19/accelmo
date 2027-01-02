@@ -24,8 +24,15 @@ LIMIT = 6
 
 
 @pytest.fixture
-def fitter(tmp_path: Path, seq_psb: Path, loaded_psb_interface: MadInterface) -> TrackingFitter:
+def fitter(
+    tmp_path: Path,
+    seq_psb: Path,
+    loaded_psb_interface: MadInterface,
+    monkeypatch: pytest.MonkeyPatch,
+) -> TrackingFitter:
     """An LM fit of one file with automatic batches and at most ``LIMIT`` workers."""
+    # Plan as on a host with enough cores, whatever runs the test.
+    monkeypatch.setattr("accelmo.config.machine_worker_limit", lambda: (LIMIT, "cpus"))
     return sextupole_fitter(
         tmp_path,
         seq_psb,

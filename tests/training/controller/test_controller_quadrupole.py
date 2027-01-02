@@ -41,6 +41,7 @@ LBFGS_SETTINGS = {
         "max_lr": 1.0,
         "min_lr": 1.0,
         "lbfgs_max_step_norm": 1e-5,
+        "max_epochs": 600,  # one full-batch step per epoch
     }
 }
 
@@ -146,7 +147,7 @@ def test_controller_quad_opt_simple_without_early_stopping_reaches_truth(
     rel_error, rel_improvement = relative_truth_errors(
         estimate, true_values, ctrl.machine.initial_knobs
     )
-    # measured 2026-11-12, 300 epochs: adam 8.2e-3, lbfgs 4.9e-5 (rel error = rel improvement)
-    limit = {"adam": 2e-2, "lbfgs": 2e-4}[optimiser_type]
+    # measured: adam 8.2e-3 (2026-11-12), lbfgs 2.6e-7 (2026-12-31, 4 and 8 cpus)
+    limit = {"adam": 2e-2, "lbfgs": 1e-5}[optimiser_type]
     assert rel_error < limit
     assert rel_improvement < limit
