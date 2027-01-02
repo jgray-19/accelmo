@@ -19,7 +19,7 @@ from pymadng_utils.mad.knob_mad_interface import KnobMadInterface
 
 from accelmo.machine.accelerators import LHC, Accelerator
 from accelmo.machine.knob_names import absolute_name_from_dk_knob, is_magnet_strength_name
-from accelmo.machine.knobs import Element, KnobPlan, plan_knobs
+from accelmo.machine.knobs import OFF_STRENGTHS, Element, KnobPlan, plan_knobs
 from accelmo.machine.machine_state import MachineState, resolve_machine_state
 
 from .machine_state import set_vars
@@ -379,7 +379,9 @@ class MadInterface(KnobMadInterface):
         """The elements of ``magnet_range`` that can carry a fit knob."""
         specs = self.accelerator.get_knob_specs()
         self.mad["table_kinds"] = sorted({spec.kind for spec in specs})
-        self.mad["table_nonzero"] = sorted({s.nonzero_attr for s in specs if s.nonzero_attr})
+        nonzero_attrs = sorted({s.nonzero_attr for s in specs if s.nonzero_attr})
+        self.mad["table_nonzero"] = nonzero_attrs
+        self.mad["table_off"] = [OFF_STRENGTHS.get(a, 0.0) for a in nonzero_attrs]
         self.mad.send(self._script(ELEMENT_TABLE))
         names, kinds, nonzero = self.mad.recv(), self.mad.recv(), self.mad.recv()
         return [
@@ -411,6 +413,7 @@ class MadInterface(KnobMadInterface):
             accelerator, self._list_elements() if accelerator.get_knob_specs() else []
         )
         self._install_knobs(plan)
+        self.knob_plan = plan
         self.knob_names = list(plan.knob_names)
         self.knob_name_set = set(self.knob_names)
         self.mad["knob_names"] = self.knob_names

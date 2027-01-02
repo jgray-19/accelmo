@@ -9,7 +9,7 @@ gradients, only the loss.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -21,6 +21,8 @@ from accelmo.fitting.protocol import (
     Ack,
     ClosureStates,
     LossReply,
+    NearReply,
+    NearStarts,
     SetKnobs,
     SetUncertaintyMode,
     StartBlocks,
@@ -31,6 +33,7 @@ from accelmo.fitting.protocol import (
 from accelmo.fitting.worker import AbstractWorker
 from accelmo.tracking.dispatch.setup import TrackingWorkerConfig
 from accelmo.tracking.normal_blocks import knob_block, start_blocks
+from accelmo.tracking.orbit_errors import orbit_sums
 from accelmo.tracking.readout import TrackingReadout
 from accelmo.tracking.worker_uncertainty import WorkerUncertainty
 
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
 
     from accelmo.backend.protocol import TrackingEngine
     from accelmo.config import TrackingDataConfig, TrackingParameters, WorkerRuntime
-    from accelmo.fitting.protocol import Command, Evaluate
+    from accelmo.fitting.protocol import Command, Evaluate, OrbitSums
 
 LOGGER = logging.getLogger(__name__)
 
@@ -112,14 +115,19 @@ def active_observables(kick_plane: str, include_momentum: bool) -> tuple[str, ..
     raise ValueError(f"Unsupported kick plane {kick_plane!r}")
 
 
-def _largest_divisor_at_most(value: int, limit: int) -> int:
-    """Return the largest positive divisor of ``value`` not exceeding ``limit``."""
-    if value <= 0:
-        return 0
-    for candidate in range(min(value, limit), 0, -1):
-        if value % candidate == 0:
-            return candidate
-    return 1
+def first_particles(result: TrackResult, count: int) -> TrackResult:
+    """``result`` without the repeated particles after its first ``count``.
+
+    A lost repeat is a lost real particle too, so the lost count is only capped.
+    """
+    kept = {"n_lost": min(result.n_lost, count), "n_total": count}
+    for field in fields(TrackResult):
+        value = getattr(result, field.name)
+        if isinstance(value, dict):
+            kept[field.name] = {k: v[:count] for k, v in value.items()}
+        elif isinstance(value, np.ndarray):
+            kept[field.name] = value[:count]
+    return replace(result, **kept)
 
 
 def join_particles(results: list[TrackResult]) -> TrackResult:
@@ -171,12 +179,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             self.config.kick_plane, self.tracking_data.optimise_momenta
         )
         n_init = len(data.init_coords)
-        if self.validation:
-            # Every batch has one fixed ``batch_size``, so a divisor batch count keeps
-            # every held-out turn.
-            num_batches = _largest_divisor_at_most(n_init, self.tracking_data.num_batches)
-        else:
-            num_batches = min(self.tracking_data.num_batches, n_init)
+        num_batches = min(self.tracking_data.num_batches, n_init)
         if num_batches <= 0:
             raise ValueError(f"Worker {self.worker_id}: No initial coordinates available")
         LOGGER.debug(
@@ -202,8 +205,15 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         # Flat copy kept in sync with the engine by per-epoch start-coordinate updates.
         self._init_coords_np = np.ascontiguousarray(init_coords, dtype=np.float64)
         self.init_coords = [batch.tolist() for batch in np.array_split(init_coords, num_batches)]
-        self.init_pts = [batch.tolist() for batch in np.array_split(data.init_pts, num_batches)]
-        self.batch_size = len(self.init_coords[0])
+        self.init_pts = np.asarray(data.init_pts)
+        # The engine tracks batches of one fixed size: short ones repeat their last particle, and
+        # the repeats are dropped from every result.
+        batch_rows = np.array_split(np.arange(n_init), num_batches)
+        self.batch_size = len(batch_rows[0])
+        #: Particle of every engine slot, batch after batch.
+        self.engine_rows = np.concatenate(
+            [np.pad(rows, (0, self.batch_size - len(rows)), mode="edge") for rows in batch_rows]
+        )
         self.num_batches = num_batches
         self.turn_offsets = data.start_turn_offsets[:n_init].tolist()
         # Reading ids carry the file index in their high 32 bits; a worker holds one file.
@@ -235,16 +245,18 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
                 if self.num_batches != 1:
                     raise ValueError(f"Worker {self.worker_id}: several windows need num_batches=1")
                 self.windows = self.turn_offsets
-        coords, pts = self.init_coords, self.init_pts
-        if self.windows:
-            coords, pts = [[c] for c in coords[0]], [[p] for p in pts[0]]
+        particles = 1 if self.windows else self.batch_size
+        coords, pts = (
+            values[self.engine_rows].reshape(-1, particles, *values.shape[1:]).tolist()
+            for values in (self._init_coords_np, self.init_pts)
+        )
         self.engine_batches = len(coords)
         plan = TrackRequest(
             geometry=self.config.geometry,
             observables=self.readout.tracked,
             batch_size=len(coords[0]),
             num_batches=self.engine_batches,
-            validation=self.validation,
+            validation=self.validation and self.parameters.start_bpms is None,
             file_index=self.file_index,
             turn_offset=turn_offset,
         )
@@ -334,7 +346,12 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         )
 
     def track_batch(
-        self, batch: int, *, start_derivatives: bool, readout_columns: bool = False
+        self,
+        batch: int,
+        *,
+        start_derivatives: bool,
+        readout_columns: bool = False,
+        with_derivatives: bool = False,
     ) -> dict[str, np.ndarray]:
         """Track one batch at the loaded knobs and return all outputs.
 
@@ -342,12 +359,16 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         (see :meth:`TrackingReadout.apply`).
         """
         track = partial(self.engine.track, start_derivatives=start_derivatives)
-        return self._results(self._track(track, batch), readout_columns=readout_columns)
+        return self._results(
+            self._track(track, batch),
+            readout_columns=readout_columns,
+            with_derivatives=with_derivatives,
+        )
 
     def _track(self, track: Callable[[int], TrackResult], batch: int) -> TrackResult:
         """``track`` of one batch; several windows are tracked one by one and joined."""
         if not self.windows:
-            return track(batch)
+            return first_particles(track(batch), len(self.init_coords[batch]))
         results = []
         for window, turn_offset in enumerate(self.windows):
             self.engine.set_turn_offset(turn_offset)
@@ -357,7 +378,13 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
     def second_order(self, batch: int, weighted: dict[str, np.ndarray]) -> SecondOrderBlocks:
         """``second_order`` of one batch, summed and joined over its windows."""
         if not self.windows:
-            return self.engine.second_order(batch, weighted)
+            count = len(self.init_coords[batch])
+            fill = ((0, self.batch_size - count), (0, 0))  # repeats carry zero residuals
+            padded = {o: np.pad(values, fill) for o, values in weighted.items()}
+            block = self.engine.second_order(batch, padded)
+            return SecondOrderBlocks(
+                block.knob_knob, block.knob_start[:count], block.start_start[:count]
+            )
         blocks = []
         for window, turn_offset in enumerate(self.windows):
             self.engine.set_turn_offset(turn_offset)
@@ -370,15 +397,20 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         )
 
     def _results(
-        self, result: TrackResult, *, readout_columns: bool = False, plain: bool = False
+        self,
+        result: TrackResult,
+        *,
+        readout_columns: bool = False,
+        plain: bool = False,
+        with_derivatives: bool = False,
     ) -> dict[str, np.ndarray]:
         """Flatten a :class:`TrackResult` into ``{o, d{o}_dk, d{o}_dc0}`` and apply the readout.
 
-        A validation worker gets the observables alone. Lost particles raise
+        A validation worker gets the observables alone unless ``with_derivatives``. Lost particles raise
         :class:`ParticleLostError`.
         """
         results: dict[str, np.ndarray] = dict(result.obs)
-        if self.validation:
+        if self.validation and not with_derivatives:
             return self.readout.apply(results)
         for key in ("closure", "closure_dk", "closure_dc0"):
             if (value := getattr(result, key)) is not None:
@@ -444,21 +476,24 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         weights = self.batch_weights(batch)
         return sum(knob_block(results[f"d{o}_dk"], weights[o]) for o in self.observables)
 
-    def _start_blocks(self, results: dict[str, np.ndarray], batch: int) -> StartBlocks:
+    def _start_blocks(
+        self, results: dict[str, np.ndarray], batch: int, *, n_points: int | None = None
+    ) -> StartBlocks:
         """Gradient and Gauss-Newton blocks of the batch's start coordinates (x, px, y, py).
 
-        One particle's start only moves its own track.
+        One particle's start only moves its own track. ``n_points`` keeps the first ones only.
         """
-        weights = self.batch_weights(batch)
+        weights = {o: v[:, :n_points] for o, v in self.batch_weights(batch).items()}
         residuals = self.residuals(results, batch)
         n_particles = residuals[self.observables[0]].shape[0]
         grad = np.zeros((n_particles, 4))
-        knob_start = np.zeros((self.n_uncertainty_params, n_particles, 4))
+        n_knobs = results[f"d{self.observables[0]}_dk"].shape[1]
+        knob_start = np.zeros((n_knobs, n_particles, 4))
         start_start = np.zeros((n_particles, 4, 4))
         for o in self.observables:
-            dstart = results[f"d{o}_dc0"]  # (particles, 4, points)
-            grad += np.einsum("pcm,pm->pc", dstart, weights[o] * residuals[o])
-            cross, own = start_blocks(results[f"d{o}_dk"], dstart, weights[o])
+            dstart = results[f"d{o}_dc0"][..., :n_points]  # (particles, 4, points)
+            grad += np.einsum("pcm,pm->pc", dstart, weights[o] * residuals[o][:, :n_points])
+            cross, own = start_blocks(results[f"d{o}_dk"][..., :n_points], dstart, weights[o])
             knob_start += cross.transpose(2, 0, 1)
             start_start += own
         first = sum(len(b) for b in self.init_coords[:batch])
@@ -468,6 +503,10 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             2.0 * start_start,
             self._init_coords_np[first : first + n_particles, :4].copy(),
         )
+
+    def near_starts(self, results: dict[str, np.ndarray], batch: int) -> StartBlocks:
+        """The start blocks of the first ``start_bpms`` BPMs along every particle's track."""
+        return self._start_blocks(results, batch, n_points=self.parameters.start_bpms)
 
     def evaluate(self, message: Evaluate) -> TrackingReply:
         """Chi-square of one batch and its gradient (and Gauss-Newton blocks with ``curvature``)."""
@@ -493,6 +532,9 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
                     self._compute_loss(results, batch),
                     zeros,
                     closure=self._closure_states(results, n_cols, derivatives=False),
+                    orbit=self._orbit_sums(results, batch, derivatives=False)
+                    if message.orbit
+                    else None,
                 )
         except ParticleLostError as exc:
             LOGGER.warning(
@@ -512,7 +554,11 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
                 starts=self._start_blocks(results, batch)
                 if self.parameters.start_derivatives
                 else None,
+                near=self.near_starts(results, batch)
+                if self.parameters.start_bpms is not None
+                else None,
                 closure=self._closure_states(results, n_cols, derivatives=True),
+                orbit=self._orbit_sums(results, batch, derivatives=True) if message.orbit else None,
             )
         return TrackingReply(
             self.worker_id,
@@ -521,6 +567,18 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             readout_sums=self.readout.sums(results, *self.read_residuals(results, batch))
             if self.readout.fitted
             else None,
+        )
+
+    def _orbit_sums(
+        self, results: dict[str, np.ndarray], batch: int, *, derivatives: bool
+    ) -> OrbitSums:
+        """See :func:`~accelmo.tracking.orbit_errors.orbit_sums`."""
+        return orbit_sums(
+            results,
+            self.batch_weights(batch),
+            self.residuals(results, batch),
+            len(self.config.bpm_names),
+            derivatives=derivatives,
         )
 
     @staticmethod
@@ -544,6 +602,15 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
             for batch in range(self.num_batches)
         )
 
+    def _near_batch(self, knobs: dict[str, float], batch: int) -> StartBlocks:
+        """:meth:`near_starts` of a held-out batch at ``knobs``."""
+        first, last = (0, self.engine_batches - 1) if self.windows else (batch, batch)
+        self._set_knobs(knobs, first, last)
+        results = self.track_batch(
+            batch, start_derivatives=True, readout_columns=True, with_derivatives=True
+        )
+        return self.near_starts(results, batch)
+
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
@@ -553,6 +620,10 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         match command:
             case TotalChi2(knobs):
                 return LossReply(self.worker_id, self.total_chi2(knobs))
+            case NearStarts(knobs):
+                return NearReply(
+                    self.worker_id, [self._near_batch(knobs, b) for b in range(self.num_batches)]
+                )
             case SetKnobs(knobs):
                 self._set_knobs(knobs, 0, self.engine_batches - 1)
             case UpdateInitCoords(coords):
@@ -567,7 +638,9 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
 
     def replay_state(self) -> None:
         """Push the current start coordinates to a rebuilt engine."""
-        self.engine.set_start_coords(*(self._init_coords_np[:, [i]] for i in range(4)))
+        self.engine.set_start_coords(
+            *(self._init_coords_np[self.engine_rows][:, [i]] for i in range(4))
+        )
 
     def _send_init_condition_update(
         self,
@@ -584,7 +657,7 @@ class TrackingWorker(AbstractWorker[TrackingData, TrackingWorkerConfig]):
         off the orbit the fitted knobs define. A caller that only re-derives momenta
         passes the current positions back unchanged.
         """
-        self.engine.set_start_coords(new_x, new_px, new_y, new_py)
+        self.engine.set_start_coords(*(c[self.engine_rows] for c in (new_x, new_px, new_y, new_py)))
         self._init_coords_np[:, 0] = new_x.ravel()
         self._init_coords_np[:, 1] = new_px.ravel()
         self._init_coords_np[:, 2] = new_y.ravel()

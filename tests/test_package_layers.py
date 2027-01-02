@@ -1,7 +1,7 @@
 """Imports between the packages only point down the layers.
 
-``tracking`` and ``poco`` are the two fitting engines and never import each other;
-both build on ``fitting``, which builds on ``machine``. ``joint`` sits on top of both
+``tracking`` and ``poco`` are fitting engines that never import each other, and ``optics``
+(measured optics) imports neither; all build on ``fitting``, which builds on ``machine``. ``joint`` sits on top of both
 and nothing imports it. Imports under
 ``TYPE_CHECKING`` count too: a layer should not need to know about the ones above.
 
@@ -31,16 +31,46 @@ FORBIDDEN = {
         "analysis",
         "momentum_reference",
         "joint",
+        "correction",
+        "optics",
     },
-    "optimisers": {"backend", "machine", "fitting", "tracking", "poco", "joint"},
-    "fitting": {"tracking", "poco", "momentum_reference", "joint"},
-    "tracking": {"poco", "momentum_reference", "joint"},
-    "poco": {"tracking", "momentum_reference", "joint"},
+    "optimisers": {
+        "backend",
+        "machine",
+        "fitting",
+        "tracking",
+        "poco",
+        "joint",
+        "correction",
+        "optics",
+    },
+    "fitting": {"tracking", "poco", "momentum_reference", "joint", "correction", "optics"},
+    "tracking": {"poco", "momentum_reference", "joint", "correction", "optics"},
+    "poco": {"tracking", "momentum_reference", "joint", "correction", "optics"},
     # Run logs and the monitor know nothing about machines or fitters: the machine
     # side plugs in through ``accelmo.monitor.OpticsSource``.
-    "runlog": {"backend", "machine", "fitting", "tracking", "poco", "monitor", "joint"},
-    "monitor": {"backend", "machine", "fitting", "tracking", "poco", "joint"},
-    "backend": {"tracking", "poco", "momentum_reference", "joint"},
+    "runlog": {
+        "backend",
+        "machine",
+        "fitting",
+        "tracking",
+        "poco",
+        "monitor",
+        "joint",
+        "correction",
+        "optics",
+    },
+    "monitor": {
+        "backend",
+        "machine",
+        "fitting",
+        "tracking",
+        "poco",
+        "joint",
+        "correction",
+        "optics",
+    },
+    "backend": {"tracking", "poco", "momentum_reference", "joint", "correction", "optics"},
     # The dashboard draws plain numbers; the fitters feed it.
     "dashboard": {
         "backend",
@@ -51,7 +81,12 @@ FORBIDDEN = {
         "monitor",
         "runlog",
         "joint",
+        "correction",
+        "optics",
     },
+    "analysis": {"tracking", "momentum_reference", "joint", "correction", "optics"},
+    "correction": {"tracking", "momentum_reference", "joint"},
+    "optics": {"poco", "tracking", "momentum_reference", "joint", "correction"},
 }
 
 #: Libraries owned by one backend subpackage.

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 from pymadng_utils.io.utils import read_knobs
+from pymadng_utils.physics import particle_mass
 
 from accelmo.backend.madng.session import MadInterface
 from accelmo.machine.accelerators import LHC, PSB
@@ -70,7 +71,7 @@ def optimising_interface(seq_b1: Path) -> Generator[MadInterface, None, None]:
     """Create a fresh MadInterface for each test."""
     accelerator = LHC(
         beam=1,
-        kinetic_energy=KE,
+        energy=KE,
         sequence_file=str(seq_b1),
         optimise_energy=True,
     )
@@ -92,7 +93,7 @@ class TestOptimisationMadInterfaceInit:
         print(f"Testing with kinetic energy: {ke} GeV and sequence name: {seq_name}")
         accelerator = LHC(
             beam=1,
-            kinetic_energy=ke or KE,
+            energy=ke or KE,
             sequence_file=str(seq_b1),
         )
         interface = MadInterface(
@@ -118,7 +119,9 @@ class TestOptimisationMadInterfaceInit:
         check_sequence_loaded(interface, "lhcb1")
 
         # Check beam setup
-        check_beam_setup(interface, particle="proton", kinetic_energy=ke or KE)
+        check_beam_setup(
+            interface, particle="proton", kinetic_energy=(ke or KE) - particle_mass("proton")
+        )
 
         assert interface.knob_names == []
 
@@ -128,7 +131,7 @@ class TestOptimisationMadInterfaceInit:
         """Test that MAD variables are set correctly for default ranges and patterns."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
         )
         interface = MadInterface(
@@ -156,7 +159,7 @@ class TestOptimisationMadInterfaceInit:
         """Test that MAD variables are set correctly for custom patterns."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
             bpm_pattern=r"^BPM%.10.*",  # Custom pattern to match BPMs starting with "BPM.10"
         )
@@ -180,7 +183,7 @@ class TestOptimisationMadInterfaceInit:
         """Test that MAD variables are set correctly for custom BPM ranges."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
             bpm_pattern=r"^BPM",
         )
@@ -228,7 +231,7 @@ class TestOptimisationMadInterfaceInit:
         """Test initialisation with knob configuration."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
             optimise_energy=optimise_energy,
             errors=errors,
@@ -272,7 +275,7 @@ class TestOptimisationMadInterfaceInit:
         """Test corrector application on the tracked sequence for both MAD interfaces."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
             optimise_energy=optimise_energy,
         )
@@ -294,7 +297,7 @@ class TestOptimisationMadInterfaceInit:
 
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
         )
         no_knob_interface = MadInterface(
@@ -327,7 +330,7 @@ class TestOptimisationMadInterfaceInit:
         """A dict of knob name/value pairs should apply identically to the equivalent knob file."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
         )
         corrector_mapping = read_knobs(corrector_knobs)
@@ -366,7 +369,7 @@ class TestOptimisationMadInterfaceInit:
         """Test that bad_bpms are properly unobserved."""
         accelerator = LHC(
             beam=1,
-            kinetic_energy=KE,
+            energy=KE,
             sequence_file=str(seq_b1),
         )
         interface = MadInterface(
@@ -457,7 +460,7 @@ def test_quadrupole_knob_updates_use_dknl(seq_b1: Path) -> None:
     """Quadrupole dknl should follow the live knob value without mutating base k1."""
     accelerator = LHC(
         beam=1,
-        kinetic_energy=KE,
+        energy=KE,
         sequence_file=str(seq_b1),
         errors={"quad": {"k1"}},
     )
@@ -503,7 +506,7 @@ def test_initial_model_value_is_preserved_when_quadrupole_knob_is_created(seq_b1
     """Initial magnet values should become the created knob's constant term."""
     accelerator = LHC(
         beam=1,
-        kinetic_energy=KE,
+        energy=KE,
         sequence_file=str(seq_b1),
         errors={"quad": {"k1"}},
     )

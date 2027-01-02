@@ -17,6 +17,7 @@ import xtrack.tpsa as xtpsa
 from xtrack.tpsa import KnobParameters
 
 from accelmo.backend.protocol import ClosedSolution, TrackResult
+from accelmo.backend.xtrack.acd import track_acd  # noqa: F401
 from accelmo.backend.xtrack.closed_orbit import COORD_INDEX, COORDS, ClosedOrbitSolver
 from accelmo.backend.xtrack.model import XtrackModel
 from accelmo.backend.xtrack.sequence import range_indices
@@ -276,19 +277,13 @@ class ClosedOrbitEngine:
         config: WorkerConfig,
         init_knobs: Mapping[str, float],
         *,
-        optics_names: Sequence[str],
         orbit_coords: Sequence[str],
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
-        observe_end: bool = False,
         live_variables: Sequence[str] = (),
     ) -> None:
         del worker_id, logfile, live_variables  # expressions cost nothing when tracking
-        if observe_end:
-            raise NotImplementedError("xtrack backend: no tune row (observe_end)")
-        if optics_names:
-            raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
         self.model = _model(config, init_knobs)
         for configure in (
             self.model.line.configure_sextupole_model,
@@ -361,6 +356,13 @@ class ClosedOrbitEngine:
     def close(self) -> None:
         """Release the line."""
         self.model.close()
+
+
+class OpticsEngine:
+    """Not implemented for xtrack."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError("xtrack backend: closed orbit only (no optics)")
 
 
 def open_model(

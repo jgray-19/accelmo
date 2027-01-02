@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+import tfs
+from pymadng_utils.io.utils import read_knobs
 
 from accelmo.backend import get_backend
 from accelmo.backend.protocol import TrackGeometry, TrackRequest
@@ -42,14 +44,47 @@ LHC_TOLERANCE = (
 )
 
 
-def test_xtrack_plain_matches_madng_plain_lhc(data_dir: Path) -> None:
-    """LHC beam 1 with b2 errors, tune knobs and the AC kickers at the thick MKQA.6L4.B1."""
+#: Logged strengths of the size of a 2025 injection fill, on top of which the circuits are fitted.
+SKEW_CIRCUITS = {"kqs.l8b1": -1.7e-3, "kqs.a45b1": 1.5e-4, "kqsx3.l1": 1.15e-3}
+
+
+#: Sextupole feed-down (1/m): the largest that the 1.2 m crossing bumps make, on both thick families.
+FEED_DOWN = {"MS.20R1.B1": (1.5e-4, 2.0e-4), "MS.21L5.B1": (-8e-5, -1.2e-4)}
+
+
+def _error_table(b2_table: Path, folder: Path) -> Path:
+    """The b2 table with a normal and a skew gradient on sextupoles."""
+    b2 = tfs.read(b2_table, index="NAME")
+    names = [*b2.index, *FEED_DOWN]
+    k1l = [*b2["K1L"], *(k for k, _ in FEED_DOWN.values())]
+    k1sl = [*b2["K1SL"], *(k for _, k in FEED_DOWN.values())]
+    path = folder / "feed_down.errors"
+    tfs.write(path, tfs.TfsDataFrame({"NAME": names, "K1L": k1l, "K1SL": k1sl}))
+    return path
+
+
+@pytest.mark.parametrize("feed_down", [False, True])
+@pytest.mark.parametrize(("kickers", "skew"), [(True, False), (False, False), (False, True)])
+def test_xtrack_plain_matches_madng_plain_lhc(
+    data_dir: Path, tmp_path: Path, kickers: bool, skew: bool, feed_down: bool
+) -> None:
+    """LHC beam 1 with b2 errors and tune knobs, ACD-anchored at the thick MKQA.6L4.B1.
+
+    ``skew``: powered skew quadrupole circuits, fitted with the quad tilts and the arcs' dipole skew gradient.
+    ``feed_down``: the error table holds normal and skew gradients of sextupoles too.
+    """
+    errors = {"quad": {"k1"}}
+    if kickers:
+        errors["acd"] = {"volt"}
+    if skew:
+        errors |= {"skew_quad": {"k1s"}, "bend_skew": {"k1s"}}
     accelerator = LHC(
         beam=1,
-        kinetic_energy=6800.0,
+        energy=6800.0,
         sequence_file=data_dir / "sequences" / "b1_120cm_crossing.seq",
-        errors={"quad": {"k1"}, "acd": {"volt"}},
-        acd_drive_tunes=((0.28, 0.31),),
+        errors=errors,
+        misalignments={"quad": {"tilt"}} if skew else None,
+        acd_drive_tunes=((0.28, 0.31),) if kickers else None,
         dipole_fshift=False,  # xtrack has no fshift
     )
     before, after = accelerator.acd_marker_name("before"), accelerator.acd_marker_name("after")
@@ -60,13 +95,16 @@ def test_xtrack_plain_matches_madng_plain_lhc(data_dir: Path) -> None:
     bpms = [bpm for bpm in model.all_bpms if bpm not in (before, after)]
     model.close()
     rng = np.random.default_rng(1)
-    knobs = {name: 1e-4 if ".volt" in name else rng.uniform(-1e-5, 1e-5) for name in names}
+    size = {"volt": 1e-4, "tilt": 3e-4}
+    knobs = {name: size.get(name.rsplit(".")[-1], 1e-5) * rng.uniform(-1, 1) for name in names}
+    b2_errors = data_dir / "strengths" / "MB2022_6800.0GeV_0133cm.errors"
     config = WorkerConfig(
         accelerator=accelerator,
         magnet_range="$start/$end",
         bad_bpms=[after, before],
-        machine_state=data_dir / "strengths" / "tune_knobs.txt",
-        b2_errors=data_dir / "strengths" / "MB2022_6800.0GeV_0133cm.errors",
+        machine_state=read_knobs(data_dir / "strengths" / "tune_knobs.txt")
+        | (SKEW_CIRCUITS if skew else {}),
+        b2_errors=_error_table(b2_errors, tmp_path) if feed_down else b2_errors,
     )
     plan = TrackRequest(
         geometry=TrackGeometry(

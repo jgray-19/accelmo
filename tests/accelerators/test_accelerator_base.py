@@ -21,7 +21,7 @@ class ConcreteAccelerator(Accelerator):
     def __init__(
         self,
         sequence_file,
-        kinetic_energy,
+        energy,
         bpm_pattern: str = "^BPM",
         errors=None,
         misalignments=None,
@@ -29,7 +29,7 @@ class ConcreteAccelerator(Accelerator):
         custom_knobs_to_optimise=None,
         backend="madng",
     ):
-        super().__init__(sequence_file, kinetic_energy, bpm_pattern=bpm_pattern)
+        super().__init__(sequence_file, energy, bpm_pattern=bpm_pattern)
         self.configure_fit(
             errors=errors,
             misalignments=misalignments,
@@ -60,7 +60,7 @@ class ConcreteAccelerator(Accelerator):
         """Return a copy with selected constructor parameters overridden."""
         params = {
             "sequence_file": self.sequence_file,
-            "kinetic_energy": self.kinetic_energy,
+            "energy": self.energy,
             **self.selection_kwargs(),
         }
         params.update(overrides)
@@ -102,11 +102,11 @@ class TestAcceleratorBase:
         """Test basic initialization with minimal parameters."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         assert acc.sequence_file == test_sequence_file
-        assert acc.kinetic_energy == pytest.approx(6800.0)
-        assert acc.energy == pytest.approx(6800.0 + PROTON_MASS_GEV)
+        assert acc.kinetic_energy == pytest.approx(6800.0 - PROTON_MASS_GEV)
+        assert acc.energy == pytest.approx(6800.0)
         assert acc.seq_name == "test_seq"
         assert acc.optimise_energy is False
         assert acc.errors == {}
@@ -117,7 +117,7 @@ class TestAcceleratorBase:
         """Test initialization with sequence name."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         assert acc.seq_name == "test_seq"
 
@@ -125,7 +125,7 @@ class TestAcceleratorBase:
         """Test initialization with energy optimization enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
         )
         assert acc.optimise_energy is True
@@ -134,7 +134,7 @@ class TestAcceleratorBase:
         """Test initialization with all optimisation flags enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
             errors={"quad": {"k1"}, "sextupole": {"k2"}},
             custom_knobs_to_optimise=["K1", "K2"],
@@ -148,7 +148,7 @@ class TestAcceleratorBase:
         """Test that sequence file can be provided as string."""
         acc = ConcreteAccelerator(
             sequence_file=str(test_sequence_file),
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         assert isinstance(acc.sequence_file, Path)
         assert acc.sequence_file == test_sequence_file
@@ -157,7 +157,7 @@ class TestAcceleratorBase:
         """Test has_any_optimisation returns False when no optimisation enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         assert acc.has_any_optimisation() is False
 
@@ -165,7 +165,7 @@ class TestAcceleratorBase:
         """Test has_any_optimisation returns True when energy optimisation enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
         )
         assert acc.has_any_optimisation() is True
@@ -174,7 +174,7 @@ class TestAcceleratorBase:
         """Test has_any_optimisation returns True when quad optimisation enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             errors={"quad": {"k1"}},
         )
         assert acc.has_any_optimisation() is True
@@ -183,7 +183,7 @@ class TestAcceleratorBase:
         """Test has_any_optimisation returns True when sextupole optimisation enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             errors={"sextupole": {"k2"}},
         )
         assert acc.has_any_optimisation() is True
@@ -192,7 +192,7 @@ class TestAcceleratorBase:
         """Test has_any_optimisation returns True when custom knobs provided."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             custom_knobs_to_optimise=["K1"],
         )
         assert acc.has_any_optimisation() is True
@@ -201,7 +201,7 @@ class TestAcceleratorBase:
         """Test format_result_knob_names without energy optimisation."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=False,
         )
         knob_names = ["K1.b1", "K2.b1", "pt"]
@@ -212,7 +212,7 @@ class TestAcceleratorBase:
         """Test format_result_knob_names with energy but no pt knob."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
         )
         knob_names = ["K1.b1", "K2.b1"]
@@ -223,7 +223,7 @@ class TestAcceleratorBase:
         """Test format_result_knob_names preserves pt when energy optimisation is enabled."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
         )
         knob_names = ["K1.b1", "K2.b1", "pt"]
@@ -237,7 +237,7 @@ class TestAcceleratorBase:
         """Test that format_result_knob_names returns a new list."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         original = ["K1.b1", "K2.b1"]
         result = acc.format_result_knob_names(original)
@@ -250,7 +250,7 @@ class TestAcceleratorBase:
         """Test indexed knl/ksl knob names are rewritten to public dk forms."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         knob_names = ["mq.knl[3]", "ms.ksl[3]"]
         result = acc.format_result_knob_names(knob_names)
@@ -260,7 +260,7 @@ class TestAcceleratorBase:
         """Test log_optimisation_targets with no optimisations."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
         )
         with caplog.at_level(logging.DEBUG):
             acc.log_optimisation_targets()
@@ -270,7 +270,7 @@ class TestAcceleratorBase:
         """Test log_optimisation_targets logs energy."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
         )
         with caplog.at_level(logging.DEBUG):
@@ -281,7 +281,7 @@ class TestAcceleratorBase:
         """Test log_optimisation_targets logs multiple targets."""
         acc = ConcreteAccelerator(
             sequence_file=test_sequence_file,
-            kinetic_energy=6800.0,
+            energy=6800.0,
             optimise_energy=True,
             errors={"quad": {"k1"}},
             custom_knobs_to_optimise=["K1"],
@@ -304,13 +304,11 @@ class TestSelectionValidation:
 
     def test_unknown_family_raises(self, seq: Path) -> None:
         with pytest.raises(ValueError, match="Unknown magnet family"):
-            ConcreteAccelerator(sequence_file=seq, kinetic_energy=1.0, errors={"bend": {"k0"}})
+            ConcreteAccelerator(sequence_file=seq, energy=1.0, errors={"bend": {"k0"}})
 
     def test_unknown_misalignment_family_raises(self, seq: Path) -> None:
         with pytest.raises(ValueError, match="Unknown magnet family"):
-            ConcreteAccelerator(
-                sequence_file=seq, kinetic_energy=1.0, misalignments={"bend": {"dx"}}
-            )
+            ConcreteAccelerator(sequence_file=seq, energy=1.0, misalignments={"bend": {"dx"}})
 
     @pytest.mark.parametrize(
         ("kwarg", "selection"),
@@ -324,17 +322,17 @@ class TestSelectionValidation:
     )
     def test_invalid_attribute_raises(self, seq: Path, kwarg: str, selection: dict) -> None:
         with pytest.raises(ValueError, match="valid"):
-            ConcreteAccelerator(sequence_file=seq, kinetic_energy=1.0, **{kwarg: selection})
+            ConcreteAccelerator(sequence_file=seq, energy=1.0, **{kwarg: selection})
 
     @pytest.mark.parametrize("kwarg", ["errors", "misalignments"])
     def test_string_instead_of_set_raises(self, seq: Path, kwarg: str) -> None:
         attr = "k1" if kwarg == "errors" else "dx"
         with pytest.raises(TypeError, match="not a string"):
-            ConcreteAccelerator(sequence_file=seq, kinetic_energy=1.0, **{kwarg: {"quad": attr}})
+            ConcreteAccelerator(sequence_file=seq, energy=1.0, **{kwarg: {"quad": attr}})
 
     def test_empty_selection_is_dropped(self, seq: Path) -> None:
         acc = ConcreteAccelerator(
-            sequence_file=seq, kinetic_energy=1.0, errors={"quad": set()}, misalignments={}
+            sequence_file=seq, energy=1.0, errors={"quad": set()}, misalignments={}
         )
         assert acc.errors == {}
         assert acc.has_any_optimisation() is False
@@ -342,7 +340,7 @@ class TestSelectionValidation:
     def test_get_knob_specs_and_optimises(self, seq: Path) -> None:
         acc = ConcreteAccelerator(
             sequence_file=seq,
-            kinetic_energy=1.0,
+            energy=1.0,
             errors={"quad": ["k1"]},
             misalignments={"quad": ("dy",)},
         )

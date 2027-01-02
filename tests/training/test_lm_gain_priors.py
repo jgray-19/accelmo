@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from accelmo.fitting.priors import ZERO_MEAN_SIGMA, Priors, mean_prior, ridge_prior
+from accelmo.fitting.priors import (
+    ZERO_MEAN_SIGMA,
+    LinearPrior,
+    Priors,
+    mean_prior,
+    ridge_prior,
+)
 from accelmo.fitting.uncertainty import sandwich_uncertainties
 
 N_GAINS, N_POINTS, SIGMA = 8, 40, 0.05
@@ -91,3 +97,20 @@ def test_priors_give_the_bayesian_linear_posterior() -> None:
     pulls = priors.pulls(posterior)
     np.testing.assert_allclose(pulls["gain"], (posterior - centre) / sigma, rtol=1e-12)
     np.testing.assert_allclose(pulls["mean"], [posterior.mean() / mean_sigma], rtol=1e-12)
+
+
+def test_ridge_prior_is_its_dense_linear_prior() -> None:
+    """The vector form adds bit for bit what the diagonal rows would."""
+    rng = np.random.default_rng(6)
+    sigma = np.r_[0.0, rng.uniform(1e-3, 2.0, N_GAINS)]
+    centre, params = rng.normal(size=(2, len(sigma)))
+    held = sigma > 0
+    dense = LinearPrior("gain", np.eye(len(sigma))[held], centre[held], sigma[held])
+    ours = Priors([ridge_prior("gain", sigma, centre)], len(sigma))
+    reference = Priors([dense], len(sigma))
+    for got, want in zip(ours.terms(params), reference.terms(params), strict=True):
+        np.testing.assert_array_equal(got, want)
+    assert ours.loss(params) == reference.loss(params)
+    np.testing.assert_array_equal(ours.pulls(params)["gain"], reference.pulls(params)["gain"])
+    for got, want in zip(ours.priors[0].residual(params), dense.residual(params), strict=True):
+        np.testing.assert_array_equal(got, want)

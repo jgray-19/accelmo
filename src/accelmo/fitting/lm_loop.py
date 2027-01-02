@@ -1,10 +1,10 @@
-"""The Levenberg-Marquardt iteration shared by every closed-orbit / closed-twiss fitter."""
+"""The Levenberg-Marquardt iteration shared by every closed-orbit and optics fitter."""
 
 from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -30,7 +30,9 @@ class LMPoint:
     """The objective at one point: loss, gradient and Gauss-Newton Hessian.
 
     ``failed`` marks a point where the particle or closed orbit was lost. ``extra`` is whatever
-    the evaluation wants handed back to ``on_accept``.
+    the evaluation wants handed back to ``on_accept``. ``pending`` is the chi-square by which
+    ``on_accept`` moves the model's predictions; a fit is not converged while it is above the
+    loss tolerance.
     """
 
     loss: float
@@ -38,6 +40,7 @@ class LMPoint:
     hessian: np.ndarray
     failed: bool = False
     extra: Any = None
+    pending: float = 0.0
 
 
 class LMProblem:
@@ -56,7 +59,10 @@ class LMProblem:
         raise NotImplementedError
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
-        """Sees every accepted point."""
+        """Sees every accepted point.
+
+        It may replace ``point.loss`` with the loss later points are compared with.
+        """
 
     def held_out(self, params: np.ndarray, point: LMPoint) -> dict[str, float]:
         """Scalars to log at each accepted point, e.g. ``validation_loss`` on held-out data."""
@@ -64,15 +70,6 @@ class LMProblem:
 
     def after_step(self, params: np.ndarray, optimiser: LevenbergMarquardtOptimiser) -> None:
         """Runs once the next point is chosen."""
-
-    def refresh(self, params: np.ndarray) -> bool:
-        """Runs at every newly accepted point; True if it changed the objective.
-
-        E.g. the tracking start conditions were rebuilt from the fitted model. The old losses
-        then no longer compare: the optimiser forgets its best point and the same point is
-        evaluated again before the next step is taken.
-        """
-        return False
 
 
 class FitInterrupted(KeyboardInterrupt):
@@ -93,6 +90,7 @@ def run_levenberg_marquardt(
     param_names: Sequence[str] | None = None,
     dashboard: FitDashboard | None = None,
     on_iteration: Callable[[int, float, float | None, float], None] | None = None,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[LevenbergMarquardtOptimiser, FitDiagnostics]:
     """Minimise with Levenberg-Marquardt steps ``(H + lam·diag H) delta = -g``.
 
@@ -104,16 +102,15 @@ def run_levenberg_marquardt(
     With ``run_log``, every accepted iteration's loss is logged, and its parameters
     too when ``param_names`` names them. ``dashboard`` (already in its fit stage) shows each
     accepted iteration, and ``on_iteration(iteration, loss, validation_loss, grad_norm)``
-    is called at each.
+    is called at each. ``bounds`` keep every point tried between two parameter vectors.
 
     Returns the optimiser, whose ``best_params`` are the solution, and how the fit ended.
     """
-    optimiser = LevenbergMarquardtOptimiser(config, initial_params=params)
+    optimiser = LevenbergMarquardtOptimiser(config, initial_params=params, bounds=bounds)
     last_time = time.time()
     last_update = None
     completed_iterations = 0
     accepted_evaluations = 0
-    just_refreshed = False
     record_params = run_log is not None and param_names is not None
     if record_params:
         run_log.begin(_named(param_names, params))
@@ -128,15 +125,11 @@ def run_levenberg_marquardt(
                 assert point is not None  # loss-only trials are never accepted
                 accepted_evaluations += 1
                 problem.on_accept(params, point)
+                optimiser.rebase(point.loss)
+                update = replace(update, loss=point.loss)
+                last_update = update
                 held_out = problem.held_out(params, point)
             params = update.next_params
-
-            if update.accepted:
-                if not just_refreshed and problem.refresh(accepted_params):
-                    optimiser.reset_objective(accepted_params)
-                    params, just_refreshed = accepted_params, True
-                    continue
-                just_refreshed = False
 
             if update.converged and not update.accepted:
                 logger.warning(
@@ -232,7 +225,8 @@ def _next_update(
     problem: LMProblem, optimiser: LevenbergMarquardtOptimiser, params: np.ndarray, iteration: int
 ) -> tuple[LevenbergMarquardtUpdate, LMPoint | None]:
     """The optimiser's verdict on ``params`` and the full point it was given, if one was evaluated."""
-    if problem.loss_only_trials and optimiser.best_hessian is not None:
+    trial = optimiser.best_hessian is not None and not optimiser.refreshing
+    if problem.loss_only_trials and trial:
         loss = problem.trial_loss(params)
         n = len(params)
         if loss is None:
@@ -244,7 +238,10 @@ def _next_update(
             update = optimiser.update(params, loss, np.zeros(n), np.zeros((n, n)), failed=False)
             return update, None
     point = problem.evaluate(params, iteration)
-    return optimiser.update(params, point.loss, point.grad, point.hessian, point.failed), point
+    update = optimiser.update(
+        params, point.loss, point.grad, point.hessian, point.failed, point.pending
+    )
+    return update, point
 
 
 def _log_unaccepted(iteration: int, update: LevenbergMarquardtUpdate, best_loss: float) -> None:

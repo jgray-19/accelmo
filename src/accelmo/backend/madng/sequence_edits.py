@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors
+from accelmo.machine.b2_errors import check_b2_elements, read_b2_errors, read_skew_errors
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -41,29 +41,32 @@ correct_elm = nil
 def apply_b2_errors_to_sequence(
     mad, py_name: str, b2_errors: Path | None, machine_state: MachineState | None
 ) -> None:
-    """Add each b2 K1L to ``knl[2]`` of its element in ``loaded_sequence``."""
+    """Add each K1L of the table to ``knl[2]`` and each K1SL to ``ksl[2]`` of its element in ``loaded_sequence``."""
     if b2_errors is None:
         return
     b2_table = read_b2_errors(b2_errors, machine_state)
-    mad.send(
-        f"""
-local b2_errors = {py_name}:recv()
+    for attribute, gradients in (("knl", b2_table), ("ksl", read_skew_errors(b2_errors))):
+        if not gradients:
+            continue
+        mad.send(
+            f"""
+local gradients = {py_name}:recv()
 local missing = {{}}
-for name, k1l in pairs(b2_errors) do
+for name, value in pairs(gradients) do
     local element = loaded_sequence[name]
     if element == nil then
         table.insert(missing, name)
-    elseif k1l ~= 0 then
-        local old = element.knl or {{}}
+    elseif value ~= 0 then
+        local old = element.{attribute} or {{}}
         -- A fresh table: the old one may be inherited from the shared parent class.
-        local knl = {{old[1] or 0.0, old[2] or 0.0, table.unpack(old, 3)}}
-        knl[2] = knl[2] + k1l
-        element.knl = knl
+        local new = {{old[1] or 0.0, old[2] or 0.0, table.unpack(old, 3)}}
+        new[2] = new[2] + value
+        element.{attribute} = new
     end
 end
 {py_name}:send(missing, true)
 """
-    )
-    mad.send(b2_table)
-    check_b2_elements(mad.recv(), b2_errors)
+        )
+        mad.send(gradients)
+        check_b2_elements(mad.recv(), b2_errors)
     LOGGER.debug("Applied %d b2 dipole error entries from %s", len(b2_table), b2_errors)

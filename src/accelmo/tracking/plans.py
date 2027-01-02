@@ -124,9 +124,18 @@ class TrackingPlan:
         """Per-file fallback for the BPM the measurement turns are recorded from."""
         return None
 
+    @property
+    def splits_batches(self) -> bool:
+        """Whether a worker's turns can be tracked in several batches."""
+        return True
+
     def configure(self, tracking_data: TrackingDataConfig) -> TrackingDataConfig:
-        """``tracking_data`` with the entries this mode fixes; arc ranges fix none."""
-        return tracking_data
+        """``tracking_data`` with the entries this mode fixes; a mode without batches fixes 1."""
+        return (
+            tracking_data
+            if self.splits_batches
+            else dataclasses.replace(tracking_data, num_batches=1)
+        )
 
     @property
     def tracking_anchor_sources(self) -> tuple[str, ...]:
@@ -257,9 +266,10 @@ class KickerTrackingPlan(TrackingPlan):
         if self.turns_per_track < 1:
             raise ValueError("turns_per_track must be >= 1")
 
-    def configure(self, tracking_data: TrackingDataConfig) -> TrackingDataConfig:
+    @property
+    def splits_batches(self) -> bool:
         """One batch: each bunch gives a single track, so batches cannot split the turns."""
-        return dataclasses.replace(tracking_data, num_batches=1)
+        return False
 
     @property
     def start_points(self) -> tuple[str, ...]:
@@ -396,9 +406,10 @@ class ACDMultiTurnTrackingPlan(_AcdPlan):
         if self.turns_per_track < 1:
             raise ValueError("turns_per_track must be >= 1")
 
-    def configure(self, tracking_data: TrackingDataConfig) -> TrackingDataConfig:
+    @property
+    def splits_batches(self) -> bool:
         """One batch: each worker holds one track (its own AC-kicker phase)."""
-        return dataclasses.replace(tracking_data, num_batches=1)
+        return False
 
     @property
     def start_points(self) -> tuple[str, ...]:

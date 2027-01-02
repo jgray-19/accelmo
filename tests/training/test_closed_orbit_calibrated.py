@@ -1,6 +1,6 @@
-"""``CalibratedClosedOrbitFitter`` end to end: BPM gains and corrector kick gains next to the magnet knobs.
+"""``ClosedOrbitFitter`` calibration end to end: BPM gains and corrector kick gains next to the magnet knobs.
 
-The calibrated fitter names a corrector's gain after its ``k_<corrector>`` kick global, so the PSB
+The fitter names a corrector's gain after its ``k_<corrector>`` kick global, so the PSB
 sequence is copied with two corrector variables renamed to that form. A series' own ``machine_state``
 sets one such kick; its change from the fitter's ``machine_state`` (the reference) is the trim.
 
@@ -11,12 +11,13 @@ sets one such kick; its change from the fitter's ``machine_state`` (the referenc
     A series that sets no kick (an off-momentum orbit) is fitted alongside trimmed ones; a series may also set several kicks.
 
 ``test_bpm_gains_alone_are_recovered_from_absolute_orbits``
-    With ``fit_corrector_gains=False`` there is no corrector gain, a series may set several kicks, and every BPM's gain error is recovered.
+    Without ``sigma_corrector`` there is no corrector gain, a series may set several kicks, and every BPM's gain error is recovered.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -24,16 +25,13 @@ import pytest
 from accelmo.fitting.config import OutputConfig, SequenceConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
+    ClosedOrbitFitter,
     ClosedOrbitMeasurement,
     ClosedOrbitSeries,
     LevenbergMarquardtConfig,
 )
-from accelmo.poco.calibrated import CalibratedClosedOrbitFitter
 from tests.support.calibrated_orbit import _fitter, _series
 from tests.support.closed_orbit import KWARGS, STATES, TRIM, _orbit, _quad_globals, _truth
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
 
@@ -56,7 +54,7 @@ def test_unit_gains_are_recovered_as_zero(seq_k: Path) -> None:
         fitter.close()
 
     assert fitter.calibration_spec.correctors == ("DHZ2L4", "DHZ8L1")
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DHZ2L4"] == pytest.approx(0.0, abs=0.05)
     assert gains["corrgain.DHZ8L1"] == pytest.approx(0.0, abs=0.05)
     assert all(abs(value) < 0.05 for name, value in gains.items() if name.startswith("bpmgain."))
@@ -85,7 +83,7 @@ def test_corrector_kick_gain_is_recovered(seq_k: Path) -> None:
     finally:
         fitter.close()
 
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DHZ2L4"] - gains["corrgain.DHZ8L1"] == pytest.approx(0.1, abs=0.03)
 
     covariance = result.covariance
@@ -136,7 +134,7 @@ def test_corrector_gain_pattern_fits_only_matching_correctors(seq_k: Path) -> No
         fitter.close()
 
     assert fitter.calibration_spec.correctors == ("DHZ2L4",)
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert "corrgain.DHZ8L1" not in gains
     assert gains["corrgain.DHZ2L4"] == pytest.approx(0.1, abs=0.01)
 
@@ -159,7 +157,7 @@ def test_zero_mean_gain_pattern_moves_the_common_scale_to_the_bpms(seq_k: Path) 
     finally:
         fitter.close()
 
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DHZ2L4"] + gains["corrgain.DHZ8L1"] == pytest.approx(0.0, abs=1e-4)
     assert gains["corrgain.DHZ2L4"] == pytest.approx(0.0, abs=0.01)
     bpm_x = [value for name, value in gains.items() if name.startswith("bpmgain.x.")]
@@ -190,7 +188,7 @@ def test_zero_mean_y_gain_moves_the_common_scale_to_the_vertical_correctors(
     finally:
         fitter.close()
 
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DVT2L4"] == pytest.approx(0.1, abs=0.02)
     assert gains["corrgain.DVT8L1"] == pytest.approx(0.1, abs=0.02)
     bpm_y = [value for name, value in gains.items() if name.startswith("bpmgain.y.")]
@@ -236,7 +234,7 @@ def test_off_momentum_series_without_a_kick_joins_a_gain_fit(seq_k: Path) -> Non
         fitter.close()
 
     assert fitter.calibration_spec.correctors == ("DHZ2L4", "DHZ8L1")
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DHZ2L4"] - gains["corrgain.DHZ8L1"] == pytest.approx(0.1, abs=0.03)
     assert fitter.history, "accepted iterations are recorded"
 
@@ -261,14 +259,14 @@ def test_kick_prefix_names_the_corrector_globals(seq_psb: Path) -> None:
         fitter.close()
 
     assert fitter.calibration_spec.correctors == ("DHZ2L4", "DHZ8L1")
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert gains["corrgain.DHZ2L4"] - gains["corrgain.DHZ8L1"] == pytest.approx(0.1, abs=0.03)
 
 
 def test_bpm_gains_alone_are_recovered_from_absolute_orbits(seq_psb: Path) -> None:
     """Each BPM's reading error, both planes, is fitted from absolute orbits with several standing kicks and no corrector gain.
 
-    Absolute orbits keep every corrector's standing kick, so a series sets three kicks (``fit_corrector_gains=False`` takes any
+    Absolute orbits keep every corrector's standing kick, so a series sets three kicks (without ``sigma_corrector`` it takes any
     number) and the quadrupole state differs from series to series. The machine is perfect, so the BPM gains are the only unknowns.
     """
     corrector_knobs = (
@@ -305,7 +303,7 @@ def test_bpm_gains_alone_are_recovered_from_absolute_orbits(seq_psb: Path) -> No
     fitter = _fitter(
         seq_psb,
         series,
-        fit_corrector_gains=False,
+        sigma_corrector=None,
         sigma_bpm=0.1,
         knob_sigmas={"dx": 1e-9, "dy": 1e-9},
         kick_prefix="kbr3",
@@ -315,7 +313,7 @@ def test_bpm_gains_alone_are_recovered_from_absolute_orbits(seq_psb: Path) -> No
     finally:
         fitter.close()
 
-    gains = fitter.calibration_result
+    gains = fitter.extra_result
     assert fitter.calibration_spec.correctors == ()
     assert not any(name.startswith("corrgain.") for name in gains)
     for plane in ("x", "y"):
@@ -362,7 +360,7 @@ def test_bpm_gain_uncertainties_match_the_scatter_over_noise_seeds(seq_psb: Path
         fitter = _fitter(
             seq_psb,
             series,
-            fit_corrector_gains=False,
+            sigma_corrector=None,
             sigma_bpm=0.1,
             knob_sigmas={"dx": 1e-9, "dy": 1e-9},
             kick_prefix="kbr3",
@@ -447,12 +445,11 @@ def test_common_pt_shift_is_recovered_from_absolute_orbits(seq_psb: Path) -> Non
                 label=f"pt{pt:+g}",
             )
         )
-    fitter = CalibratedClosedOrbitFitter(
+    fitter = ClosedOrbitFitter(
         accelerator=PSB(ring=3, sequence_file=seq_psb, optimise_energy=True, **KWARGS),
         sequence_config=SequenceConfig(magnet_range="$start/$end"),
         series=series,
         lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        fit_corrector_gains=False,
         sigma_bpm=0.1,
         knob_sigmas={"dx": 1e-9, "dy": 1e-9, "pt": 1e-2},
         kick_prefix="kbr3",
@@ -482,14 +479,13 @@ def test_pt_shift_is_recovered_with_free_bends_held_at_zero_mean(seq_psb: Path) 
                 label=f"pt{pt:+g}",
             )
         )
-    fitter = CalibratedClosedOrbitFitter(
+    fitter = ClosedOrbitFitter(
         accelerator=PSB(
             ring=3, sequence_file=seq_psb, optimise_energy=True, errors={"bend": {"k0"}}, **KWARGS
         ),
         sequence_config=SequenceConfig(magnet_range="$start/$end"),
         series=series,
         lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        fit_corrector_gains=False,
         sigma_bpm=0.1,
         knob_sigmas={"dx": 1e-9, "dy": 1e-9, "pt": 1e-2, "dk0l": 1e-3},
         zero_mean_knob_pattern=r".*\.dk0l",
@@ -504,3 +500,26 @@ def test_pt_shift_is_recovered_with_free_bends_held_at_zero_mean(seq_psb: Path) 
     assert len(bends) > 1
     assert result.fit_knobs["pt"] == pytest.approx(shift, abs=2e-6)
     assert np.mean(bends) == pytest.approx(0.0, abs=1e-8)
+
+
+def _mapped_shared_blocks() -> list[str]:
+    """Shared-memory blocks mapped by this process."""
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    return [line for line in maps if "/dev/shm/psm_" in line]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/self/maps")
+def test_a_finished_fit_keeps_no_worker_block_mapped(seq_k: Path) -> None:
+    """Neither a standalone fit nor its part of a joint fit keeps a worker's block mapped."""
+    series = [_series(seq_k, _truth(seq_k, seed=7), "nominal", "k_dhz2l4")]
+    fitter = _fitter(seq_k, series, output_config=OutputConfig(write_run_log=False))
+    try:
+        fitter.run()
+        assert fitter.extra_result
+        assert _mapped_shared_blocks() == []
+        with fitter.joint_objective() as objective:
+            assert objective.problem.evaluate(objective.initial, 0) is not None
+            assert _mapped_shared_blocks() == []
+        assert _mapped_shared_blocks() == []
+    finally:
+        fitter.close()

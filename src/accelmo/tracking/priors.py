@@ -27,7 +27,10 @@ def prior_widths(
     """
     default = np.zeros(len(knob_sigma))
     default[len(knob_sigma) - len(readout_names) :] = readout_sigmas(
-        readout_names, parameters.bpm_gain_sigma, parameters.bpm_roll_sigma
+        readout_names,
+        parameters.bpm_gain_sigma,
+        parameters.bpm_roll_sigma,
+        parameters.bpm_offset_sigma,
     )
     return np.where(knob_sigma > 0, knob_sigma, default)
 

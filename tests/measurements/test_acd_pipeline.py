@@ -6,12 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from accelmo.analysis.acd_optics import ACDOpticsAnalysisConfig, long_frame_to_tbt_data
 from accelmo.tracking.data_manager import FileTracks
-from tests.measurements.acd_pipeline import (
-    ACDOpticsAnalysisConfig,
-    long_frame_to_tbt_data,
-    run_driven_and_compensated_optics,
-)
+from tests.measurements.acd_pipeline import run_driven_and_compensated_optics
 
 
 def test_long_frame_to_tbt_data_preserves_name_and_turn_order() -> None:
@@ -41,7 +38,7 @@ def test_run_driven_optics_rejects_harpy_cleaning(tmp_path: Path) -> None:
         }
     )
 
-    with pytest.raises(ValueError, match="Harpy/OMC3 cleaning is disabled"):
+    with pytest.raises(ValueError, match="Harpy cleaning is disabled"):
         run_driven_and_compensated_optics(
             [(Path("input.sdds"), frame)],
             output_dir=tmp_path,
@@ -69,16 +66,19 @@ def _acd_tracks() -> FileTracks:
             "var_py": np.array([[6.0]]),
         },
         kick_plane="xy",
+        file_start=0,
     )
 
 
 def _reconstruction() -> pd.DataFrame:
-    """A reconstruction in file-local turn numbering, naming markers in upper case."""
+    """A reconstruction in the file's turn numbering, naming markers in upper case."""
     return pd.DataFrame(
         {
             "turn": [0],
             "name": ["ACD_BEFORE"],
+            "x": [10.0],
             "px": [20.0],
+            "y": [30.0],
             "py": [40.0],
             "var_px": [50.0],
             "var_py": [60.0],
@@ -86,12 +86,13 @@ def _reconstruction() -> pd.DataFrame:
     )
 
 
-def test_updated_momenta_match_markers_case_insensitively_and_keep_positions() -> None:
-    updated = _acd_tracks().with_updated_momenta(_reconstruction())
+def test_updated_states_match_markers_case_insensitively_and_move_positions() -> None:
+    updated = _acd_tracks().with_updated_states(_reconstruction())
 
     assert updated.values["px"][0, 0] == 20.0
     assert updated.values["py"][0, 0] == 40.0
     assert updated.values["var_px"][0, 0] == 50.0
-    # An ACD refresh moves momenta only; the marker positions are unchanged.
-    assert updated.values["x"][0, 0] == 1.0
-    assert updated.values["y"][0, 0] == 3.0
+    # The marker positions come from the BPMs through the model and the gains, so they move too.
+    assert updated.values["x"][0, 0] == 10.0
+    assert updated.values["y"][0, 0] == 30.0
+    assert updated.values["var_x"][0, 0] == 0.5

@@ -44,12 +44,31 @@ jobs:
     secrets: inherit
 
   integration:
-    name: Slow integration
+    name: Slow integration (${{ matrix.shard }})
     needs: fast
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: noise
+            args: >-
+              tests/training/controller/test_controller_noise_matrix.py
+              tests/training/controller/test_controller_hessian.py
+          - shard: calibration
+            args: >-
+              tests/training/controller/test_controller_sps_acd.py
+              tests/training/controller/test_uncertainty_calibration.py
+          - shard: rest
+            args: >-
+              --ignore=tests/training/controller/test_controller_noise_matrix.py
+              --ignore=tests/training/controller/test_controller_hessian.py
+              --ignore=tests/training/controller/test_controller_sps_acd.py
+              --ignore=tests/training/controller/test_uncertainty_calibration.py
     uses: ./.github/workflows/_pytest.yml
     with:
       markers: "slow and not regression and not convergence"
       coverage-flag: integration
+      pytest-args: ${{ matrix.args }}
     secrets: inherit
 
   convergence:

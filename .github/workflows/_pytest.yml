@@ -12,6 +12,11 @@ on:
         required: false
         default: ""
 
+      pytest-args:
+        type: string
+        required: false
+        default: ""
+
       parallel:
         type: boolean
         required: false
@@ -37,8 +42,11 @@ jobs:
           MARKERS: ${{ inputs.markers }}
           PARALLEL: ${{ inputs.parallel }}
           COVERAGE: ${{ inputs.coverage-flag }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
         run: |
           args=(-ra -m "$MARKERS")
+          read -ra extra <<< "$PYTEST_ARGS"
+          args+=("${extra[@]}")
 
           if [[ "$PARALLEL" == "true" ]]; then
             args+=(-n auto)
@@ -59,7 +67,8 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: accelmo/coverage.xml
+          working-directory: accelmo
+          files: coverage.xml
           disable_search: true
           flags: ${{ inputs.coverage-flag }}
           name: ${{ inputs.coverage-flag }}

@@ -27,7 +27,7 @@ class WorkerPool(Generic[MetadataT]):
     """Worker processes, their pipes and, for tracking workers, their metadata.
 
     ``metadata`` and ``particle_counts`` are parallel to ``workers`` when filled;
-    pools whose workers need neither (closed-twiss) leave them empty.
+    pools whose workers need neither (closed orbit) leave them empty.
     """
 
     conns: list[Connection] = field(default_factory=list)

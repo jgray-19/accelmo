@@ -18,13 +18,11 @@ Two families of fit are provided:
      - Turn-by-turn BPM data tracked through the model
      - :class:`~accelmo.tracking.fitter.TrackingFitter`
    * - Closed orbit
-     - Closed orbit and phase advance, at one or more machine states
-     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`,
-       :class:`~accelmo.poco.calibrated.CalibratedClosedOrbitFitter`
-   * - Closed twiss
-     - Closed orbit, phase advance, beta and dispersion
-     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter` with
-       :func:`~accelmo.poco.closed_orbit.closed_twiss_series`
+     - Closed orbits, at one or more machine states
+     - :class:`~accelmo.poco.closed_orbit.ClosedOrbitFitter`
+   * - Optics
+     - Measured phase advance, beta, dispersion, tunes and coupling
+     - :class:`~accelmo.optics.fitter.OpticsFitter`
 
 All fitters return a :class:`~accelmo.fitting.results.FitResult`.
 
@@ -95,10 +93,11 @@ and ``fcc_loco``).
    fit_families
    measurement_data
    loss_and_uncertainty
+   correction
    tracking_tour
    architecture
    backends
-   start_gain_chain_rule
+   start_chain_rule
    api_reference
 
 .. toctree::

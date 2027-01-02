@@ -56,6 +56,7 @@ class PlainTrackingEngine(ParticleStarts):
             initial_model_values=init_knobs,
             file_index=plan.file_index,
             b2_errors=config.b2_errors,
+            acd_markers=geometry.anchor_mode == "acd",
         )
         self.model.cycle_to_start(geometry.cycle_target)
         self.model.recount_bpms()

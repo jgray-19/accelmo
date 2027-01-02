@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -101,7 +102,7 @@ def test_lhc_all_optimisation_combinations_select_expected_knob_list(
     """All LHC optimisation selections should map to the right knob list."""
     accelerator = LHC(
         beam=1,
-        kinetic_energy=KE,
+        energy=KE,
         sequence_file=str(seq_b1),
         errors=errors,
         misalignments=misalignments,
@@ -123,3 +124,45 @@ def test_lhc_all_optimisation_combinations_select_expected_knob_list(
         expected_knob_list.append("pt")
 
     assert actual_knob_list == expected_knob_list
+
+
+@pytest.mark.parametrize(
+    ("k1", "fitted"),
+    [(0.0, False), (6e-8, False), (-6e-8, False), (1.2e-5, True), (-1.2e-5, True)],
+)
+def test_off_quadrupole_is_not_fitted(seq_b1: Path, k1: float, fitted: bool) -> None:
+    """A circuit logged at its residual (up to 6e-8 m^-2) is off and carries no knob."""
+    accelerator = LHC(beam=1, energy=KE, sequence_file=str(seq_b1), errors={"other_quad": {"k1"}})
+    interface = MadInterface(accelerator, machine_state={"kq4.l5b1": k1}, create_knobs=True)
+
+    assert ("MQY.4L5.B1.dk1l" in interface.knob_names) is fitted
+
+
+@pytest.mark.parametrize("beam", [1, 2])
+def test_each_mqt_circuit_has_one_knob_on_its_own_magnets(beam: int, request) -> None:
+    """The knob of an arc trim circuit moves exactly the magnets the sequence wires to it."""
+    sequence = request.getfixturevalue(f"seq_b{beam}")
+    wiring = re.findall(
+        r"(?im)^\s*(mqt\.\w+\.b\d)\s*:\s*mqt\b.*?k1\s*:=\s*(kqt[fd]\.a\d\db\d)",
+        sequence.read_text(),
+    )
+    circuits: dict[str, set[str]] = {}
+    for magnet, circuit in wiring:
+        circuits.setdefault(circuit.upper(), set()).add(magnet.upper())
+    accelerator = LHC(
+        beam=beam,
+        seq_dir=1,
+        energy=KE,
+        sequence_file=str(sequence),
+        errors={"mqt": {"k1"}},
+    )
+    powered = {circuit.lower(): 1e-4 for circuit in circuits}
+    interface = MadInterface(accelerator, machine_state=powered, create_knobs=True)
+
+    assert len(circuits) == 16
+    assert {k for k in interface.knob_names if k.startswith("KQT")} == {
+        f"{circuit}.dk1l" for circuit in circuits
+    }
+    for circuit, magnets in circuits.items():
+        expanded = accelerator.expand_knobs({f"{circuit}.dk1l": 1.0})
+        assert set(expanded) == {f"{magnet}.dk1l" for magnet in magnets}

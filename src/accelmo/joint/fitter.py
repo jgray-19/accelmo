@@ -11,7 +11,8 @@ Linking, by parameter name:
 * a member's private parameters (particle starts, per-file kicks) are its own.
 
 Priors apply once per linked parameter: where members give different widths or the same
-constraint, the first member's wins.
+constraint, the first member's wins. A prior on the lattice itself (natural tunes) applies once
+per ``working_point``.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
+from accelmo.analysis.scoring import score_result
 from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
 from accelmo.fitting.priors import Priors, ridge_prior
 from accelmo.fitting.uncertainty import covariance
@@ -52,9 +54,9 @@ class JointMember:
 class _MappedPrior:
     """A member's prior, acting on its slots of the joint parameter vector."""
 
-    def __init__(self, prior: Prior, slot: np.ndarray, n_params: int) -> None:
-        self.prior, self.slot, self.n_params = prior, slot, n_params
-        self.name = prior.name
+    def __init__(self, prior: Prior, name: str, slot: np.ndarray, n_params: int) -> None:
+        self.prior, self.name, self.slot, self.n_params = prior, name, slot, n_params
+        self.per_working_point = prior.per_working_point
 
     def residual(self, params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         r, jac = self.prior.residual(params[self.slot])
@@ -72,7 +74,7 @@ class _JointProblem(LMProblem):
         working_points: Mapping[str, str],
         link: Sequence[str],
     ) -> None:
-        self.objectives = objectives
+        self.objectives, self.working_points = objectives, working_points
 
         def joint_name(label: str, name: str) -> str:
             if name in objectives[label].private:
@@ -109,10 +111,13 @@ class _JointProblem(LMProblem):
             new = (widths[slot] == 0) & (objective.widths > 0)
             widths[slot[new]] = objective.widths[new]
             for prior in objective.priors:
-                mapped = _MappedPrior(prior, slot, n)
+                name = prior.name
+                if prior.per_working_point:
+                    name = f"{self.working_points[label]}:{name}"
+                mapped = _MappedPrior(prior, name, slot, n)
                 support = set(np.flatnonzero(mapped.residual(params)[1].any(axis=0)).tolist())
-                if not any(name == mapped.name and support & used for name, used, _ in others):
-                    others.append((mapped.name, support, mapped))
+                if not any(other == name and support & used for other, used, _ in others):
+                    others.append((name, support, mapped))
         width = [ridge_prior("width", widths)] if widths.any() else []
         return Priors(width + [prior for *_, prior in others], n)
 
@@ -147,10 +152,14 @@ class _JointProblem(LMProblem):
             full[np.ix_(slot, slot)] = point.hessian
             hessian += full
             hessians[label], points[label] = full, point
-        return LMPoint(loss, grad, hessian, extra=(hessians, points))
+        pending = sum(point.pending for point in points.values())
+        return LMPoint(loss, grad, hessian, extra=(hessians, points), pending=pending)
 
     def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
         self.best_hessians, points = point.extra
+        for label, objective in self.objectives.items():
+            objective.problem.on_accept(params[self.slots[label]], points[label])
+        point.loss = self.priors.loss(params) + sum(p.loss for p in points.values())
         logger.info(
             "Joint chi2 %.6e (%s)",
             point.loss,
@@ -165,13 +174,6 @@ class _JointProblem(LMProblem):
                 params[self.slots[label]], point.extra[1][label]
             ).items()
         }
-
-    def refresh(self, params: np.ndarray) -> bool:
-        changed = [
-            objective.problem.refresh(params[self.slots[label]])
-            for label, objective in self.objectives.items()
-        ]
-        return any(changed)
 
 
 @dataclass
@@ -249,10 +251,32 @@ class JointFitter:
             label: pd.DataFrame(0.5 * h, names, names) for label, h in problem.best_hessians.items()
         }
         normals["prior"] = pd.DataFrame(0.5 * problem.priors.terms(best)[2], names, names)
-        return JointResult(
+        result = JointResult(
             params=dict(zip(names, best.tolist(), strict=True)),
             members=problem.members,
             covariance=pd.DataFrame(covariance(0.5 * optimiser.best_hessian), names, names),
             normals=normals,
             diagnostics=diagnostics,
+        )
+        for label, member in self.members.items():
+            self._score(label, member.fitter, result)
+        return result
+
+    def _score(self, label: str, fitter, result: JointResult) -> None:
+        own = [name for name in result.members[label] if name in fitter.machine.knob_names]
+        joint = [result.members[label][name] for name in own]
+        covariance = result.covariance.loc[joint, joint].set_axis(own).set_axis(own, axis=1)
+        if hasattr(fitter, "details"):
+            machine_state = next((d.machine_state for d in fitter.details if d.machine_state), None)
+            b2_errors = next((d.b2_errors for d in fitter.details if d.b2_errors), None)
+        else:
+            machine_state, b2_errors = fitter.machine_state, fitter.b2_errors
+        score_result(
+            fitter.machine.accelerator,
+            fitter.machine.output_config,
+            {name: result.params[result.members[label][name]] for name in own},
+            covariance,
+            name=label,
+            machine_state=machine_state,
+            b2_errors=b2_errors,
         )

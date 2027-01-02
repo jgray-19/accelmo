@@ -1,20 +1,9 @@
 import numpy as np
 import pytest
-from scipy.linalg import block_diag
 
 from accelmo.fitting.bpm_readout import readout_matrices
-from accelmo.fitting.priors import ZERO_MEAN_SIGMA, Priors, mean_prior
-from accelmo.poco.calibration import (
-    CalibrationBlocks,
-    add_series,
-    apply_prior,
-    back_substitute,
-    calibration_priors,
-    full_system,
-    joint_covariance,
-    prior_loss,
-    reduce_blocks,
-)
+from accelmo.poco import calibration
+from accelmo.poco.calibration import add_calibrated, mirror_upper
 
 rng = np.random.default_rng(0)
 N_OBS, N_BPM, N_Q, N_G = 2, 7, 5, 3
@@ -86,18 +75,21 @@ def residual_vector(q, g, b):
     return np.concatenate([r.ravel() for r in res])
 
 
-def blocks_at(q, g, b):
+def system_at(q, g, b):
+    """``(chi², gradient, JᵀWJ)`` over ``(q, g, b)`` of every series."""
     k = len(b) // N_BPM
-    blocks = CalibrationBlocks(N_Q, N_G, len(b), k)
     params = b.reshape(N_BPM, k)
     m, dm, _ = readout_matrices(params[:, : n_matrix(k)])
     offset = np.zeros((N_BPM, 2))
     for i, plane in enumerate(OFFSET_PLANES[k]):
         offset[:, plane] = params[:, 3 + i]
+    n = N_Q + N_G + len(b)
+    loss, grad, normal = 0.0, np.zeros(n), np.zeros((n, n))
     for s in SERIES:
         orb, jac, d_gain = orbit(s, q, g)
-        add_series(
-            blocks,
+        loss += add_calibrated(
+            normal,
+            grad,
             orb,
             jac,
             d_gain[..., None],
@@ -107,9 +99,10 @@ def blocks_at(q, g, b):
             (m, dm, offset, list(OFFSET_PLANES[k])),
             np.arange(N_BPM),
             [s["corr"]],
+            N_G,
         )
-    blocks.symmetrise()
-    return blocks
+    mirror_upper(normal)
+    return loss, grad, normal
 
 
 def point(per_bpm):
@@ -120,30 +113,28 @@ def point(per_bpm):
     )
 
 
-def dense_bb(blocks):
-    return block_diag(*blocks.hess_bb)
-
-
 @pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
-def test_blocks_match_finite_difference(per_bpm):
+def test_gradient_matches_finite_difference(per_bpm):
     q, g, b = point(per_bpm)
-    blocks = blocks_at(q, g, b)
+    loss0, grad, _ = system_at(q, g, b)
     p0 = np.concatenate([q, g, b])
 
     def loss(p):
         r = residual_vector(p[:N_Q], p[N_Q : N_Q + N_G], p[N_Q + N_G :])
         return float(r @ r)
 
-    assert np.isclose(blocks.loss, loss(p0))
-    grad = np.concatenate([blocks.grad_u, blocks.grad_b])
+    assert np.isclose(loss0, loss(p0))
     fd = np.array([(loss(p0 + e) - loss(p0 - e)) / 2e-6 for e in np.eye(len(p0)) * 1e-6])
     assert np.allclose(grad, fd, rtol=1e-5, atol=1e-7)
 
 
+@pytest.mark.parametrize("mirror_rows", [3, 512])
 @pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
-def test_gauss_newton_hessian_matches_jacobian(per_bpm):
+def test_gauss_newton_matrix_matches_jacobian(per_bpm, mirror_rows, monkeypatch):
+    """Every block of the dense matrix, mirrored in chunks of fewer rows than it has too."""
+    monkeypatch.setattr(calibration, "MIRROR_ROWS", mirror_rows)
     q, g, b = point(per_bpm)
-    blocks = blocks_at(q, g, b)
+    _, _, normal = system_at(q, g, b)
     p0 = np.concatenate([q, g, b])
     jac = np.array(
         [
@@ -155,118 +146,8 @@ def test_gauss_newton_hessian_matches_jacobian(per_bpm):
             for e in np.eye(len(p0)) * 1e-6
         ]
     ).T
-    hess = 2.0 * jac.T @ jac
-    n_u = N_Q + N_G
-    assert np.allclose(blocks.hess_uu, hess[:n_u, :n_u], rtol=1e-5, atol=1e-7)
-    assert np.allclose(blocks.hess_ub, hess[:n_u, n_u:], rtol=1e-5, atol=1e-7)
-    # One BPM's readout only touches its own readings: the b block is block diagonal.
-    assert np.allclose(dense_bb(blocks), hess[n_u:, n_u:], rtol=1e-5, atol=1e-7)
-
-
-@pytest.mark.parametrize("per_bpm", [2, 3, 4, 5])
-def test_schur_step_equals_dense_step(per_bpm):
-    q, g, b = point(per_bpm)
-    blocks = blocks_at(q, g, b)
-    # the g/b scale degeneracy needs the prior
-    apply_prior(
-        blocks, np.concatenate([q, g]), b, calibration_priors(N_Q, N_G, 0.01), np.full(len(b), 1e4)
-    )
-    n_u = N_Q + N_G
-    hess = np.block([[blocks.hess_uu, blocks.hess_ub], [blocks.hess_ub.T, dense_bb(blocks)]])
-    grad = np.concatenate([blocks.grad_u, blocks.grad_b])
-    dense = np.linalg.solve(hess, -grad)
-    g_r, h_r = reduce_blocks(blocks)
-    du = np.linalg.solve(h_r, -g_r)
-    db = back_substitute(blocks, du)
-    assert np.allclose(du, dense[:n_u])
-    assert np.allclose(db, dense[n_u:])
-
-
-@pytest.mark.parametrize("sigma", [0.1, ZERO_MEAN_SIGMA], ids=["loose", "tight"])
-@pytest.mark.parametrize("per_bpm", [2, 3])
-@pytest.mark.parametrize("planes", [(1,), (0, 1), (2,), (1, 2)], ids=["y", "xy", "roll", "y-roll"])
-def test_mean_prior_step_equals_dense_step(per_bpm, planes, sigma):
-    """A mean prior on a gain (or roll) couples every BPM: the Schur step and covariance are the dense ones."""
-    if max(planes) >= per_bpm:
-        pytest.skip("rolls need per_bpm 3")
-    q, g, b = point(per_bpm)
-    blocks = blocks_at(q, g, b)
-    n_u, n_b = N_Q + N_G, len(b)
-    groups = [np.arange(plane, n_b, per_bpm) for plane in planes]
-    b_priors = Priors([mean_prior("mean", group, n_b, sigma) for group in groups], n_b)
-    apply_prior(
-        blocks,
-        np.concatenate([q, g]),
-        b,
-        calibration_priors(N_Q, N_G, 0.01),
-        np.full(n_b, 1e4),
-        b_priors=b_priors,
-    )
-    rows = np.zeros((len(groups), n_b))
-    for row, group in zip(rows, groups, strict=True):
-        row[group] = 1.0 / len(group)
-    hess = np.block([[blocks.hess_uu, blocks.hess_ub], [blocks.hess_ub.T, dense_bb(blocks)]])
-    hess[n_u:, n_u:] += 2.0 * rows.T @ rows / sigma**2
-    # The prior's gradient and loss are already in the blocks.
-    grad = np.concatenate([blocks.grad_u, blocks.grad_b])
-    dense = np.linalg.solve(hess, -grad)
-    g_r, h_r = reduce_blocks(blocks)
-    du = np.linalg.solve(h_r, -g_r)
-    db = back_substitute(blocks, du)
-    np.testing.assert_allclose(du, dense[:n_u], rtol=1e-8, atol=1e-12)
-    np.testing.assert_allclose(db, dense[n_u:], rtol=1e-8, atol=1e-12)
-    _, joint = joint_covariance(blocks)
-    cov = np.linalg.inv(hess / 2.0)
-    np.testing.assert_allclose(joint, cov, rtol=1e-8, atol=1e-10 * np.abs(cov).max())
-    full_grad, full_hess = full_system(blocks)
-    np.testing.assert_allclose(full_grad, grad, rtol=1e-14)
-    np.testing.assert_allclose(full_hess, hess, rtol=1e-12)
-
-
-def test_mean_prior_adds_its_loss_and_gradient():
-    q, g, b = point(2)
-    base, with_prior = blocks_at(q, g, b), blocks_at(q, g, b)
-    group = np.arange(0, len(b), 2)
-    b_priors = Priors([mean_prior("mean", group, len(b), 0.1)], len(b))
-    u, free = np.concatenate([q, g]), Priors([], N_Q + N_G)
-    apply_prior(with_prior, u, b, free, np.zeros(len(b)), b_priors=b_priors)
-    mean = b[group].mean()
-    assert with_prior.loss - base.loss == pytest.approx((mean / 0.1) ** 2)
-    expected = np.zeros(len(b))
-    expected[group] = 2.0 * mean / 0.1**2 / len(group)
-    np.testing.assert_allclose(with_prior.grad_b - base.grad_b, expected, atol=1e-12)
-
-
-def test_quad_prior_matches_finite_difference_and_leaves_zero_sigma_free():
-    q, g, b = point(2)
-    sigma_q = np.array([0.5, 0.0, 2.0, 0.1, 0.0])
-    base = blocks_at(q, g, b)
-    with_prior = blocks_at(q, g, b)
-    priors = calibration_priors(N_Q, N_G, 0.0, sigma_q)
-    apply_prior(with_prior, np.concatenate([q, g]), b, priors, np.zeros(len(b)))
-    free = sigma_q == 0
-    expected = np.sum((q[~free] / sigma_q[~free]) ** 2)
-    assert np.isclose(with_prior.loss - base.loss, expected)
-    d_grad = (with_prior.grad_u - base.grad_u)[:N_Q]
-    assert np.allclose(d_grad, 2 * np.where(free, 0.0, q / np.where(free, 1.0, sigma_q) ** 2))
-    d_hess = (with_prior.hess_uu - base.hess_uu)[:N_Q, :N_Q]
-    assert np.allclose(d_hess, np.diag(2 / np.where(free, np.inf, sigma_q) ** 2))
-
-
-def test_prior_loss_matches_what_apply_prior_adds():
-    """A loss-only trial evaluation adds exactly the loss the full evaluation adds."""
-    rng = np.random.default_rng(3)
-    n_q, n_g, n_b = 5, 3, 8
-    u, b = rng.normal(size=n_q + n_g), rng.normal(size=n_b)
-    ridge_b = np.full(n_b, 1 / 0.03**2)
-    sigma_q = np.array([0.5, 0.0, 1.0, 2.0, 0.1])
-    full = CalibrationBlocks(n_q, n_g, n_b)
-    full.loss = 12.5
-    priors = calibration_priors(n_q, n_g, 0.02, sigma_q, zero_mean=np.array([0, 2]))
-    b_priors = Priors([mean_prior("mean", np.arange(0, n_b, 2), n_b, 0.1)], n_b)
-    apply_prior(full, u, b, priors, ridge_b, b_priors=b_priors)
-    added = prior_loss(u, b, priors, ridge_b, b_priors=b_priors)
-    assert 12.5 + added == pytest.approx(full.loss, rel=1e-14)
+    np.testing.assert_array_equal(normal, normal.T)
+    assert np.allclose(normal, jac.T @ jac, rtol=1e-5, atol=1e-7)
 
 
 def test_knob_sigma_array_resolves_names_then_terminal_attributes() -> None:

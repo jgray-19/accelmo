@@ -98,7 +98,7 @@ def generate_closed_orbit(
     """Generate closed orbit (name, s, x, y) from MAD-NG twiss."""
     accelerator = LHC(
         beam=beam,
-        kinetic_energy=PC,
+        energy=PC,
         sequence_file=sequence_file,
         seq_dir=seq_dir,
     )

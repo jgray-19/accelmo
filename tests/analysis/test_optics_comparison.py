@@ -27,6 +27,7 @@ from accelmo.analysis.optics_comparison import (
     rms_percent,
 )
 from accelmo.backend import get_backend
+from accelmo.backend.protocol import END_MARKER
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
 
@@ -80,13 +81,11 @@ def _engine(accelerator: PSB, kind: str):
     config = WorkerConfig(
         accelerator=accelerator, magnet_range=MAGNET_RANGE, machine_state=CORRECTOR_STATE
     )
-    engine = backend.ClosedOrbitEngine(
+    engine = backend.OpticsEngine(
         config,
         dict.fromkeys(names, 0.0),
         optics_names=list(OBSERVABLES[kind]),
-        orbit_coords=[],
-        worker_id=0,
-        observe_end=kind == "tune",
+        observe=(END_MARKER,) if kind == "tune" else (),
     )
     engine.set_pt(0.0)
     return engine, names
@@ -205,14 +204,46 @@ def test_compare_gives_relative_difference_and_quadrature_sigma() -> None:
     }
     result = compare(prediction, measured)
     np.testing.assert_allclose(result["x"].difference, [0.5, 1.0], rtol=0, atol=1e-15)
-    np.testing.assert_allclose(result["x"].relative, [0.1, 0.2], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(result["x"].relative, [0.5 / 5.5, 1.0 / 6.0], rtol=0, atol=1e-15)
     np.testing.assert_allclose(result["x"].sigma, [0.5, 0.5], rtol=0, atol=1e-15)
     np.testing.assert_allclose(result["y"].sigma, [0.4, 0.4], rtol=0, atol=1e-15)
     assert rms_percent(result["x"]) == pytest.approx(
-        100 * np.sqrt((0.1**2 + 0.2**2) / 2), abs=1e-12
+        100 * np.sqrt(((0.5 / 5.5) ** 2 + (1.0 / 6.0) ** 2) / 2), abs=1e-12
     )
-    np.testing.assert_allclose(result["x"].relative_sigma, [0.1, 0.1], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(
+        result["x"].relative_sigma,
+        np.hypot([0.3 * 5.0 / 5.5**2, 0.3 * 5.0 / 6.0**2], [0.4 / 5.5, 0.4 / 6.0]),
+        rtol=0,
+        atol=1e-15,
+    )
     assert isinstance(result["x"], Comparison)
+
+
+def test_compare_wraps_a_phase_advance_above_half_a_turn() -> None:
+    pairs = [("A", "B"), ("B", "C")]
+    # The model advance is folded into (-0.5, 0.5]; omc3 writes it in [0, 1).
+    prediction = Prediction(pairs, np.array([[-0.29, 0.26], [-0.01, 0.49]]), None)
+    measured = {
+        plane: pd.DataFrame({"value": value, "error": 1e-3}, index=pd.MultiIndex.from_tuples(pairs))
+        for plane, value in (("x", [0.70, 0.25]), ("y", [0.98, -0.49]))
+    }
+    result = compare(prediction, measured)
+    np.testing.assert_allclose(result["x"].difference, [0.01, 0.01], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(result["y"].difference, [0.01, -0.02], rtol=0, atol=1e-12)
+
+
+def test_compare_matches_pairs_listed_against_the_tracked_order() -> None:
+    model = [("A", "B"), ("B", "C")]
+    prediction = Prediction(model, np.array([[0.21, 0.32], [0.41, 0.52]]), None)
+    index = pd.MultiIndex.from_tuples([("C", "B"), ("B", "A")])
+    measured = {
+        plane: pd.DataFrame({"value": value, "error": [0.01, 0.01]}, index=index)
+        for plane, value in (("x", [0.3, 0.2]), ("y", [0.5, 0.4]))
+    }
+    result = compare(prediction, measured)
+    for plane, difference in (("x", [0.01, 0.02]), ("y", [0.01, 0.02])):
+        assert result[plane].points == model
+        np.testing.assert_allclose(result[plane].difference, difference, rtol=0, atol=1e-15)
 
 
 def test_model_tune_is_the_twiss_tune(seq_psb: Path) -> None:

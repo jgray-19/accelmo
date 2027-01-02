@@ -13,7 +13,7 @@ import concurrent.futures
 import logging
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -56,13 +56,15 @@ class FileTracks:
     ``markers[j]``. Markers are in ring order cycled to the BPM the file's turns
     were recorded from, so a contiguous tracking range maps to a monotonic column
     sequence that crosses the ring boundary exactly once -- which is how the
-    payload builder infers per-turn wraps.
+    payload builder infers per-turn wraps. ``turns`` are global; ``file_start`` is the
+    number of the first one in the file itself.
     """
 
     turns: np.ndarray
     markers: list[str]
     values: dict[str, np.ndarray]
     kick_plane: str
+    file_start: int
 
     turn_row: dict[int, int] = field(init=False)
     marker_col: dict[str, int] = field(init=False)
@@ -84,20 +86,21 @@ class FileTracks:
         """Return the grid columns for the given marker names."""
         return np.array([self.marker_col[m] for m in markers], dtype=np.int64)
 
-    def with_updated_momenta(self, reconstructed: pd.DataFrame) -> FileTracks:
-        """Return a copy with ``px``/``py`` (and their variances) patched.
+    def with_updated_states(self, reconstructed: pd.DataFrame) -> FileTracks:
+        """Return a copy with the coordinates (and variances) of ``reconstructed`` patched in.
 
-        ``reconstructed`` is a long-form frame of ``turn, name, px, py, var_px,
-        var_py`` in file-local turn numbering, as produced by the momentum
+        ``reconstructed`` is a long-form frame of ``turn, name`` and any of
+        :data:`GRID_COLUMNS` with the turn numbers of the file itself, as produced by the
         reconstruction. Names are matched case-insensitively; rows naming a
         marker or turn this file does not hold are ignored, and markers the
-        reconstruction does not cover keep their existing momenta.
+        reconstruction does not cover keep their existing values.
         """
         upper_to_col = {name.upper(): col for name, col in self.marker_col.items()}
         values = {name: array.copy() for name, array in self.values.items()}
 
         frame = pd.DataFrame(reconstructed)
-        rows = [self.turn_row.get(int(t) + self.first_turn) for t in frame["turn"]]
+        shift = self.first_turn - self.file_start
+        rows = [self.turn_row.get(int(t) + shift) for t in frame["turn"]]
         cols = [upper_to_col.get(str(name).upper()) for name in frame["name"]]
         keep = [i for i, (r, c) in enumerate(zip(rows, cols)) if r is not None and c is not None]
         if not keep:
@@ -105,17 +108,12 @@ class FileTracks:
 
         row_idx = np.array([rows[i] for i in keep], dtype=np.int64)
         col_idx = np.array([cols[i] for i in keep], dtype=np.int64)
-        for column in ("px", "py", "var_px", "var_py"):
+        for column in (c for c in GRID_COLUMNS if c in frame):
             updated = frame[column].to_numpy(dtype="float64")[keep]
             present = ~np.isnan(updated)
             values[column][row_idx[present], col_idx[present]] = updated[present]
 
-        return FileTracks(
-            turns=self.turns,
-            markers=self.markers,
-            values=values,
-            kick_plane=self.kick_plane,
-        )
+        return replace(self, values=values)
 
 
 def infer_kick_plane(frame: pd.DataFrame) -> str:
@@ -313,8 +311,8 @@ class DataManager:
         self.file_map = {}
         offset = 0
         for file_idx, frame in enumerate(frames):
-            frame = frame.copy()
-            frame["turn"] = (frame["turn"] - int(frame["turn"].min()) + offset).astype("int32")
+            frame, file_start = frame.copy(), int(frame["turn"].min())
+            frame["turn"] = (frame["turn"] - file_start + offset).astype("int32")
             offset = int(frame["turn"].max()) + 1
 
             per_turn = frame[["turn", "bunch_number"]].drop_duplicates("turn")
@@ -332,6 +330,7 @@ class DataManager:
                 markers=markers,
                 values=values,
                 kick_plane=infer_kick_plane(frame),
+                file_start=file_start,
             )
             self.file_map.update(dict.fromkeys((int(t) for t in turns), file_idx))
 
@@ -344,22 +343,32 @@ class DataManager:
             ),
         )
 
-    def with_updated_momenta(
+    def with_updated_states(
         self, reconstructions: dict[int, pd.DataFrame]
     ) -> dict[int, FileTracks]:
-        """Return the track grids with reconstructed momenta patched in.
+        """Return the track grids with the reconstructed states patched in.
 
         Files absent from ``reconstructions`` are passed through unchanged, so a
-        reconstruction that failed for one file this epoch keeps its last momenta.
+        reconstruction that failed for one file this epoch keeps its last states.
         """
         return {
-            idx: tracks.with_updated_momenta(reconstructions[idx])
+            idx: tracks.with_updated_states(reconstructions[idx])
             if idx in reconstructions
             else tracks
             for idx, tracks in self.tracks.items()
         }
 
     # ---------- Turn batching ----------
+
+    def split_training_turns(self, num_workers: int, workers_per_batch: int) -> None:
+        """Split the training turns into the turn batches that keep ``num_workers`` workers busy."""
+        self.turn_batches = plan_turn_batches(
+            self.train_turns,
+            self.file_map,
+            num_workers=num_workers,
+            workers_per_batch=workers_per_batch,
+            shuffle_turns=self.shuffle_turns,
+        )
 
     def prepare_turn_batches(self, workers_per_batch: int) -> None:
         """Split the turns into training and validation batches; one training batch fans out to
@@ -398,18 +407,15 @@ class DataManager:
         train_turns = sample_turns(
             train_turns, self.file_map, self.tracking_data.data_fraction, self.shuffle_turns
         )
+        validation_turns = sample_turns(
+            validation_turns, self.file_map, self.tracking_data.data_fraction, self.shuffle_turns
+        )
         self.validation_turn_batches = [
             turns
             for _, turns in sorted(group_turns_by_file(validation_turns, self.file_map).items())
         ]
-        self.turn_batches = plan_turn_batches(
-            train_turns,
-            self.file_map,
-            num_workers=self.num_workers,
-            workers_per_batch=workers_per_batch,
-            num_batches=self.tracking_data.num_batches,
-            shuffle_turns=self.shuffle_turns,
-        )
+        self.train_turns = train_turns
+        self.split_training_turns(self.num_workers, workers_per_batch)
         LOGGER.debug(
             "Turn usage: %d training, %d held-out validation of %d available",
             sum(len(batch) for batch in self.turn_batches),

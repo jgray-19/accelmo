@@ -2,7 +2,7 @@
 
 :class:`TrackingFitter` takes a plan (:mod:`accelmo.tracking.plans`) saying what is tracked. It
 shares the machine setup, worker pool and results of :mod:`accelmo.fitting` with the closed-orbit
-and closed-twiss fitters of :mod:`accelmo.poco`.
+fitters of :mod:`accelmo.poco`.
 """
 
 from accelmo.tracking.config import (
@@ -13,6 +13,8 @@ from accelmo.tracking.config import (
 )
 from accelmo.tracking.data_manager import DataManager, FileTracks
 from accelmo.tracking.fitter import FitterOptions, TrackingFitter
+from accelmo.tracking.optimisation.loop import EpochState, OptimisationLoop
+from accelmo.tracking.optimisation.scheduler import LRScheduler
 from accelmo.tracking.plans import (
     ACDArcByArcTrackingPlan,
     ACDMultiTurnTrackingPlan,
@@ -24,8 +26,6 @@ from accelmo.tracking.plans import (
 )
 from accelmo.tracking.ranges import extract_bpm_range_names
 from accelmo.tracking.session import TrackingSession
-from accelmo.tracking.sgd.loop import EpochState, SGDLoop
-from accelmo.tracking.sgd.scheduler import LRScheduler
 
 __all__ = [
     "ACDArcByArcTrackingPlan",
@@ -41,7 +41,7 @@ __all__ = [
     "LRScheduler",
     "MeasurementConfig",
     "MeasurementDetails",
-    "SGDLoop",
+    "OptimisationLoop",
     "TrackingFitter",
     "TrackingPlan",
     "TrackingSession",

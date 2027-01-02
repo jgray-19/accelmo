@@ -88,6 +88,8 @@ class TrackingSession:
         self.n_mad_knobs = 0
         #: Per training particle: (file, window start turn - file's first turn, direction).
         self.particle_windows: list[tuple[int, int, int]] = []
+        #: Per particle, training then validation: (file, start row, -1 before / 1 after marker, 0 kicker).
+        self.particle_starts: list[tuple[int, int, int]] = []
         #: Per training particle: variance of x, px, y, py at its closure marker (none: empty).
         self.closure_variances = np.zeros((0, 4))
 
@@ -108,6 +110,22 @@ class TrackingSession:
             for data, config in training_payloads
             for offset in data.start_turn_offsets[: len(data.init_coords)]
         ]
+        if self.parameters.start_bpms is not None:
+            sides = {"_before": -1, "_after": 1}
+            self.particle_starts = []
+            for data, config in training_payloads + validation_payloads:
+                marker = config.geometry.init_point
+                side = next((v for k, v in sides.items() if marker.endswith(k)), None)
+                if config.geometry.anchor_mode == "kicker":
+                    side = 0
+                elif side is None:
+                    raise ValueError(f"start_bpms needs kicker or AC-dipole starts, not {marker}")
+                elif self.parameters.start_drive_tunes is None:
+                    raise ValueError("start_bpms on AC-dipole starts needs start_drive_tunes")
+                self.particle_starts += [
+                    (config.file_idx, int(row), side)
+                    for row in data.start_turn_offsets[: len(data.init_coords)]
+                ]
         if all(data.closure_variances is not None for data, _ in training_payloads):
             self.closure_variances = np.concatenate(
                 [data.closure_variances for data, _ in training_payloads]
@@ -126,6 +144,15 @@ class TrackingSession:
                 len(covered),
                 sum(self.validation.particle_counts),
             )
+
+    @property
+    def batch_particles(self) -> list[int]:
+        """Training particles of every batch, over all workers (each splits its own evenly)."""
+        n = self.tracking_data.num_batches
+        return [
+            sum(count // n + (batch < count % n) for count in self.training.particle_counts)
+            for batch in range(n)
+        ]
 
     def build_payloads(
         self, tracks: dict[int, FileTracks]

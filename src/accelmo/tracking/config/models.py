@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import pandas as pd
+
     from accelmo.machine.machine_state import MachineState
 
 
@@ -28,12 +30,17 @@ class MeasurementDetails:
     measurement data to the boundary it was generated from. Leave it ``None`` to
     use the file's own first recorded BPM; set it when that row order is
     unreliable (for example ACD marker rows written after the BPMs).
+
+    ``orbit_errors`` is how far the file's mean orbit may be from the model's at each BPM: ``x`` and
+    ``y`` (m, one standard deviation) by upper-case BPM name. One offset per BPM and plane, the same
+    on every turn, is integrated out of the loss (:mod:`accelmo.tracking.orbit_errors`).
     """
 
     machine_state: MachineState | None = None
     b2_errors: Path | None = None
     machine_deltap: float = 0.0
     first_bpm: str | None = None
+    orbit_errors: pd.DataFrame | None = None
 
 
 @dataclass

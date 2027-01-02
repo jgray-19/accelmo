@@ -27,7 +27,8 @@ The default observables are closed orbit and phase advance. Phase requires no
 amplitude calibration and, unlike beta-from-amplitude or a model-derived
 ``DPX``/``DPY``, does not feed a modelled quantity back into the model fit. Beta
 and dispersion can be selected through *observables* when the measurement supports
-them.
+them. Orbit planes are fitted by :class:`~accelmo.poco.ClosedOrbitFitter`, optical
+functions by :class:`~accelmo.optics.OpticsFitter`, both together as a joint fit.
 
 Consuming the result
 --------------------
@@ -55,8 +56,15 @@ from typing import TYPE_CHECKING, Any
 
 from accelmo.backend import get_backend
 from accelmo.fitting.config import SequenceConfig
+from accelmo.joint import JointFitter, JointMember
 from accelmo.machine.machine_state import resolve_machine_state
-from accelmo.poco import ClosedOrbitFitter, LevenbergMarquardtConfig, closed_twiss_series
+from accelmo.optics import OpticsFitter
+from accelmo.poco import (
+    ClosedOrbitFitter,
+    ClosedOrbitMeasurement,
+    ClosedOrbitSeries,
+    LevenbergMarquardtConfig,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -77,6 +85,9 @@ ORBIT_AND_PHASE: tuple[str, ...] = ("x", "y", "mu1", "mu2")
 #: not: a gradient error on a centred orbit produces no deflection.
 GRADIENT_SENSITIVE: frozenset[str] = frozenset({"mu1", "mu2", "betx", "bety", "dx", "dy"})
 
+
+#: Observables that are orbit planes; the others are optical functions.
+ORBIT_PLANES: tuple[str, ...] = ("x", "y")
 
 #: Columns of the returned closed-orbit reference.
 REFERENCE_COLUMNS: tuple[str, ...] = ("x", "y", "px", "py")
@@ -153,6 +164,57 @@ def _check_observable_knob_match(accelerator: Accelerator, observables: Sequence
     )
 
 
+def _fit(
+    accelerator: Accelerator,
+    measurements: Mapping[float, pd.DataFrame],
+    observables: tuple[str, ...],
+    lm_config: LevenbergMarquardtConfig,
+    **common,
+):
+    """``(knobs, uncertainties, diagnostics)`` of the orbit fit, joint with the optics fit if any."""
+    planes = tuple(name for name in observables if name in ORBIT_PLANES)
+    optics = tuple(name for name in observables if name not in ORBIT_PLANES)
+    members = {}
+    try:
+        if planes:
+            series = [
+                ClosedOrbitSeries(
+                    (ClosedOrbitMeasurement(frame, pt=float(pt)),),
+                    absolute_planes=planes,
+                    label=f"pt={float(pt):+.3e}",
+                )
+                for pt, frame in measurements.items()
+            ]
+            members["orbit"] = ClosedOrbitFitter(
+                accelerator, series=series, observables=planes, lm_config=lm_config, **common
+            )
+        if optics:
+            members["optics"] = OpticsFitter(
+                accelerator,
+                measurements,
+                observables=optics,
+                lm_config=lm_config,
+                **common,
+            )
+        if len(members) == 1:
+            (fitter,) = members.values()
+            result = fitter.run()
+            return result.knobs, result.uncertainties, result.diagnostics
+        label = next(iter(members))
+        joint = JointFitter(
+            {name: JointMember(member, "reference") for name, member in members.items()},
+            lm_config,
+        ).run()
+        return (
+            accelerator.format_result_knobs(joint.values(label)),
+            accelerator.format_result_uncertainties(joint.uncertainties(label)),
+            joint.diagnostics,
+        )
+    finally:
+        for member in members.values():
+            member.close()
+
+
 def fit_momentum_reference(
     accelerator: Accelerator,
     measurements: Mapping[float, pd.DataFrame],
@@ -166,7 +228,7 @@ def fit_momentum_reference(
     machine_state: Path | Mapping[str, float] | None = None,
     output_config: OutputConfig | None = None,
 ) -> MomentumReference:
-    """Fit magnet errors to measured optics, and return the closed-orbit reference.
+    """Fit magnet errors to measured orbits and optics, and return the closed-orbit reference.
 
     Args:
         accelerator: Configured accelerator. Enable the knob families you intend
@@ -200,23 +262,19 @@ def fit_momentum_reference(
     observables = tuple(observables)
     _check_observable_knob_match(accelerator, observables)
 
-    fitter = ClosedOrbitFitter(
-        accelerator=accelerator,
-        sequence_config=sequence_config or SequenceConfig(magnet_range="$start/$end"),
-        series=closed_twiss_series(measurements, observables),
-        lm_config=lm_config,
+    lm_config = lm_config or LevenbergMarquardtConfig()
+    sequence_config = sequence_config or SequenceConfig(magnet_range="$start/$end")
+    magnet_strengths, uncertainties, diagnostics = _fit(
+        accelerator,
+        measurements,
+        observables,
+        lm_config,
+        sequence_config=sequence_config,
         initial_knob_strengths=dict(initial_knob_strengths) if initial_knob_strengths else None,
         knob_sigmas=knob_sigmas,
         machine_state=machine_state,
         output_config=output_config,
     )
-    try:
-        result = fitter.run()
-        magnet_strengths, uncertainties = result.knobs, result.uncertainties
-    finally:
-        # The workers are stopped by ``run``; this closes the fitter's own MAD
-        # model (its ``MachineSetup``).
-        fitter.close()
 
     LOGGER.info(
         "Fitted %d knobs against %s at momenta %s",
@@ -235,7 +293,7 @@ def fit_momentum_reference(
     coverage = {
         float(pt): tuple(str(name) for name in frame.index) for pt, frame in measurements.items()
     }
-    assert result.diagnostics is not None
+    assert diagnostics is not None
     return MomentumReference(
         magnet_strengths=dict(magnet_strengths),
         uncertainties=uncertainty_map,
@@ -246,18 +304,16 @@ def fit_momentum_reference(
         momentum_points=momentum_points,
         bpm_coverage=coverage,
         fit_settings={
-            "sequence_range": (
-                sequence_config or SequenceConfig(magnet_range="$start/$end")
-            ).magnet_range,
+            "sequence_range": sequence_config.magnet_range,
             # The knobs themselves, not a path: they are tens of values, and a
             # path names a file that later runs rewrite -- which makes a saved
             # fit unreproducible from its own metadata.
             "machine_state": None
             if machine_state is None
             else dict(sorted(resolve_machine_state(machine_state).items())),
-            "lm_config": repr(lm_config or fitter.lm_config),
+            "lm_config": repr(lm_config),
         },
-        diagnostics={**dataclasses.asdict(result.diagnostics), "n_knobs": len(magnet_strengths)},
+        diagnostics={**dataclasses.asdict(diagnostics), "n_knobs": len(magnet_strengths)},
     )
 
 

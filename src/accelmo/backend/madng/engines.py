@@ -7,6 +7,7 @@ parameters on the sequence.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -19,6 +20,7 @@ from pymadng_utils.mad.ac_kickers import (
 from accelmo.backend.madng.machine_state import get_vars, set_vars
 from accelmo.backend.madng.scripts import (
     CLOSED_ORBIT_SCRIPT,
+    OPTICS_SCRIPT,
     OPTIMISE_FOR_TRACKING,
     PARTICLE_MAPS,
     PYTHON_IN_MAD,
@@ -30,7 +32,7 @@ from accelmo.backend.madng.scripts import (
     TRACKING_OBSERVABLES,
 )
 from accelmo.backend.madng.session import MadInterface
-from accelmo.backend.protocol import ClosedSolution, SecondOrderBlocks, TrackResult
+from accelmo.backend.protocol import END_MARKER, ClosedSolution, SecondOrderBlocks, TrackResult
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -41,12 +43,13 @@ if TYPE_CHECKING:
     from accelmo.backend.protocol import TrackRequest
     from accelmo.fitting.worker import WorkerConfig
     from accelmo.machine.accelerators import Accelerator
+    from accelmo.machine.knobs import KnobMember
     from accelmo.machine.machine_state import MachineState
 
 LOGGER = logging.getLogger(__name__)
 
-#: Sequence end marker: its twiss row carries the full-turn phase advance, the tune.
-END_MARKER = "$end"
+#: A resonance driving term with the wanted part of its complex value, e.g. ``f1001i``.
+RDT_PART = re.compile(r"f\d{4}[ri]")
 #: MAD-NG turn counter at the first AC-kicker pass, forward and backward.
 FIRST_AC_TURN = 1
 #: See :attr:`accelmo.backend.protocol.Backend.SECOND_DERIVATIVES`.
@@ -280,17 +283,27 @@ end
         self.session.silence()
 
 
-def read_orbit_only(mad: MAD, n_coords: int, n_knobs: int):
-    """BPM names, orbit values and Jacobian after ``compute_closed_orbit``."""
+def read_orbit_only(mad: MAD, n_coords: int, n_knobs: int, fit_pt: bool = False):
+    """BPM names, orbit values and Jacobian (``pt`` column last) after ``compute_closed_orbit``."""
     mad.send("send_orbit_only()")
     names = list(mad.recv())
     values = np.empty((n_coords, len(names)))
-    jacobian = np.empty((n_coords, len(names), n_knobs))
+    jacobian = np.empty((n_coords, len(names), n_knobs + fit_pt))
     columns = max(n_knobs, 1)  # MAD keeps one all-zero column when there are no knobs
     for i in range(n_coords):
         values[i] = np.asarray(mad.recv(), dtype=float).ravel()
-        jacobian[i] = np.asarray(mad.recv(), dtype=float).reshape(len(names), columns)[:, :n_knobs]
+        jac = np.asarray(mad.recv(), dtype=float).reshape(len(names), columns)
+        jacobian[i, :, :n_knobs] = jac[:, :n_knobs]
+        if fit_pt:
+            jacobian[i, :, n_knobs] = np.asarray(mad.recv(), dtype=float).ravel()
     return names, values, jacobian
+
+
+def _complex_part(name: str) -> tuple[str, str]:
+    """MAD-NG function and array part of an optics name: ``f1001r`` is the real part of ``f1001``."""
+    if RDT_PART.fullmatch(name):
+        return name[:-1], "real" if name.endswith("r") else "imag"
+    return name, "real"
 
 
 def _knob_monomial(index: int, n_knobs: int) -> str:
@@ -302,37 +315,40 @@ def _knob_monomial(index: int, n_knobs: int) -> str:
     return "0" * index + "1" + "0" * (n_knobs - index - 1)
 
 
-class ClosedOrbitEngine:
-    """Parametric closed orbit (``cofind`` + one ``track``) or closed twiss in MAD-NG.
+class _RingEngine:
+    """A MAD-NG process holding the closed ring with its knobs as parameters of ``x0map``.
 
-    Optical functions and their knob derivatives come from twiss's ``trkopt`` columns; the
-    orbit coordinates from the saved map (``mad_scripts/closed_orbit``). With ``extra_knobs``
-    (calibration fits) those zero-valued knobs follow the magnet knobs and ``pt`` is never fitted.
+    With ``extra_knobs`` those zero-valued knobs follow the magnet knobs and ``pt`` is never fitted.
     """
+
+    #: Order of the parametric map and the script solving it.
+    MAP_ORDER: int
+    SCRIPT: str
 
     def __init__(
         self,
         config: WorkerConfig,
         init_knobs: Mapping[str, float],
-        *,
-        optics_names: Sequence[str],
-        orbit_coords: Sequence[str],
-        worker_id: int,
-        logfile: Path | None = None,
-        extra_knobs: Sequence[str] | None = None,
-        observe_end: bool = False,
-        live_variables: Sequence[str] = (),
+        logfile: Path | None,
+        observe: Sequence[str],
     ) -> None:
-        del worker_id
         self.session = MadInterface.for_worker(config, init_knobs, logfile)
         raise_jit_limits(self.session.mad)
+        for name in observe:
+            self.session.observe_element(name, unobserve_first=False)
+        #: Knobs are plain numbers (after a plain solve) until the next full solve.
+        self._plain = False
+
+    def _install(
+        self,
+        config: WorkerConfig,
+        extra_knobs: Sequence[str] | None,
+        live_variables: Sequence[str],
+        columns: Sequence[str],
+        orbit_coords: Sequence[str],
+    ) -> None:
+        """Make the knobs TPSA parameters and load :attr:`SCRIPT`."""
         mad = self.session.mad
-        if observe_end:
-            self.session.observe_element(END_MARKER, unobserve_first=False)
-        self.optics_names = list(optics_names)
-        self.orbit_coords = list(orbit_coords)
-        #: ``pt`` is fitted (as a common shift of every measurement's momentum) when MAD created it as a knob.
-        self.fit_pt = "pt" in self.session.knob_names
         if extra_knobs is not None:
             if extra_knobs:
                 mad.send("\n".join(f"loaded_sequence['{knob}'] = 0" for knob in extra_knobs))
@@ -340,22 +356,14 @@ class ClosedOrbitEngine:
         #: Parametric knobs in Jacobian column order (magnet knobs, then extra knobs).
         self.knob_names = self.session.fitted_knobs_without_pt()
         self.n_knobs = len(self.knob_names)
-        self._value_columns = [f"{name}_" for name in self.optics_names]
-        self._derivative_columns = [
-            f"{name}_{_knob_monomial(i, self.n_knobs)}"
-            for name in self.optics_names
-            for i in range(self.n_knobs)
-        ]
-        mad["optics_columns"] = self._value_columns + self._derivative_columns
-        mad["orbit_coords"] = self.orbit_coords
-        mad.send(CLOSED_ORBIT_SCRIPT)
+        mad["optics_columns"] = list(columns)
+        mad["orbit_coords"] = list(orbit_coords)
+        mad["map_order"] = self.MAP_ORDER
+        mad["fit_pt"] = self.fit_pt
+        mad.send(self.SCRIPT)
         mad["orbit_method"] = config.accelerator.CLOSED_ORBIT_METHOD
         make_sequence_static(mad, live_variables)
         self._live = frozenset(live_variables)
-        self._solver = "compute_closed_twiss()" if self.optics_names else "compute_closed_orbit()"
-        #: Knobs are plain numbers (after a ``jacobian=False`` solve) until the next full solve.
-        self._plain = False
-        self._names: list[str] | None = None
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
         """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.set_knobs`."""
@@ -395,63 +403,6 @@ class ClosedOrbitEngine:
             return False
         return bool(found)
 
-    def _set_plain(self, *, plain: bool) -> None:
-        """Switch the knobs between plain numbers and TPSA parameters (one MAD call per switch)."""
-        if plain != self._plain:
-            self.session.mad.send("knobs_to_plain()" if plain else "knobs_to_param()")
-            self._plain = plain
-
-    def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
-        """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
-        if not jacobian:
-            return self._solve_plain(observables)
-        self._set_plain(plain=False)
-        if not self._found(self._solver, "closed-orbit solve"):
-            return None
-        mad = self.session.mad
-        n_knobs = self.n_knobs
-        if not self.optics_names:
-            names, values, jac = read_orbit_only(mad, len(self.orbit_coords), n_knobs)
-            rows = dict(zip(self.orbit_coords, zip(values, jac, strict=True), strict=True))
-        else:
-            columns = ["name", *self.orbit_coords, *self._value_columns, *self._derivative_columns]
-            frame = mad.closed_tbl.to_df(columns=columns)
-            names = list(frame["name"])
-            n_bpms, n_optics = len(names), len(self.optics_names)
-            optics_jacobian = (
-                frame[self._derivative_columns]
-                .to_numpy(dtype=float)
-                .reshape(n_bpms, n_optics, n_knobs)
-                .transpose(1, 0, 2)
-            )
-            rows = {
-                name: (frame[column].to_numpy(dtype=float), optics_jacobian[i])
-                for i, (name, column) in enumerate(zip(self.optics_names, self._value_columns))
-            }
-            if self.orbit_coords:
-                mad.send("send_orbit_jacobian()")
-                for coord in self.orbit_coords:
-                    jac = np.asarray(mad.recv(), dtype=float).reshape(n_bpms, n_knobs)
-                    rows[coord] = (frame[coord].to_numpy(dtype=float), jac)
-        self._names = names
-        return ClosedSolution(
-            names,
-            np.array([rows[name][0] for name in observables]),
-            np.array([rows[name][1] for name in observables]),
-        )
-
-    def _solve_plain(self, observables: Sequence[str]) -> ClosedSolution | None:
-        if self.optics_names:
-            raise NotImplementedError("loss-only evaluation supports orbit observables only")
-        if self._names is None:
-            raise RuntimeError("loss-only orbit needs the BPM order from a prior full solve")
-        self._set_plain(plain=True)
-        if not self._found("compute_orbit_plain()", "loss-only orbit"):
-            return None
-        mad = self.session.mad
-        rows = {coord: np.asarray(mad.recv(), dtype=float).ravel() for coord in self.orbit_coords}
-        return ClosedSolution(self._names, np.array([rows[name] for name in observables]), None)
-
     def close(self) -> None:
         """Close the MAD-NG process."""
         self.session.silence()
@@ -466,6 +417,135 @@ class ClosedOrbitEngine:
         mad["scale_knobs"] = [knob for _, _, _, knob in scaled]
         mad.send(SCALE_GLOBALS.read_text())
         mad.send(np.array([[kick, gain] for _, kick, gain, _ in scaled], dtype=np.float64))
+
+
+class ClosedOrbitEngine(_RingEngine):
+    """Parametric closed orbit in MAD-NG: ``cofind`` and one parametric ``track``."""
+
+    MAP_ORDER = 1
+    SCRIPT = CLOSED_ORBIT_SCRIPT
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        *,
+        orbit_coords: Sequence[str],
+        worker_id: int,
+        logfile: Path | None = None,
+        extra_knobs: Sequence[str] | None = None,
+        live_variables: Sequence[str] = (),
+    ) -> None:
+        del worker_id
+        super().__init__(config, init_knobs, logfile, ())
+        self.orbit_coords = list(orbit_coords)
+        #: ``pt`` is fitted (as a common shift of every measurement's momentum) when MAD created it as a knob.
+        self.fit_pt = "pt" in self.session.knob_names
+        self._install(config, extra_knobs, live_variables, (), self.orbit_coords)
+        self._names: list[str] | None = None
+
+    def _set_plain(self, *, plain: bool) -> None:
+        """Switch the knobs between plain numbers and TPSA parameters (one MAD call per switch)."""
+        if plain != self._plain:
+            self.session.mad.send("knobs_to_plain()" if plain else "knobs_to_param()")
+            self._plain = plain
+
+    def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
+        """See :meth:`accelmo.backend.protocol.ClosedOrbitEngine.solve`."""
+        if not jacobian:
+            return self._solve_plain(observables)
+        self._set_plain(plain=False)
+        if not self._found("compute_closed_orbit()", "closed-orbit solve"):
+            return None
+        names, values, jac = read_orbit_only(
+            self.session.mad, len(self.orbit_coords), self.n_knobs, self.fit_pt
+        )
+        rows = dict(zip(self.orbit_coords, zip(values, jac, strict=True), strict=True))
+        self._names = names
+        return ClosedSolution(
+            names,
+            np.array([rows[name][0] for name in observables]),
+            np.array([rows[name][1] for name in observables]),
+        )
+
+    def _solve_plain(self, observables: Sequence[str]) -> ClosedSolution | None:
+        if self._names is None:
+            raise RuntimeError("loss-only orbit needs the BPM order from a prior full solve")
+        self._set_plain(plain=True)
+        if not self._found("compute_orbit_plain()", "loss-only orbit"):
+            return None
+        mad = self.session.mad
+        rows = {coord: np.asarray(mad.recv(), dtype=float).ravel() for coord in self.orbit_coords}
+        return ClosedSolution(self._names, np.array([rows[name] for name in observables]), None)
+
+
+class OpticsEngine(_RingEngine):
+    """MAD-NG's parametric closed ``twiss``: optics and closed orbit with their knob derivatives.
+
+    ``optics_names`` are MAD-NG optical functions (``f1001r``, ``f1001i``: the parts of a driving
+    term), read with their derivatives from twiss's ``trkopt`` columns. ``observe`` adds rows at
+    elements that are not BPMs; at the sequence end ``$end`` the phase advance is the tune.
+    """
+
+    MAP_ORDER = 2
+    SCRIPT = OPTICS_SCRIPT
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        *,
+        optics_names: Sequence[str],
+        orbit_coords: Sequence[str] = (),
+        logfile: Path | None = None,
+        extra_knobs: Sequence[str] | None = None,
+        observe: Sequence[str] = (),
+        live_variables: Sequence[str] = (),
+    ) -> None:
+        super().__init__(config, init_knobs, logfile, observe)
+        self.optics_names = list(optics_names)
+        #: MAD-NG function and part (``.real`` or ``.imag``) of each optics name.
+        self._parts = [_complex_part(name) for name in self.optics_names]
+        functions = list(dict.fromkeys(function for function, _ in self._parts))
+        self.orbit_coords = list(orbit_coords)
+        self.fit_pt = False
+        if "pt" in self.session.knob_names:
+            raise ValueError("Optics have no pt derivative: pt cannot be fitted")
+        n_knobs = len(extra_knobs or ()) + len(self.session.knob_names)
+        #: ``trkopt`` columns of each function: its value, then its knob derivatives.
+        self._columns = {
+            f: [f"{f}_", *(f"{f}_{_knob_monomial(i, n_knobs)}" for i in range(n_knobs))]
+            for f in functions
+        }
+        columns = [column for group in self._columns.values() for column in group]
+        self._install(config, extra_knobs, live_variables, columns, self.orbit_coords)
+
+    def solve(self, observables: Sequence[str]) -> ClosedSolution | None:
+        """``observables`` (optics and orbit coordinates) at every row; ``None`` if the orbit is lost."""
+        if not self._found("compute_closed_twiss()", "closed twiss"):
+            return None
+        mad = self.session.mad
+        columns = [column for group in self._columns.values() for column in group]
+        frame = mad.closed_tbl.to_df(columns=["name", *self.orbit_coords, *columns])
+        names = list(frame["name"])
+        tables = {f: frame[group].to_numpy() for f, group in self._columns.items()}
+        rows = {}
+        for name, (function, part) in zip(self.optics_names, self._parts, strict=True):
+            table = getattr(tables[function], part).astype(float)
+            rows[name] = (table[:, 0], table[:, 1:])
+        if self.orbit_coords:
+            mad.send("send_orbit_jacobian()")
+            # The orbit hook is not called at the sequence end: no orbit slopes there.
+            tracked = [i for i, name in enumerate(names) if name != END_MARKER]
+            for coord in self.orbit_coords:
+                jac = np.full((len(names), self.n_knobs), np.nan)
+                jac[tracked] = np.asarray(mad.recv(), dtype=float).reshape(-1, self.n_knobs)
+                rows[coord] = (frame[coord].to_numpy(dtype=float), jac)
+        return ClosedSolution(
+            names,
+            np.array([rows[name][0] for name in observables]),
+            np.array([rows[name][1] for name in observables]),
+        )
 
 
 def open_model(
@@ -515,3 +595,187 @@ def closed_orbit_table(
     finally:
         iface.close()
     return frame.set_index("name")[list(columns)]
+
+
+#: Largest distance of a stable one-turn matrix's eigenvalues from the unit circle.
+UNIT_CIRCLE_TOLERANCE = 1e-6
+#: Fitted knobs carried as parameters at a time by the tune derivative.
+SECTOR_KNOBS = 6
+SECTOR_SCRIPT = r"""
+local cofind, damap, track in MAD
+local _C in MAD
+local COORDS = {'x', 'px', 'y', 'py'}
+-- One turn about the closed orbit, cut at the exits of the elements in ``last``. Every sector restarts from the
+-- identity on the orbit with its own knobs (``knobs[sector]``) as parameters: rows (sector, output, c), c = 0
+-- without a coordinate; columns 1, z1..z4, parameters.
+function parametric_sector_maps(last, knobs, n_slots)
+  local _, co = cofind { sequence=loaded_sequence, X0={pt=sector_pt}, method=6, cotol=1e-12, save=false }
+  if co[1].status ~= 'stable' then py:send(false) return end
+  local slots = {}
+  for i = 1, n_slots do slots[i] = 'slot' .. i end
+  local base = damap { nv=6, np=n_slots, mo=2, po=1, pn=slots }
+  local X = base:copy()
+  X:set0(co[1]:get0())
+  local at, sector = {}, 1
+  local function load_knobs()
+    for i, k in ipairs(knobs[sector]) do at[k] = loaded_sequence[k] ; loaded_sequence[k] = at[k] + base[slots[i]] end
+  end
+  local function unload_knobs()
+    for k, v in pairs(at) do loaded_sequence[k] = v end
+    at = {}
+  end
+  local out = MAD.matrix(20 * #knobs, 5 + n_slots)
+  local function store(m)
+    for r, o in ipairs(COORDS) do for c = 0, 4 do
+      local row = 20 * (sector - 1) + 5 * (r - 1) + c + 1
+      local function get(j)
+        local mono = {0, 0, 0, 0, 0, 0}
+        if c > 0 then mono[c] = 1 end
+        if j then for i = #mono + 1, j do mono[i] = 0 end mono[j] = mono[j] + 1 end
+        return m[o]:get(mono) * (j == c and 2 or 1)
+      end
+      out:set(row, 1, get())
+      for j = 1, 4 do out:set(row, 1 + j, get(j)) end
+      for k = 1, #knobs[sector] do out:set(row, 5 + k, get(6 + k)) end
+    end end
+  end
+  local function cut(elm, mflw, _, slc)
+    if slc ~= -2 or elm.name ~= last[sector] then return end  -- -2: after the tilt and misalignment frames
+    local m = mflw[1]
+    store(m)
+    unload_knobs()
+    for _, o in ipairs{'x', 'px', 'y', 'py', 't', 'pt'} do
+      local orbit = m[o]:get0()
+      _C.mad_tpsa_copy(base[o], m[o])
+      m[o]:set0(orbit)
+    end
+    sector = sector + 1
+    load_knobs()
+  end
+  load_knobs()
+  local ok, tbl, mflw = pcall(track, { sequence=loaded_sequence, X0=X, method=6, nturn=1, save=false, atexit=cut })
+  unload_knobs()
+  if not ok then error(tbl) end
+  if sector ~= #knobs then error('tune sectors: cut ' .. sector .. ' of ' .. #knobs) end
+  store(mflw[1])
+  py:send(out)
+end
+"""
+
+
+def _knob_sectors(
+    members: Sequence[KnobMember], names: Sequence[str]
+) -> tuple[list[str], list[list[str]]]:
+    """Cut the ring so that every sector's elements carry at most :data:`SECTOR_KNOBS` of ``names``.
+
+    Returns the last element of every sector but the final one, and each sector's knobs. A knob
+    shared between magnets is in every sector that has one of them.
+    """
+    wanted = set(names)
+    by_element: dict[str, list[str]] = {}
+    for member in members:
+        if member.knob in wanted:
+            by_element.setdefault(member.element, []).append(member.knob)
+    last, sectors, previous = [], [[]], None
+    for element, knobs in by_element.items():
+        new = [k for k in dict.fromkeys(knobs) if k not in sectors[-1]]
+        if sectors[-1] and len(sectors[-1]) + len(new) > SECTOR_KNOBS:
+            last.append(previous)
+            sectors.append(list(dict.fromkeys(knobs)))
+        else:
+            sectors[-1] += new
+        previous = element
+    return last, sectors
+
+
+def _join_sectors(
+    sectors: np.ndarray, knobs: Sequence[Sequence[str]], names: Sequence[str]
+) -> np.ndarray:
+    """The turn's ``(4, 1 + 4, 1 + 4 + n)`` derivatives in (1, z, knobs) from those of its sectors in series."""
+    column = {name: i for i, name in enumerate(names)}
+    before = [np.eye(4)]
+    for sector in sectors:
+        before.append(sector[:, 1:, 0] @ before[-1])
+    turn = np.zeros((4, 5, 5 + len(names)))
+    turn[:, 0, 0] = sectors[-1][:, 0, 0]
+    # first and second derivatives, in its start, of the ring after the sector
+    after, curve = np.eye(4), np.zeros((4, 4, 4))
+    for sector, own, start in zip(sectors[::-1], knobs[::-1], before[-2::-1], strict=True):
+        matrix, second = sector[:, 1:, 0], sector[:, 1:, 1:5]
+        columns = [5 + column[k] for k in own]
+        shift, slope = sector[:, 0, 5 : 5 + len(own)], sector[:, 1:, 5 : 5 + len(own)]
+        turn[:, 0, columns] += after @ shift
+        turn[:, 1:, columns] += np.einsum("il,lck,cd->idk", after, slope, start) + np.einsum(
+            "icl,cd,lk->idk", curve, matrix @ start, shift
+        )
+        curve = np.einsum("il,lcd->icd", after, second) + np.einsum(
+            "ilm,lc,md->icd", curve, matrix, matrix
+        )
+        after = after @ matrix
+    turn[:, 1:, 0], turn[:, 0, 1:5], turn[:, 1:, 1:5] = after, after, curve
+    return turn
+
+
+class RingTunes:
+    """Fractional natural tunes on the closed orbit of the machine state, at its momentum."""
+
+    def __init__(
+        self,
+        accelerator: Accelerator,
+        machine_state: Mapping[str, float],
+        names: Sequence[str],
+        b2_errors: Path | None = None,
+        pt: float = 0.0,
+    ) -> None:
+        """``names`` are the free knobs, ``pt`` the momentum the tunes were measured at."""
+        self.iface = MadInterface(
+            accelerator, machine_state=dict(machine_state), b2_errors=b2_errors, create_knobs=True
+        )
+        self.names = list(names)
+        if unknown := set(self.names) - set(self.iface.knob_names):
+            raise ValueError(f"Not knobs of the optics model: {sorted(unknown)}")
+        self._last, self._sectors = _knob_sectors(self.iface.knob_plan.members, self.names)
+        raise_jit_limits(self.iface.mad)
+        self.iface.mad.send(SECTOR_SCRIPT)
+        self.iface.mad["sector_pt"] = pt
+
+    def __call__(self, values: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
+        """Tunes ``(2,)`` (x, y) and their derivatives ``(2, n)``; NaN without a stable closed orbit."""
+        mad = self.iface.mad
+        self.iface.update_knob_values(dict(zip(self.names, map(float, values), strict=True)))
+        mad["sector_last"], mad["sector_knobs"] = self._last, self._sectors
+        n_slots = max(map(len, self._sectors))
+        mad.send(f"parametric_sector_maps(sector_last, sector_knobs, {n_slots})")
+        maps = mad.recv()
+        if np.ndim(maps) == 0:  # MAD sent false
+            return np.full(2, np.nan), np.full((2, len(self.names)), np.nan)
+        maps = np.asarray(maps, dtype=float).reshape(len(self._sectors), 4, 5, -1)
+        return _tunes(_on_closed_orbit(_join_sectors(maps, self._sectors, self.names)))
+
+
+def _on_closed_orbit(turn: np.ndarray) -> np.ndarray:
+    """``(4, 4, 1 + n)`` one-turn matrix and its knob derivatives, the closed orbit moving with the knobs.
+
+    ``turn`` ``(4, 1 + 4, 1 + 4 + n)`` holds the map's derivatives in (1, z) and (1, z, knobs).
+    """
+    matrix = turn[:, 1:, 0]
+    orbit = np.linalg.solve(np.eye(4) - matrix, turn[:, 0, 5:])
+    slopes = turn[:, 1:, 5:] + np.einsum("ijl,lk->ijk", turn[:, 1:, 1:5], orbit)
+    return np.concatenate([matrix[..., None], slopes], axis=2)
+
+
+def _tunes(ring: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Tunes of a ``(4, 4, 1 + n)`` one-turn map and their derivatives; NaN if it is unstable."""
+    values, vectors = np.linalg.eig(ring[..., 0])
+    if np.any(values.imag == 0) or np.any(np.abs(np.abs(values) - 1) > UNIT_CIRCLE_TOLERANCE):
+        return np.full(2, np.nan), np.full((2, ring.shape[2] - 1), np.nan)
+    left = np.linalg.inv(vectors)
+    in_x = (np.abs(vectors[:2]) ** 2).sum(0)
+    tunes, slopes = [], []
+    for plane, mode in ((0, int(np.argmax(in_x))), (2, int(np.argmin(in_x)))):
+        # the eigenvalue of positive frequency for a plane with beta > 0
+        sign = np.sign(ring[plane, plane + 1, 0]) * np.sign(values[mode].imag)
+        change = np.einsum("i,ijk,j->k", left[mode], ring[..., 1:], vectors[:, mode])
+        tunes.append(sign * np.angle(values[mode]) / (2 * np.pi) % 1)
+        slopes.append(sign * (change / values[mode]).imag / (2 * np.pi))
+    return np.array(tunes), np.array(slopes)

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     import numpy as np
 
+    from accelmo.fitting.shared_block import SharedMatrix
     from accelmo.fitting.shared_reference import SharedReference
 
 
@@ -51,6 +52,15 @@ class Evaluate:
     batch: int = 0
     loss_only: bool = False
     curvature: bool = False
+    #: Also the per-BPM sums that the closed-orbit errors need (:class:`OrbitSums`).
+    orbit: bool = False
+
+
+@dataclass(frozen=True)
+class NearStarts:
+    """The ``near`` start blocks of every batch at ``knobs``; answered with a :class:`NearReply`."""
+
+    knobs: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -83,7 +93,7 @@ class SetUncertaintyMode:
 
 #: Control commands a tracking worker answers between evaluations with an :class:`Ack`
 #: or, for :class:`TotalChi2`, a :class:`LossReply`.
-Command = TotalChi2 | SetKnobs | UpdateInitCoords | SetUncertaintyMode
+Command = TotalChi2 | NearStarts | SetKnobs | UpdateInitCoords | SetUncertaintyMode
 
 
 @dataclass(frozen=True)
@@ -116,11 +126,11 @@ class GradReply(LossReply):
     """One evaluation's loss and gradient.
 
     ``normal`` is ``JᵀWJ`` (the chi² Gauss-Newton Hessian is twice it), sent only when
-    curvature is asked for.
+    curvature is asked for; a closed-orbit worker leaves it in its shared memory.
     """
 
     grad: np.ndarray
-    normal: np.ndarray | None = None
+    normal: np.ndarray | SharedMatrix | None = None
 
 
 @dataclass
@@ -143,21 +153,34 @@ class ClosureStates:
 
 
 @dataclass
+class OrbitSums:
+    """Sums over a tracking batch's readings of each BPM and plane (x, y), see :mod:`accelmo.tracking.orbit_errors`."""
+
+    weight: np.ndarray  # (bpms, 2), sum(w)
+    residual: np.ndarray  # (bpms, 2), sum(w r)
+    knobs: np.ndarray | None = None  # (bpms, 2, knobs), sum(w dr/dk)
+    starts: np.ndarray | None = None  # (bpms, 2, particles, 4), sum(w dr/dc0)
+
+
+@dataclass
 class TrackingReply(GradReply):
     """A tracking batch: ``readout_sums`` without curvature, ``starts`` and ``closure`` if asked."""
 
     #: Per BPM ``Jᵀ W r`` and ``Jᵀ W J`` of the readout parameters, ``(bpms, k, 1 + k)``.
     readout_sums: np.ndarray | None = None
     starts: StartBlocks | None = None
+    #: ``starts`` of the readings at each particle's first ``start_bpms`` BPMs only.
+    near: StartBlocks | None = None
     closure: ClosureStates | None = None
+    orbit: OrbitSums | None = None
 
 
 @dataclass
-class CalibratedReply(LossReply):
-    """A calibrated worker's full evaluation; its arrays are in shared memory."""
+class NearReply:
+    """A validation worker's ``near`` start blocks, one per batch."""
 
-    #: Sizes of the blocks and the shared-memory name; ``None`` if the orbit was lost.
-    blocks: dict[str, Any] | None = None
+    worker_id: int
+    blocks: list[StartBlocks]
 
 
 @dataclass

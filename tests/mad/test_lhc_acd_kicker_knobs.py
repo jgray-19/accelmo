@@ -30,7 +30,7 @@ def test_lhc_acd_kicker_knobs_kick_and_derivatives(seq_b1: Path) -> None:
     accelerator = LHC(
         beam=1,
         sequence_file=seq_b1,
-        kinetic_energy=6800.0,
+        energy=6800.0,
         errors={"acd": {"volt"}},
         acd_drive_tunes=(DRIVE_TUNES,),
     )

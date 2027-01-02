@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import pytest
 import tfs
+from pymadng_utils.physics import particle_mass
 from xtrack_tools.acd import run_ac_dipole_tracking
 from xtrack_tools.env import initialise_env
 from xtrack_tools.monitors import process_tracking_data
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.serial
 
-KINETIC_ENERGY = 6800.0
+ENERGY_GEV = 6800.0
 QUAD_REL_RMS = 5e-4
 RAMP_TURNS = 100
 FLATTOP_TURNS = 20
@@ -49,7 +50,7 @@ TRUE_LOSS_OVER_INITIAL_LOSS = 3e-4
 
 
 def _accelerator(seq_b1: Path) -> LHC:
-    return LHC(beam=1, sequence_file=seq_b1, kinetic_energy=KINETIC_ENERGY, errors={"quad": {"k1"}})
+    return LHC(beam=1, sequence_file=seq_b1, energy=ENERGY_GEV, errors={"quad": {"k1"}})
 
 
 @pytest.fixture(scope="module")
@@ -77,7 +78,7 @@ def lhc_acd_track(tmp_path_factory: pytest.TempPathFactory, seq_b1: Path):
         corrector_table=tfs.TfsDataFrame({"name": [], "kind": [], "hkick": [], "vkick": []}),
         sequence_file=seq_b1,
         seq_name=accelerator.seq_name,
-        kinetic_energy=KINETIC_ENERGY,
+        kinetic_energy=ENERGY_GEV - particle_mass("proton"),
         strict_set=False,
     )
     line = env[accelerator.seq_name.lower()].copy()

@@ -12,6 +12,7 @@ from accelmo.backend.madng import MadInterface
 from accelmo.config import WorkerRuntime
 from accelmo.fitting.priors import Priors, ridge_prior
 from accelmo.fitting.protocol import Evaluate, GradReply
+from accelmo.fitting.shared_block import add_shared
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
 from accelmo.poco import (
@@ -24,7 +25,7 @@ from accelmo.poco.workers.closed_orbit import (
     ClosedOrbitSeriesData,
     ClosedOrbitWorker,
 )
-from accelmo.poco.workers.closed_twiss import Observable
+from accelmo.poco.workers.orbit_residuals import Observable
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -105,19 +106,23 @@ def test_measurements_in_one_series_add_up_like_separate_series(seq_psb: Path) -
         observable = Observable("x", np.full(len(bpms), target), np.full(len(bpms), 1e-8))
         return ClosedOrbitMeasurementData([observable], pt=pt, reference_pt=0.0)
 
-    def evaluate(*measurements: ClosedOrbitMeasurementData) -> GradReply:
+    def evaluate(*measurements: ClosedOrbitMeasurementData) -> tuple[GradReply, np.ndarray]:
         series = ClosedOrbitSeriesData(bpm_names=bpms, measurements=list(measurements))
         worker = ClosedOrbitWorker(None, 0, [series], config, WorkerRuntime(num_workers=1))
         worker.on_start(knobs)
         try:
-            return worker.evaluate(Evaluate(knobs))
+            reply = worker.evaluate(Evaluate(knobs))
+            normal = np.zeros((reply.normal.size,) * 2)
+            add_shared([reply.normal], normal)
+            return reply, normal
         finally:
             worker.engine.close()
+            worker.close()
 
     low, high = measurement(1e-3, 1e-4), measurement(2e-3, -2e-4)
-    together = evaluate(low, high)
-    apart = [evaluate(low), evaluate(high)]
+    together, together_normal = evaluate(low, high)
+    apart, normals = zip(evaluate(low), evaluate(high), strict=True)
 
     assert together.loss == pytest.approx(sum(r.loss for r in apart), rel=1e-12)
     np.testing.assert_allclose(together.grad, sum(r.grad for r in apart), rtol=1e-12, atol=0.0)
-    np.testing.assert_allclose(together.normal, sum(r.normal for r in apart), rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(together_normal, sum(normals), rtol=1e-12, atol=0.0)

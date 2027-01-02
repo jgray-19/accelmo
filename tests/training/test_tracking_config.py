@@ -198,11 +198,11 @@ def test_arc_by_arc_plan_requires_start_and_end_points(
     "parameters",
     [
         TrackingParameters(fit_start_coords=True),
-        TrackingParameters(starts_follow_gains=True),
+        TrackingParameters(start_bpms=8, start_drive_tunes=((0.16, 0.24),)),
     ],
 )
-def test_lm_only_parameters_refuse_the_sgd_solver(parameters: TrackingParameters) -> None:
-    sgd = OptimiserConfig(
+def test_lm_only_parameters_refuse_the_adam_solver(parameters: TrackingParameters) -> None:
+    adam = OptimiserConfig(
         max_epochs=1, warmup_epochs=0, warmup_lr_start=1e-6, max_lr=1e-6, min_lr=1e-6
     )
     with pytest.raises(ValueError, match="need the LM solver"):
@@ -212,7 +212,7 @@ def test_lm_only_parameters_refuse_the_sgd_solver(parameters: TrackingParameters
                 ["BPM.2"],
             ),
             accelerator=None,
-            solver=sgd,
+            solver=adam,
             runtime=WorkerRuntime(2),
             tracking_data=BASE_TRACKING_DATA,
             sequence_config=None,

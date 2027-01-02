@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from pymadng_utils.physics import particle_mass
 
 xt = pytest.importorskip("xtrack")
 xtt = pytest.importorskip("xtrack_tools")
@@ -29,7 +30,7 @@ from accelmo.machine.accelerators.base import MagnetFamily  # noqa: E402
 if TYPE_CHECKING:
     from pathlib import Path
 
-KINETIC_ENERGY = 450.0
+ENERGY_GEV = 450.0
 COORDS = ("x", "y")
 ERROR_RMS = 100e-6  # rms of the random dx, dy [m]
 STEP = 1e-5  # finite-difference step of a dx / dy [m]
@@ -69,7 +70,7 @@ class MadngOrbit:
         accelerator = MainQuadDxDyLHC(
             beam=1,
             sequence_file=sequence,
-            kinetic_energy=KINETIC_ENERGY,
+            energy=ENERGY_GEV,
             misalignments={"quad": {"dx", "dy"}},
         )
         self.iface = MadInterface(accelerator, py_name=PYTHON_IN_MAD, create_knobs=True)
@@ -82,6 +83,8 @@ class MadngOrbit:
         ]
         mad["optics_columns"] = []  # orbit only, as the fitter does for x / y observables
         mad["orbit_coords"] = list(COORDS)
+        mad["map_order"] = 1
+        mad["fit_pt"] = False
         mad["nbpms"] = self.iface.nbpms
         mad.send(KNOBS.read_text())
         mad.send("\n".join(kept))
@@ -113,7 +116,9 @@ class XsuiteOrbit:
 
     def __init__(self, sequence: Path) -> None:
         env = xtt.create_xsuite_environment(
-            sequence_file=sequence, kinetic_energy=KINETIC_ENERGY, seq_name="lhcb1"
+            sequence_file=sequence,
+            kinetic_energy=ENERGY_GEV - particle_mass("proton"),
+            seq_name="lhcb1",
         )
         self.line = env["lhcb1"]
 

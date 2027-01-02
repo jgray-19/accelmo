@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 import tfs
 
@@ -97,16 +98,14 @@ def test_lhc_b2_errors_require_a_machine_state(seq_b2: Path, tmp_path: Path) -> 
 
     with pytest.raises(ValueError, match="designed to compensate"):
         MadInterface(
-            accelerator=LHC(beam=2, kinetic_energy=6800.0, sequence_file=seq_b2, seq_dir=1),
+            accelerator=LHC(beam=2, energy=6800.0, sequence_file=seq_b2, seq_dir=1),
             b2_errors=error_file,
         )
 
 
 @pytest.mark.slow
 def test_lhc_b2_errors_add_to_knl2_and_keep_twiss_stable(seq_b2: Path, tmp_path: Path) -> None:
-    clean = MadInterface(
-        accelerator=LHC(beam=2, kinetic_energy=6800.0, sequence_file=seq_b2, seq_dir=1)
-    )
+    clean = MadInterface(accelerator=LHC(beam=2, energy=6800.0, sequence_file=seq_b2, seq_dir=1))
     names, lengths = _get_bend_sample(clean)
     assert names, "Expected to find at least one LHC bend"
     untouched_name = _find_untouched_bend(clean, names)
@@ -121,7 +120,7 @@ def test_lhc_b2_errors_add_to_knl2_and_keep_twiss_stable(seq_b2: Path, tmp_path:
     compensation.write_text("dqx.b2\t-0.426540\ndqy.b2\t0.376529\n")
 
     with_errors = MadInterface(
-        accelerator=LHC(beam=2, kinetic_energy=6800.0, sequence_file=seq_b2, seq_dir=1),
+        accelerator=LHC(beam=2, energy=6800.0, sequence_file=seq_b2, seq_dir=1),
         b2_errors=error_file,
         machine_state=compensation,
     )
@@ -134,3 +133,24 @@ def test_lhc_b2_errors_add_to_knl2_and_keep_twiss_stable(seq_b2: Path, tmp_path:
     errored = with_errors.run_twiss(observe=0)
     assert errored.q1 == pytest.approx(nominal.q1, abs=1e-4)
     assert errored.q2 == pytest.approx(nominal.q2, abs=1e-4)
+
+
+SEXTUPOLE = "MS.20R1.B2"
+
+
+@pytest.mark.slow
+def test_a_skew_gradient_in_the_table_couples_the_model(seq_b2: Path, tmp_path: Path) -> None:
+    """K1SL of a sextupole gives the coupling RDT of a thin skew quadrupole there, and no tune shift to first order."""
+    k1sl = 2e-4
+    error_file = tmp_path / "skew.errors"
+    tfs.write(error_file, tfs.TfsDataFrame({"NAME": [SEXTUPOLE], "K1L": [0.0], "K1SL": [k1sl]}))
+    accelerator = LHC(beam=2, energy=6800.0, sequence_file=seq_b2, seq_dir=1)
+    clean = MadInterface(accelerator=accelerator).run_twiss(observe=0, coupling=True)
+    model = MadInterface(accelerator=accelerator, machine_state={}, b2_errors=error_file)
+    skew = model.run_twiss(observe=0, coupling=True)
+    exit_row = int(np.flatnonzero(clean.index == SEXTUPOLE)[0])
+    at = clean.iloc[exit_row - 1 : exit_row + 1][["beta11", "beta22"]].mean()  # its centre
+    split = np.pi * (clean.headers["q1"] - clean.headers["q2"])
+    expected = k1sl * np.sqrt(at["beta11"] * at["beta22"]) / (8 * abs(np.sin(split)))
+    change = np.abs((skew["f1001"] - clean["f1001"]).to_numpy(complex))
+    np.testing.assert_allclose(np.median(change), expected, rtol=1e-2)

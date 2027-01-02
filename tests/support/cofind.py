@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.backend.madng.engines import read_orbit_only
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, KNOBS, TWISS_SCRIPT
 
 if TYPE_CHECKING:
     from pymadng import MAD
@@ -21,17 +21,19 @@ COORDS = ["x", "px", "y", "py"]
 def _send_init(
     iface: MadInterface, knobs: list[str], optics_columns: list[str], delta: float
 ) -> None:
-    """Install the closed-twiss init script exactly as a worker does."""
+    """Install the closed-orbit and closed-twiss scripts as the engines do, in one process."""
     mad = iface.mad
     mad["nbpms"] = iface.nbpms
     mad["knob_names"] = knobs
     mad["optics_columns"] = optics_columns
     mad["orbit_coords"] = COORDS
+    mad["map_order"] = 2 if optics_columns else 1
+    mad["fit_pt"] = False
     mad.send(KNOBS.read_text())
     mad.send(
         "\n".join(
             line
-            for line in CLOSED_ORBIT_SCRIPT.splitlines()
+            for line in (CLOSED_ORBIT_SCRIPT + "\n" + TWISS_SCRIPT.read_text()).splitlines()
             if line.strip() and not line.strip().startswith(("--", "!"))
         )
     )

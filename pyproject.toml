@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "accelmo"
-version = "0.0.5"
+version = "0.0.6"
 description = "Accelerator Effective Lattice Modelling and Optimisation"
 authors = [
     { name = "Joshua Gray" },
@@ -17,7 +17,7 @@ dependencies = [
     "threadpoolctl",
     "pandas",
     "tfs-pandas",
-    "pymadng-utils>=0.0.6",
+    "pymadng-utils>=0.0.7",
     "matplotlib",
     "uncertainties",
     "scipy>=1.17.1",
@@ -37,11 +37,13 @@ test = [
     "pytest-cov",
     "pytest-xdist",
 ]
+# Sphinx accepts the patched docutils (>=0.23.1) only from 9.2, which needs Python 3.13.
 docs = [
-    "sphinx>=7.0",
-    "sphinx-autodoc-typehints>=2.0",
-    "myst-parser>=2.0",
-    "furo>=2025.12.19",
+    "docutils>=0.23.1; python_version >= '3.13'",
+    "sphinx>=9.2; python_version >= '3.13'",
+    "sphinx-autodoc-typehints>=2.0; python_version >= '3.13'",
+    "myst-parser>=5.2; python_version >= '3.13'",
+    "furo>=2025.12.19; python_version >= '3.13'",
 ]
 tracking = [
     "omc3 > 0.26.0",

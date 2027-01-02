@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import random
+from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from accelmo.config import TrackingDataConfig
-from accelmo.tracking.data_manager import DataManager, _marker_order
+from accelmo.tracking.data_manager import GRID_COLUMNS, DataManager, _marker_order
 from accelmo.tracking.dispatch.turn_planner import allocate_batches_per_file
 from accelmo.tracking.dispatch.turn_planner import group_turns_by_file as _group_turns_by_file
 from accelmo.tracking.plans import TrackingPlan, _boundary_turns_for_track
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _DEFAULT_TRACKING_PLAN = TrackingPlan()
 
@@ -117,8 +122,9 @@ def test_prepare_turn_batches_caps_batches_at_num_workers() -> None:
     data_manager.prepare_turn_batches(workers_per_batch=1)
 
     assert len(data_manager.turn_batches) == 60
-    # Batch sizes are trimmed to an even multiple of num_batches=2.
-    assert all(len(batch) % 2 == 0 for batch in data_manager.turn_batches)
+    # Batching drops no turn, whatever the batch count.
+    planned = sorted(turn for batch in data_manager.turn_batches for turn in batch)
+    assert planned == sorted(data_manager.available_turns)
 
 
 def test_prepare_turn_batches_num_batches_does_not_inflate_worker_groups() -> None:
@@ -342,3 +348,31 @@ def test_default_turn_shuffle_is_seeded_and_independent_of_global_random_state()
     assert sorted(turn for batch in first for turn in batch) != [
         turn for batch in first for turn in batch
     ]
+
+
+@pytest.mark.parametrize("first_turn", [0, 1, 7])
+def test_a_files_own_rows_patched_back_in_change_nothing(tmp_path: Path, first_turn: int) -> None:
+    """The first file starts at 0, so the second one also has a global offset."""
+    rng, names, files = np.random.default_rng(0), ["BPM.1", "BPM.2"], []
+    for i, start in enumerate((0, first_turn)):
+        index = pd.MultiIndex.from_product([range(start, start + 5), names], names=["turn", "name"])
+        frame = pd.DataFrame(rng.normal(size=(10, 8)), index=index, columns=list(GRID_COLUMNS))
+        files.append(frame.assign(bunch_number=0).reset_index())
+        files[i].to_parquet(tmp_path / f"file{i}.parquet")
+    manager = DataManager(
+        bpms_in_range=names,
+        all_bpms=names,
+        tracking_data=TrackingDataConfig(num_batches=1, validation_fraction=0.0),
+        num_workers=1,
+        measurement_files=[tmp_path / f"file{i}.parquet" for i in range(2)],
+        tracking_plan=_DEFAULT_TRACKING_PLAN,
+    )
+    manager.load_track_data()
+
+    updated = manager.with_updated_states(dict(enumerate(files)))
+
+    for i, tracks in manager.tracks.items():
+        for column in GRID_COLUMNS:
+            np.testing.assert_array_equal(updated[i].values[column], tracks.values[column])
+    moved = manager.with_updated_states({1: files[1].assign(x=files[1]["x"] + 1)})
+    np.testing.assert_allclose(moved[1].values["x"], manager.tracks[1].values["x"] + 1, atol=1e-12)

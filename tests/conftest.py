@@ -142,7 +142,7 @@ def corrector_table(corrector_file: Path) -> tfs.TfsDataFrame:
 @pytest.fixture(scope="function")
 def loaded_interface(seq_b1: Path) -> Generator[MadInterface, None, None]:
     """Create a fresh MadInterface for each test."""
-    iface = MadInterface(accelerator=LHC(beam=1, sequence_file=seq_b1, kinetic_energy=6800.0))
+    iface = MadInterface(accelerator=LHC(beam=1, sequence_file=seq_b1, energy=6800.0))
     yield iface
     with contextlib.suppress(Exception):
         del iface
@@ -160,9 +160,7 @@ def loaded_psb_interface(seq_psb: Path) -> Generator[MadInterface, None, None]:
 @pytest.fixture(scope="function")
 def beam2_interface(seq_b2: Path) -> Generator[MadInterface, None, None]:
     """Create a fresh MadInterface for beam 2 tests."""
-    iface = MadInterface(
-        accelerator=LHC(beam=2, sequence_file=seq_b2, kinetic_energy=6800.0, seq_dir=1)
-    )
+    iface = MadInterface(accelerator=LHC(beam=2, sequence_file=seq_b2, energy=6800.0, seq_dir=1))
     yield iface
     with contextlib.suppress(Exception):
         del iface

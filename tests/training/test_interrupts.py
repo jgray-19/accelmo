@@ -6,12 +6,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from accelmo.poco.calibrated import _CalibratedProblem
 from accelmo.poco.fitter import _KnobProblem
 from accelmo.tracking import fitter as fitter_module
 from accelmo.tracking.fitter import tracking_lm_config
 from accelmo.tracking.lm_problem import TrackingLMProblem
-from accelmo.tracking.sgd.loop import SGDLoop
+from accelmo.tracking.optimisation.loop import OptimisationLoop
 from tests.support.arc_psb import _build_psb_arc_quad_controller
 from tests.support.calibrated_orbit import _fitter, _series
 from tests.support.closed_orbit import _absolute_series, _fitted, _truth
@@ -85,7 +84,7 @@ def test_calibrated_fit_returns_the_last_accepted_gains(
     seq_k: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fitter = _calibrated_fitter(seq_k)
-    _interrupt_after_one_step(monkeypatch, _CalibratedProblem)
+    _interrupt_after_one_step(monkeypatch, _KnobProblem)
     try:
         result = fitter.run()
     finally:
@@ -95,17 +94,17 @@ def test_calibrated_fit_returns_the_last_accepted_gains(
     assert result.extra["corrgain.DHZ2L4"] != 0.0
 
 
-def test_sgd_fit_interrupted_before_its_first_epoch_returns_the_start_knobs(
+def test_adam_fit_interrupted_before_its_first_epoch_returns_the_start_knobs(
     tmp_path: Path, seq_psb: Path, loaded_psb_interface, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctrl, _ = _build_psb_arc_quad_controller(
         tmp_path=tmp_path, seq_psb=seq_psb, loaded_psb_interface=loaded_psb_interface
     )
-    monkeypatch.setattr(SGDLoop, "_run_epoch", _interrupt)
+    monkeypatch.setattr(OptimisationLoop, "_run_epoch", _interrupt)
     assert ctrl.run().knobs == ctrl.machine.worker_start_knobs
 
 
-@pytest.mark.parametrize("solver", ["sgd", "lm"])
+@pytest.mark.parametrize("solver", ["adam", "lm"])
 def test_tracking_rerun_interrupted_during_setup_returns_the_start_knobs(
     solver: str,
     tmp_path: Path,
@@ -113,7 +112,7 @@ def test_tracking_rerun_interrupted_during_setup_returns_the_start_knobs(
     loaded_psb_interface,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if solver == "sgd":
+    if solver == "adam":
         ctrl, _ = _build_psb_arc_quad_controller(
             tmp_path=tmp_path, seq_psb=seq_psb, loaded_psb_interface=loaded_psb_interface
         )

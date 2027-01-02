@@ -142,7 +142,7 @@ def _make_tracks(all_bpms: list[str], turns: list[int]) -> FileTracks:
         "var_y": np.ones_like(grid),
         "var_py": np.ones_like(grid),
     }
-    return FileTracks(turns=np.array(turns), markers=list(all_bpms), values=values, kick_plane="xy")
+    return FileTracks(np.array(turns), list(all_bpms), values, kick_plane="xy", file_start=0)
 
 
 def test_session_payloads_take_per_file_artifacts_from_the_file_turn_map(tmp_path: Path) -> None:
@@ -226,8 +226,8 @@ def test_validation_worker_keeps_all_held_out_turns_with_nondividing_batch_count
     )
 
     assert sum(len(batch) for batch in worker.init_coords) == n_tracks
-    assert worker.num_batches == 5
-    assert [len(batch) for batch in worker.init_coords] == [2, 2, 2, 2, 2]
+    assert worker.num_batches == 8
+    assert [len(batch) for batch in worker.init_coords] == [2] * 2 + [1] * 6
 
 
 def _uncertainty_pool(file_indices: list[int], responses: list[list[object]]) -> WorkerPool:

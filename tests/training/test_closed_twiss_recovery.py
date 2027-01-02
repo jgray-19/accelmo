@@ -1,4 +1,4 @@
-"""``ClosedOrbitFitter`` recovers injected PSB errors from closed-twiss measurements."""
+"""Orbit and optics fits, alone and joint, recover injected PSB errors."""
 
 from __future__ import annotations
 
@@ -7,23 +7,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from accelmo.fitting.config import SequenceConfig
-from accelmo.fitting.pool import WorkerPool
-from accelmo.fitting.protocol import Start
-from accelmo.fitting.reduction import reduce_replies
 from accelmo.machine.accelerators import PSB
-from accelmo.poco import (
-    DEFAULT_OBSERVABLES,
-    ClosedOrbitFitter,
-    closed_twiss_series,
-)
-from accelmo.poco.workers.closed_orbit import ClosedOrbitWorker
+from accelmo.optics import DEFAULT_OBSERVABLES, OpticsFitter
 from tests.support.closed_twiss import (
     DELTAS,
     _fake_measurement,
     _fitted,
     _knob_names,
     assert_map_of_noise_free_data,
+    fitters,
 )
 
 if TYPE_CHECKING:
@@ -36,6 +28,8 @@ pytestmark = pytest.mark.serial
 
 #: Rms quadrupole tilt (rad) of the tilt-recovery test, within the linear regime.
 TILT_SIGMA = 2.5e-4
+#: The orbit planes and every default optics family, plus the alphas.
+ALL_OBSERVABLES = ("x", "y", *DEFAULT_OBSERVABLES, "alfx", "alfy")
 
 
 def _fit(*args, **kwargs) -> dict[str, float]:
@@ -163,24 +157,15 @@ def _normal_matrix(
     observables: tuple[str, ...],
     accelerator_kwargs: dict,
 ) -> tuple[np.ndarray, list[str]]:
-    """Physical normal matrix ``JᵀWJ`` at the nominal knobs, as the fitter builds it."""
-    fitter = ClosedOrbitFitter(
-        accelerator=PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=closed_twiss_series(measurements, observables),
-    )
-    pool = WorkerPool()
-    try:
-        for worker_id, (config, data) in enumerate(fitter.worker_payloads):
-            pool.spawn(ClosedOrbitWorker, worker_id, data, config, fitter.runtime)
-        names = list(fitter.machine.knob_names)
-        knobs = dict.fromkeys(names, 0.0)
-        pool.channels.send_all(Start(knobs))
-        replies = fitter._evaluate_workers(pool.channels, knobs)
-        return reduce_replies(replies, len(names)).normal, names
-    finally:
-        pool.stop()
+    """Physical normal matrix ``JᵀWJ`` at the nominal knobs, summed over the fits."""
+    normal, names = 0, []
+    for fitter in fitters(seq_psb, measurements, observables, accelerator_kwargs).values():
+        with fitter.joint_objective() as objective:
+            normal = normal + objective.problem.evaluate(objective.initial, 0).hessian / 2
+            assert not names or names == objective.names
+            names = objective.names
         fitter.close()
+    return normal, names
 
 
 @pytest.mark.slow
@@ -253,7 +238,7 @@ def test_all_observables_fitted_simultaneously(seq_psb: Path) -> None:
 
     # Prior widths: the std of the uniform truth draws.
     sigmas = {"dy": 5e-5 / np.sqrt(3), "dk1l": 2e-3 / np.sqrt(3)}
-    fitted = _fit(seq_psb, measurements, DEFAULT_OBSERVABLES, kwargs, sigmas)
+    fitted = _fit(seq_psb, measurements, ALL_OBSERVABLES, kwargs, sigmas)
     refit = {d: _fake_measurement(seq_psb, fitted, d, kwargs) for d in DELTAS}
 
     # Below these the quantity is numerically zero and there is nothing to fit -
@@ -321,9 +306,7 @@ def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> N
         f"injected tilts only produced {measured_dy_rms:.3e} m of Dy; test is vacuous"
     )
 
-    fitted, fitter = _fitted(
-        seq_psb, measurements, DEFAULT_OBSERVABLES, kwargs, {"tilt": TILT_SIGMA}
-    )
+    fitted, fitter = _fitted(seq_psb, measurements, ALL_OBSERVABLES, kwargs, {"tilt": TILT_SIGMA})
 
     # The Dy part of the residual is bounded by the whole data chi².
     dy_chi2 = sum(
@@ -335,3 +318,31 @@ def test_quadrupole_tilts_recovered_from_vertical_dispersion(seq_psb: Path) -> N
         for d, m in measurements.items()
     )
     assert_map_of_noise_free_data(fitter, fitted, truth, dy_chi2)
+
+
+@pytest.mark.slow
+def test_held_orbit_stays_at_the_initial_models(seq_psb: Path) -> None:
+    """Quad offsets fitted to ``dy`` alone: free, the fit moves the orbit; held, it may not."""
+    kwargs = {"misalignments": {"quad": {"dy"}}}
+    knobs = _knob_names(seq_psb, kwargs)
+    rng = np.random.default_rng(1)
+    truth = {k: float(v) for k, v in zip(knobs, rng.uniform(-5e-5, 5e-5, len(knobs)))}
+    measurements = {0.0: _fake_measurement(seq_psb, truth, 0.0, kwargs)}
+
+    moved = {}
+    for label, sigma in (("held", (1e-6, 1e-6)), ("free", None)):
+        fitter = OpticsFitter(
+            PSB(ring=3, sequence_file=seq_psb, **kwargs),
+            measurements,
+            observables=("dy",),
+            orbit_sigma=sigma,
+            knob_sigmas={"dy": 5e-5 / np.sqrt(3)},
+        )
+        fitted = fitter.run().fit_knobs
+        fitter.close()
+        orbit = _fake_measurement(seq_psb, fitted, 0.0, kwargs)["Y"].to_numpy()
+        moved[label] = float(np.sqrt(np.mean(orbit**2)))
+    print(f"rms y orbit: {moved}")
+    assert moved["free"] > 1e-4, "the data must move a free orbit, or the hold is untested"
+    # 2.9 um rms: the dy data pull against 1 um per BPM.
+    assert moved["held"] < 4e-6, f"held orbit moved by {moved['held']:.3e} m rms"

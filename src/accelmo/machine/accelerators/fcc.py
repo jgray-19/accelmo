@@ -37,7 +37,7 @@ class FCC(BaseFCC, Accelerator):
     def __init__(
         self,
         sequence_file: Path | str,
-        kinetic_energy: float | None = None,
+        energy: float | None = None,
         particle: str = "electron",
         bpm_pattern: str = BaseFCC.BPM_PATTERN,
         mode: str = "z",
@@ -53,7 +53,7 @@ class FCC(BaseFCC, Accelerator):
         """
         super().__init__(
             sequence_file=sequence_file,
-            kinetic_energy=kinetic_energy,
+            energy=energy,
             bpm_pattern=bpm_pattern,
             particle=particle,
             mode=mode,
@@ -70,7 +70,7 @@ class FCC(BaseFCC, Accelerator):
         """Return a new FCC instance with selected parameters overridden."""
         kwargs: dict[str, Any] = {
             "sequence_file": self.sequence_file,
-            "kinetic_energy": self.kinetic_energy,
+            "energy": self.energy,
             "particle": self.particle,
             "bpm_pattern": self.bpm_pattern,
             "mode": self.mode,

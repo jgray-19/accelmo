@@ -40,7 +40,9 @@ def _tracks(n_turns: int = 3, kick_plane: str = "x") -> FileTracks:
         "var_y": np.full_like(grid, np.inf),
         "var_py": np.full_like(grid, np.inf),
     }
-    return FileTracks(turns=turns, markers=list(MARKERS), values=values, kick_plane=kick_plane)
+    return FileTracks(
+        turns=turns, markers=list(MARKERS), values=values, kick_plane=kick_plane, file_start=0
+    )
 
 
 def _config(

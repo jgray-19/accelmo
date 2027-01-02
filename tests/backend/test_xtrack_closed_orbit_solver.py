@@ -44,7 +44,7 @@ def _engine(seq_psb: Path):
     model.close()
     config = WorkerConfig(accelerator=accelerator, magnet_range="$start/$end")
     engine = backend.ClosedOrbitEngine(
-        config, dict.fromkeys(names, 0.0), optics_names=[], orbit_coords=OBSERVABLES, worker_id=0
+        config, dict.fromkeys(names, 0.0), orbit_coords=OBSERVABLES, worker_id=0
     )
     engine.set_pt(0.0)
     return engine, names

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from accelmo.fitting.protocol import GradReply, LossReply, TrackingReply
+from accelmo.fitting.shared_block import SharedMatrix, add_shared
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,6 +56,7 @@ def reduce_replies(replies: Sequence[object], n_knobs: int) -> Reduced:
     n_valid = 0
     particle_lost = False
     readout_sums = None
+    shared = []
     for reply in replies:
         if not isinstance(reply, LossReply):
             raise RuntimeError(f"Unexpected worker reply: {reply!r}")
@@ -66,11 +68,15 @@ def reduce_replies(replies: Sequence[object], n_knobs: int) -> Reduced:
         if not isinstance(reply, GradReply):
             raise RuntimeError(f"Worker reply without a gradient: {reply!r}")
         grad += np.asarray(reply.grad, dtype=float).ravel()
-        if with_curvature:
+        if isinstance(reply.normal, SharedMatrix):
+            shared.append(reply.normal)
+        elif with_curvature:
             normal += np.asarray(reply.normal, dtype=float)
         if isinstance(reply, TrackingReply) and reply.readout_sums is not None:
             sums = reply.readout_sums
             readout_sums = sums.copy() if readout_sums is None else readout_sums + sums
         loss += float(reply.loss)
         n_valid += 1
+    if shared:
+        add_shared(shared, normal)
     return Reduced(loss, grad, normal, n_valid, particle_lost, readout_sums)

@@ -10,11 +10,15 @@ model and its knob derivatives. The main process sums the replies and updates th
 There are two fitting engines, built the same way:
 
 - **Tracking** (``tracking``): ``TrackingFitter``, given a ``TrackingPlan``, fits
-  turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.sgd``) or
+  turn-by-turn data with mini-batch gradient descent (Adam or L-BFGS, ``tracking.optimisation``) or
   Levenberg-Marquardt (``fitting.lm_loop``), optionally with the start coordinates.
-- **POCO** (``poco``): ``ClosedOrbitFitter`` and ``CalibratedClosedOrbitFitter`` fit
-  closed-orbit and closed-twiss series with
+- **POCO** (``poco``): ``ClosedOrbitFitter`` fits closed-orbit series,
+  with BPM and corrector gains if asked, with
   Levenberg-Marquardt (``fitting.lm_loop``).
+
+Measured optics are fitted by ``OpticsFitter`` (``optics``): MAD-NG's own parametric ``twiss``
+in one process, the closed orbit optionally held where the initial model has it, the same
+Levenberg-Marquardt loop.
 
 Both compose a :class:`~accelmo.fitting.setup.MachineSetup`: the MAD-NG model and its BPMs,
 the knobs and their starting values and the output settings. Workers run with a
@@ -75,11 +79,12 @@ Run lifecycle
 and always stops the workers and closes the run log. A tracking fit:
 
 1. Load the data (:class:`~accelmo.tracking.data_manager.DataManager`), split the turns into training and held-out
-   validation batches with a seeded shuffle, and clamp ``num_batches`` to the data.
+   validation batches with a seeded shuffle, and plan the
+   workers and ``num_batches`` from the worker limit and the free memory.
 2. Start a :class:`~accelmo.tracking.session.TrackingSession`: build the worker
    payloads, start the training and validation
    :class:`~accelmo.fitting.pool.WorkerPool`.
-3. Run :class:`~accelmo.tracking.sgd.loop.SGDLoop`: per epoch, evaluate every batch and take an optimiser step after
+3. Run :class:`~accelmo.tracking.optimisation.loop.OptimisationLoop`: per epoch, evaluate every batch and take an optimiser step after
    each; score the held-out validation loss; keep the knobs with the lowest loss
    (validation when available); stop on a converged loss or gradient.
 4. Set the workers to the best knobs and stop them; their uncertainty parts give
@@ -111,11 +116,13 @@ Imports only point down this list; the two engines never import each other
     The tracking worker applies the BPM readout (``tracking.readout``) and computes its
     uncertainty part (``tracking.worker_uncertainty``), which ``tracking.uncertainty``
     combines. ``tracking.dispatch`` builds the worker payloads, plans turns and splits
-    off the validation files; ``tracking.sgd`` holds the SGD loop, learning-rate schedule,
+    off the validation files; ``tracking.optimisation`` holds the optimisation loop, learning-rate schedule,
     checkpointing and initial-condition hook; ``tracking.config`` the measurement, kicker
     and checkpoint settings.
+``accelmo.optics``
+    ``OpticsFitter`` and the loaders of omc3 folders and twiss tables. Imports neither engine.
 ``accelmo.poco``
-    The POCO engine: Levenberg-Marquardt fitters for closed-orbit and closed-twiss
+    The POCO engine: Levenberg-Marquardt fitters for closed-orbit
     data, priors, BPM-gain and corrector calibration, and their workers
     (``poco.workers``).
 ``accelmo.fitting``

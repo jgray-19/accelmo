@@ -31,24 +31,17 @@ What has to hold, test by test:
 
 from __future__ import annotations
 
-import multiprocessing as mp
 import re
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
+from accelmo.backend import get_backend
 from accelmo.backend.madng import MadInterface
-from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, PYTHON_IN_MAD
-from accelmo.config import WorkerRuntime
+from accelmo.backend.madng.scripts import CLOSED_ORBIT_SCRIPT, OPTICS_SCRIPT, PYTHON_IN_MAD
 from accelmo.fitting.worker import WorkerConfig
 from accelmo.machine.accelerators import PSB
-from accelmo.poco.workers.closed_orbit import (
-    ClosedOrbitMeasurementData,
-    ClosedOrbitSeriesData,
-    ClosedOrbitWorker,
-)
-from accelmo.poco.workers.closed_twiss import Observable
 from tests.support.closed_twiss import (
     DELTAS,
     _fake_measurement,
@@ -108,77 +101,31 @@ def _map_order(mad: MAD) -> int:
 
 
 def test_orbit_only_map_is_first_order(seq_psb: Path) -> None:
-    """Orbit-only needs mo=1; observing an optical function still needs mo=2."""
-    kwargs = {"misalignments": {"quad": {"dx"}}}
-    for optics_columns, expected in (([], 1), (["beta11_"], 2)):
-        iface = MadInterface(
-            PSB(ring=3, sequence_file=seq_psb, **kwargs), py_name=PYTHON_IN_MAD, create_knobs=True
-        )
-        knobs = [k for k in iface.knob_names if k != "pt"][:3]
-        _send_init(iface, knobs, optics_columns, 0.0)
-        assert _map_order(iface.mad) == expected, optics_columns
-        del iface
+    """The closed-orbit engine needs mo=1; the optics engine mo=2."""
+    config = WorkerConfig(
+        accelerator=PSB(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}),
+        magnet_range="$start/$end",
+    )
+    names = _knob_names(seq_psb, {"errors": {"quad": {"k1"}}})
+    knobs = dict.fromkeys(names, 0.0)
+    backend = get_backend("madng")
+    for engine, expected in (
+        (backend.ClosedOrbitEngine(config, knobs, orbit_coords=["x"], worker_id=0), 1),
+        (backend.OpticsEngine(config, knobs, optics_names=["betx"]), 2),
+    ):
+        assert _map_order(engine.session.mad) == expected, type(engine).__name__
+        engine.close()
 
 
 def test_every_solver_pins_the_integrator_method() -> None:
     """cofind, track and twiss each take their own ``method``; none may fall back to a default."""
-    script = CLOSED_ORBIT_SCRIPT
+    script = CLOSED_ORBIT_SCRIPT + OPTICS_SCRIPT
     assert re.search(r"^orbit_method = 6\b", script, flags=re.MULTILINE)
     for command in ("twiss", "cofind", "track"):
         blocks = re.findall(rf"\b{command}\s*\{{(.*?)\}}", script, flags=re.DOTALL)
         assert blocks, f"no {command}{{}} call found in the init script"
         for block in blocks:
             assert re.search(r"method\s*=\s*orbit_method\b", block), f"{command} call lacks method"
-
-
-def _worker_config(seq_psb: Path) -> WorkerConfig:
-    return WorkerConfig(
-        accelerator=PSB(ring=3, sequence_file=seq_psb, errors={"quad": {"k1"}}),
-        magnet_range="$start/$end",
-    )
-
-
-def _observables(names: tuple[str, ...], n_bpms: int = 4) -> list[Observable]:
-    return [
-        Observable(
-            name=name,
-            targets=np.zeros(n_bpms - 1 if name in {"mu1", "mu2"} else n_bpms),
-            variances=np.full(n_bpms - 1 if name in {"mu1", "mu2"} else n_bpms, 1e-8),
-        )
-        for name in names
-    ]
-
-
-@pytest.mark.parametrize(
-    ("names", "expected"),
-    [
-        (("x",), "compute_closed_orbit()"),
-        (("x", "y"), "compute_closed_orbit()"),
-        (("x", "px", "y", "py"), "compute_closed_orbit()"),
-        (("x", "betx"), "compute_closed_twiss()"),
-        (("y", "dy"), "compute_closed_twiss()"),
-        (("betx", "bety", "mu1", "mu2"), "compute_closed_twiss()"),
-    ],
-)
-def test_worker_picks_the_solver_from_its_observables(
-    seq_psb: Path, names: tuple[str, ...], expected: str
-) -> None:
-    """Only a fit with no optical function to normalise for skips twiss (``optics_names`` empty)."""
-    bpms = ["BPM1", "BPM2", "BPM3", "BPM4"]
-    series = ClosedOrbitSeriesData(
-        bpm_names=bpms,
-        measurements=[ClosedOrbitMeasurementData(observables=_observables(names))],
-        absolute_planes=tuple(name for name in names if name in ("x", "y")),
-    )
-    _parent, child = mp.Pipe()
-    worker = ClosedOrbitWorker(
-        child,
-        0,
-        [series],
-        _worker_config(seq_psb),
-        WorkerRuntime(num_workers=1),
-    )
-    assert (not worker.optics_names) == (expected == "compute_closed_orbit()")
 
 
 @pytest.mark.slow

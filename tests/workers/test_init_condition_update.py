@@ -4,7 +4,6 @@ Covers:
 - TrackingWorker._send_init_condition_update updates _init_coords_np in Python
 - TrackingWorker.handle_command dispatches UpdateInitCoords
 - TrackingSession.send_init_condition_updates validates shape and sends per-worker slices
-- initial_conditions_hook dispatches the callback's coordinates
 """
 
 from __future__ import annotations
@@ -117,12 +116,27 @@ def test_send_init_condition_update_patches_all_four_transverse_coords_in_python
 
     worker._send_init_condition_update(*new.values())
 
-    assert worker.engine.start_coords == [tuple(new.values())]
+    (sent,) = worker.engine.start_coords
+    np.testing.assert_array_equal(sent, list(new.values()))
     for column, name in enumerate(("x", "px", "y", "py")):
         assert np.allclose(worker._init_coords_np[:, column], new[name])
     # The longitudinal columns (t, pt) must be untouched: the update is
     # transverse, and pt carries each file's energy offset.
     assert np.allclose(worker._init_coords_np[:, 5], expected_pt)
+
+
+def test_starts_of_uneven_batches_fill_every_engine_slot() -> None:
+    """5 particles in batches of 3 and 2: the short batch repeats its last start, on an update
+    and when a rebuilt engine gets the moved starts back."""
+    worker = _make_worker_with_init_coords(n_particles=5, num_batches=2)
+    new = np.arange(20.0).reshape(5, 4)
+
+    worker.handle_command(UpdateInitCoords(new))
+    worker.replay_state()
+
+    for sent in worker.engine.start_coords:
+        np.testing.assert_array_equal(np.hstack(sent), new[[0, 1, 2, 3, 4, 4]])
+    np.testing.assert_array_equal(worker._init_coords_np[:, :4], new)
 
 
 def test_madng_start_coords_are_sent_as_column_matrices() -> None:
@@ -298,92 +312,3 @@ def test_send_init_condition_updates_also_updates_validation_workers() -> None:
         assert msg.coords.shape == (n, 4)
         assert np.allclose(msg.coords, new_coords[offset : offset + n])
         offset += n
-
-
-# ---------------------------------------------------------------------------
-# initial_conditions_hook -- no subprocess needed
-# ---------------------------------------------------------------------------
-
-
-def test_initial_conditions_hook_pushes_the_callbacks_coordinates() -> None:
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    pushed: list[np.ndarray] = []
-    new_coords = np.zeros((5, 4))
-    hook = initial_conditions_hook(lambda knobs, best: new_coords, {}, pushed.append)
-
-    note = hook({"k1": 1.0}, {"k1": 1.0})
-
-    assert len(pushed) == 1
-    assert pushed[0] is new_coords
-    assert note == "dic=0.00e+00, dic0=0.00e+00"
-
-
-def test_initial_conditions_hook_pushes_nothing_when_the_callback_returns_none() -> None:
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    pushed: list[np.ndarray] = []
-    hook = initial_conditions_hook(lambda knobs, best: None, {}, pushed.append)
-
-    assert hook({"k1": 1.0}, {"k1": 1.0}) is None
-    assert pushed == []
-
-
-def test_initial_conditions_hook_reports_step_and_drift() -> None:
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    coords = iter([np.zeros((2, 4)), np.ones((2, 4)), np.full((2, 4), 3.0)])
-    hook = initial_conditions_hook(lambda knobs, best: next(coords), {}, lambda _: None)
-
-    hook({}, {})
-    assert hook({}, {}) == "dic=1.00e+00, dic0=1.00e+00"
-    assert hook({}, {}) == "dic=2.00e+00, dic0=3.00e+00"
-
-
-def test_initial_conditions_hook_includes_non_optimised_strengths() -> None:
-    """The callback must see fixed strengths, not just this stage's knobs.
-
-    The optimisation loop rebuilds ``current_knobs`` from the knob names alone, so
-    strengths supplied via ``initial_knob_strengths`` but not optimised only survive
-    in ``MachineSetup.initial_model_values``. A callback that rebuilds a model from
-    the knobs it is handed would otherwise fall back to the bare model defaults.
-    """
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    seen: list[dict[str, float]] = []
-
-    def callback(current: dict[str, float], best: dict[str, float]) -> None:
-        seen.extend((current, best))
-
-    fixed = {"kfixed": 3.0, "kopt": 0.0, "pt": 1e-3}
-    initial_conditions_hook(callback, fixed, lambda _: None)({"kopt": 1.0}, {"kopt": 2.0})
-
-    current, best = seen
-    assert current == {"kfixed": 3.0, "kopt": 1.0, "pt": 1e-3}
-    assert best == {"kfixed": 3.0, "kopt": 2.0, "pt": 1e-3}
-
-
-def test_initial_conditions_hook_keeps_empty_best_knobs_empty() -> None:
-    """An empty ``best_knobs`` must stay empty so callbacks can skip early epochs."""
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    seen: list[dict[str, float]] = []
-    hook = initial_conditions_hook(
-        lambda current, best: seen.append(best), {"kfixed": 3.0}, lambda _: None
-    )
-
-    hook({"kopt": 1.0}, {})
-    assert seen == [{}]
-
-
-def test_initial_conditions_hook_passes_best_gains_but_not_current_gains() -> None:
-    from accelmo.tracking.sgd.initial_conditions import initial_conditions_hook
-
-    seen = []
-
-    def callback(current, best):
-        seen.append((current, best))
-
-    knobs = {"k": 1.0, "bpmgain.x.BPM1": 0.02}
-    initial_conditions_hook(callback, {}, lambda _: None)(knobs, knobs)
-    assert seen == [({"k": 1.0}, knobs)]

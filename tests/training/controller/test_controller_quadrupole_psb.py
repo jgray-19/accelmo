@@ -146,7 +146,7 @@ def test_lm_fit_survives_a_killed_mad_process(
             killed.append(mad.pid)
 
     ctrl, magnet_strengths = _lm_fitter(
-        tmp_path, seq_psb, loaded_psb_interface, initial_conditions_callback=kill_one_mad
+        tmp_path, seq_psb, loaded_psb_interface, loss_callback=kill_one_mad
     )
     with caplog.at_level(logging.WARNING):
         result = ctrl.run()

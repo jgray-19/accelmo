@@ -44,6 +44,7 @@ import numpy as np
 import pandas as pd
 import tfs
 from pymadng_utils.io.utils import save_knobs
+from pymadng_utils.physics import particle_mass
 from xtrack_tools.acd import run_ac_dipole_tracking
 from xtrack_tools.env import initialise_env
 from xtrack_tools.monitors import process_tracking_data
@@ -58,7 +59,7 @@ from accelmo.tracking.fitter import FitterOptions, TrackingFitter
 from accelmo.tracking.plans import ACDTrackingPlan
 
 SEQUENCE_FILE = Path(__file__).resolve().parents[1] / "tests" / "data" / "sequences" / "sps.seq"
-KINETIC_ENERGY = 450.0
+ENERGY_GEV = 450.0
 NATURAL_TUNES = (0.13, 0.18)
 DRIVEN_TUNES = (0.12, 0.19)
 # Gives ~1e-4 m driven amplitude at the SPS BPMs.
@@ -98,9 +99,7 @@ class StudyData:
 def generate_cases(output_dir: Path, *, flattop_turns: int, seed: int = 42) -> StudyData:
     """Track every case's acquisitions through one quadrupole-perturbed SPS."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    interface = MadInterface(
-        accelerator=SPS(sequence_file=SEQUENCE_FILE, kinetic_energy=KINETIC_ENERGY)
-    )
+    interface = MadInterface(accelerator=SPS(sequence_file=SEQUENCE_FILE, energy=ENERGY_GEV))
     errors, _ = interface.apply_magnet_perturbations(rel_error=None, seed=seed, magnet_type="q")
     tune_knobs = {
         name: float(value)
@@ -120,7 +119,7 @@ def generate_cases(output_dir: Path, *, flattop_turns: int, seed: int = 42) -> S
         ),
         sequence_file=SEQUENCE_FILE,
         seq_name="sps",
-        kinetic_energy=KINETIC_ENERGY,
+        kinetic_energy=ENERGY_GEV - particle_mass("proton"),
         strict_set=False,
     )
     line = env["sps"]
@@ -180,9 +179,7 @@ def build_fitter(
     data: StudyData, case: str, output_dir: Path, *, max_epochs: int
 ) -> TrackingFitter:
     """Return the quadrupole fit of one case's acquisitions."""
-    accelerator = SPS(
-        sequence_file=SEQUENCE_FILE, kinetic_energy=KINETIC_ENERGY, errors={"quad": {"k1"}}
-    )
+    accelerator = SPS(sequence_file=SEQUENCE_FILE, energy=ENERGY_GEV, errors={"quad": {"k1"}})
     fit_dir = output_dir / case
     fit_dir.mkdir(parents=True, exist_ok=True)
     measurements = {
@@ -221,9 +218,7 @@ def knob_error(knobs: dict[str, float], truth: dict[str, float]) -> float:
 
 def bpm_betas(data: StudyData, strengths: dict[str, float] | None) -> pd.DataFrame:
     """BPM ``s`` and betas of the tune-matched SPS with the given quadrupole errors."""
-    interface = MadInterface(
-        accelerator=SPS(sequence_file=SEQUENCE_FILE, kinetic_energy=KINETIC_ENERGY)
-    )
+    interface = MadInterface(accelerator=SPS(sequence_file=SEQUENCE_FILE, energy=ENERGY_GEV))
     interface.set_variables(**data.tune_knobs)
     if strengths:
         interface.set_magnet_strengths(strengths)

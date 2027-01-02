@@ -47,7 +47,7 @@ def _orbit(
         machine_state=state,
     )
     engine = get_backend(backend).ClosedOrbitEngine(
-        config, knobs, optics_names=[], orbit_coords=["x", "y"], worker_id=0
+        config, knobs, orbit_coords=["x", "y"], worker_id=0
     )
     engine.set_pt(0.0)
     solution = engine.solve(["x", "y"])

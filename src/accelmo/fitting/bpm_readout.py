@@ -74,16 +74,16 @@ def readout_sigmas(
     names: list[str],
     gain_sigma: float | None,
     roll_sigma: float | None,
-    offset_sigma: float | None = None,
+    offset_sigma: Mapping[str, float] | None = None,
 ) -> np.ndarray:
-    """Prior width of each readout parameter of ``names``; 0 where its kind has none."""
+    """Prior width of each readout parameter of ``names`` (offsets: per plane); 0 where its kind has none."""
     rolls = set(roll_names(names))
     return np.array(
         [
             (
                 roll_sigma
                 if name in rolls
-                else offset_sigma
+                else (offset_sigma or {}).get(name.split(".", 2)[1])
                 if name.startswith(f"{OFFSET_PREFIX}.")
                 else gain_sigma
             )

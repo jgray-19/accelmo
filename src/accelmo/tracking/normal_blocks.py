@@ -11,7 +11,7 @@ import numpy as np
 
 def knob_block(jacobian: np.ndarray, weight: np.ndarray) -> np.ndarray:
     """``JᵀWJ`` in the knobs, ``(knobs, knobs)``."""
-    return np.einsum("pkm,pjm->kj", jacobian * weight[:, None, :], jacobian)
+    return sum((j * w) @ j.T for j, w in zip(jacobian, weight))  # BLAS; einsum ran as loops
 
 
 def start_blocks(

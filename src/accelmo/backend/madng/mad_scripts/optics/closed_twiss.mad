@@ -1,3 +1,5 @@
+orbit_method = 6  -- the engine sets the accelerator's value
+
 -- Compute the parametric closed twiss. cofind can fail (lose the particle) when
 -- the knobs are driven into an unstable region; report success so the worker can
 -- flag the step as recoverable instead of using a stale/NaN table.
@@ -27,4 +29,10 @@ function compute_closed_twiss()
     closed_tbl = tws
     local ok = tws ~= nil and (tws.lost == nil or tws.lost == 0) and (#orbit_coords == 0 or orbit_n == nbpms)
     python:send(ok and true or false, true)
+end
+
+-- Send d(orbit coordinate)/d(knob) as one (nbpm x nknob) matrix per coordinate, as recorded by ``save_orbit_jac`` during
+-- the twiss track (no per-BPM maps are saved). The scalar orbit is already a plain twiss column.
+function send_orbit_jacobian()
+    for _, coord in ipairs(orbit_coords) do python:send(orbit_jac[coord], true) end
 end

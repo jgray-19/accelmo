@@ -16,10 +16,11 @@ from accelmo.fitting.objective import FitObjective
 from accelmo.fitting.priors import mean_prior
 from accelmo.joint import JointFitter, JointMember
 from accelmo.joint.fitter import _JointProblem
-from accelmo.poco import ClosedOrbitMeasurement, ClosedOrbitSeries, LevenbergMarquardtConfig
+from accelmo.poco import LevenbergMarquardtConfig
 from accelmo.tracking.fitter import tracking_lm_config
-from tests.support.calibrated_orbit import _fitter, _series
-from tests.support.closed_orbit import STATES, _orbit, _quad_globals, _truth
+from accelmo.tracking.tune_prior import TunePrior
+from tests.support.calibrated_orbit import GAIN_ERRORS, _fitter, _series, orbit_fitter
+from tests.support.closed_orbit import STATES, _truth
 from tests.support.multiturn import START_OFFSET, _build, kick_error
 
 if TYPE_CHECKING:
@@ -28,10 +29,6 @@ if TYPE_CHECKING:
     from accelmo.backend.madng.session import MadInterface
 
 pytestmark = [pytest.mark.serial, pytest.mark.slow]
-
-CORRECTORS = ("kbr3dhz2l4", "kbr3dhz8l1", "kbr3dvt2l4")
-KICKS = ((1e-3, -8e-4, 6e-4), (-6e-4, 1e-3, -9e-4))
-GAIN_ERRORS = {plane: np.random.default_rng(3).uniform(-0.03, 0.03, 16) for plane in ("x", "y")}
 
 
 def test_linking_rules_and_priors() -> None:
@@ -61,39 +58,6 @@ def test_linking_rules_and_priors() -> None:
     )
     with pytest.raises(ValueError, match="matching no linkable"):
         _JointProblem({"a": objective(0.5)}, {"a": "wp1"}, link=("kick",))
-
-
-def _orbit_fitter(seq: Path, labels: list[str], **kwargs):
-    """Absolute orbits of a perfect machine read with ``GAIN_ERRORS``."""
-    truth = dict.fromkeys(_truth(seq), 0.0)
-    series = []
-    for label in labels:
-        for kick in KICKS:
-            state = {
-                **_quad_globals(seq, STATES[label]),
-                **dict(zip(CORRECTORS, kick, strict=True)),
-            }
-            orbit = _orbit(seq, truth, state)
-            orbit["X"] *= 1.0 + GAIN_ERRORS["x"]
-            orbit["Y"] *= 1.0 + GAIN_ERRORS["y"]
-            orbit[["ERRX", "ERRY"]] = 1e-6
-            series.append(
-                ClosedOrbitSeries(
-                    (ClosedOrbitMeasurement(orbit),),
-                    machine_state=state,
-                    absolute_planes=("x", "y"),
-                    label=f"{label}{kick[0]:+g}",
-                )
-            )
-    return _fitter(
-        seq,
-        series,
-        fit_corrector_gains=False,
-        sigma_bpm=0.1,
-        knob_sigmas={"dx": 1e-9, "dy": 1e-9},
-        kick_prefix="kbr3",
-        **kwargs,
-    )
 
 
 def test_one_closed_orbit_member_keeps_the_zero_mean_gain(seq_kv: Path) -> None:
@@ -128,8 +92,8 @@ def test_one_closed_orbit_member_keeps_the_zero_mean_gain(seq_kv: Path) -> None:
 
 def test_bpm_gains_linked_across_working_points(seq_psb: Path) -> None:
     labels = list(STATES)
-    first = _orbit_fitter(seq_psb, labels[:2])
-    second = _orbit_fitter(seq_psb, labels[2:4])
+    first = orbit_fitter(seq_psb, labels[:2])
+    second = orbit_fitter(seq_psb, labels[2:4])
     try:
         result = JointFitter(
             {"a": JointMember(first, "wp1"), "b": JointMember(second, "wp2")},
@@ -169,7 +133,7 @@ def test_closed_orbit_and_multiturn_members_together(
     )
     alone = tracking.run()
     alone_starts = tracking.fitted_starts
-    orbit = _orbit_fitter(seq_psb, list(STATES)[:3])
+    orbit = orbit_fitter(seq_psb, list(STATES)[:3])
     try:
         result = JointFitter(
             {"mt": JointMember(tracking, "wp1"), "poco": JointMember(orbit, "wp2")},
@@ -209,3 +173,22 @@ def test_members_with_different_bpms_hold_the_mean_gain_once() -> None:
     )
 
     assert problem.priors.loss(np.array([0.01, 0.01, -0.02])) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_every_working_point_keeps_its_tune_prior_on_linked_quadrupoles() -> None:
+    """Two lattices share their quadrupole errors but each has its own measured tunes."""
+    slopes = np.array([[1.0], [-1.0]])
+
+    def objective(tunes: tuple[float, float]) -> FitObjective:
+        prior = TunePrior(lambda k: (0.2 + slopes @ k, slopes), [0], 1, tunes, 1e-3)
+        return FitObjective(LMProblem(), ["q.dk1l"], np.zeros(1), np.zeros(1), [prior])
+
+    problem = _JointProblem(
+        {"a": objective((0.21, 0.2)), "b": objective((0.2, 0.23)), "c": objective((0.2, 0.23))},
+        {"a": "wp1", "b": "wp2", "c": "wp2"},
+        link=("*.dk1l",),
+    )
+
+    # (0.01 / 1e-3)^2 at wp1 and (0.03 / 1e-3)^2 at wp2, whose two members count once
+    assert problem.priors.loss(np.zeros(1)) == pytest.approx(100.0 + 900.0, rel=1e-9)
+    assert set(problem.priors.pulls(np.zeros(1))) == {"wp1:natural tunes", "wp2:natural tunes"}

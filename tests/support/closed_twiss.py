@@ -1,7 +1,8 @@
-"""Closed-twiss measurements and fits."""
+"""Optics and orbit measurements and the fits of both."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -9,17 +10,25 @@ import pandas as pd
 
 from accelmo.backend.madng import MadInterface
 from accelmo.fitting.config import SequenceConfig
+from accelmo.joint import JointFitter, JointMember
 from accelmo.machine.accelerators import PSB
+from accelmo.optics import OpticsFitter
 from accelmo.poco import (
     ClosedOrbitFitter,
+    ClosedOrbitMeasurement,
+    ClosedOrbitSeries,
     LevenbergMarquardtConfig,
-    closed_twiss_series,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from accelmo.poco.fitter import LMFitter
+
+
+ORBIT_OBSERVABLES = ("x", "y")
+#: 1-sigma of one BPM-to-BPM phase advance (turns).
+PHASE_ERROR = 1e-4
 
 
 DELTAS = (-3e-3, 0.0, 3e-3)
@@ -55,9 +64,7 @@ def _fake_measurement(
     ``delta`` is pinned on the initial ``pt`` so twiss returns the off-momentum
     periodic solution - the same fixed-momentum mechanism the worker uses.
 
-    The phase columns are the *cumulative* phase, matching what
-    ``build_twiss_from_measurements`` produces; the fitter differences them into
-    the per-interval advances it actually fits.
+    ``MUX`` is the cumulative phase; ``PHASEX`` is the advance to the BPM ``NAME2X``.
     """
     accel = PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs)
     iface = MadInterface(accel, create_knobs=True)
@@ -86,9 +93,11 @@ def _fake_measurement(
     measurement["ERRALFY"] = 1e-2
     measurement["ERRDX"] = 1e-3
     measurement["ERRDY"] = 1e-3
-    # The phase "error" columns are cumulative variances, as produced upstream.
-    measurement["mu1_var"] = np.arange(len(measurement)) * (1e-4) ** 2
-    measurement["mu2_var"] = np.arange(len(measurement)) * (1e-4) ** 2
+    for plane in "XY":
+        advance = np.mod(np.diff(measurement[f"MU{plane}"].to_numpy()), 1.0)
+        measurement[f"PHASE{plane}"] = np.append(advance, np.nan)
+        measurement[f"ERRPHASE{plane}"] = PHASE_ERROR
+        measurement[f"NAME2{plane}"] = [*measurement.index[1:], None]
     return measurement
 
 
@@ -102,6 +111,52 @@ def _knob_names(seq_psb: Path, accelerator_kwargs: dict) -> list[str]:
     return names
 
 
+def orbit_series(
+    measurements: dict[float, pd.DataFrame], planes: tuple[str, ...] = ORBIT_OBSERVABLES
+) -> list[ClosedOrbitSeries]:
+    """One absolute-orbit series per momentum ``pt``."""
+    return [
+        ClosedOrbitSeries(
+            (ClosedOrbitMeasurement(frame, pt=pt),), absolute_planes=planes, label=f"pt={pt:+.3e}"
+        )
+        for pt, frame in measurements.items()
+    ]
+
+
+def fitters(
+    seq_psb: Path,
+    measurements: dict[float, pd.DataFrame],
+    observables: tuple[str, ...],
+    accelerator_kwargs: dict,
+    knob_sigmas: dict[str, float] | None = None,
+) -> dict[str, ClosedOrbitFitter | OpticsFitter]:
+    """The orbit fit and the optics fit of ``observables``, each present when it has any."""
+    accelerator = PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs)
+    planes = tuple(name for name in observables if name in ORBIT_OBSERVABLES)
+    optics = tuple(name for name in observables if name not in ORBIT_OBSERVABLES)
+    common = {
+        "lm_config": LevenbergMarquardtConfig(max_iterations=40),
+        "knob_sigmas": knob_sigmas,
+        "sequence_config": SequenceConfig(magnet_range="$start/$end"),
+    }
+    members = {}
+    if planes:
+        members["orbit"] = ClosedOrbitFitter(
+            accelerator,
+            series=orbit_series(measurements, planes),
+            observables=planes,
+            **common,
+        )
+    if optics:
+        members["optics"] = OpticsFitter(
+            accelerator,
+            measurements,
+            observables=optics,
+            **common,
+        )
+    return members
+
+
 def _fitted(
     seq_psb: Path,
     measurements: dict[float, pd.DataFrame],
@@ -109,18 +164,28 @@ def _fitted(
     accelerator_kwargs: dict,
     knob_sigmas: dict[str, float] | None = None,
 ) -> tuple[dict[str, float], ClosedOrbitFitter]:
-    """Run the real closed-twiss fit; return the recovered knobs and the fitter."""
-    fitter = ClosedOrbitFitter(
-        accelerator=PSB(ring=3, sequence_file=seq_psb, **accelerator_kwargs),
-        sequence_config=SequenceConfig(magnet_range="$start/$end"),
-        series=closed_twiss_series(measurements, observables),
-        lm_config=LevenbergMarquardtConfig(max_iterations=40),
-        knob_sigmas=knob_sigmas,
-    )
+    """Fit, jointly for orbit and optics; return the knobs and the fitter's prior and posterior."""
+    members = fitters(seq_psb, measurements, observables, accelerator_kwargs, knob_sigmas)
     try:
-        return fitter.run().knobs, fitter
+        if len(members) == 1:
+            (fitter,) = members.values()
+            knobs, normal = fitter.run().knobs, fitter.posterior_normal
+        else:
+            joint = JointFitter(
+                {name: JointMember(member, "psb") for name, member in members.items()},
+                LevenbergMarquardtConfig(max_iterations=40),
+            ).run()
+            fitter = members["optics"]
+            names = [joint.members["optics"][name] for name in fitter.machine.knob_names]
+            knobs = fitter.machine.accelerator.format_result_knobs(joint.values("optics"))
+            normal = sum(part.loc[names, names] for part in joint.normals.values()).to_numpy()
+        fit = SimpleNamespace(
+            machine=fitter.machine, knob_sigma=fitter.knob_sigma, posterior_normal=normal
+        )
+        return knobs, fit
     finally:
-        fitter.close()
+        for member in members.values():
+            member.close()
 
 
 def prior_chi2(fitter: LMFitter, knobs: dict[str, float]) -> float:

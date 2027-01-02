@@ -243,7 +243,6 @@ def test_single_plane_bpms_spawn_the_requested_number_of_workers(
         dict.fromkeys(turns, 0),
         num_workers=16,
         workers_per_batch=len(workers),
-        num_batches=1,
         shuffle_turns=random.Random(0).shuffle,
     )
 

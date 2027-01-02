@@ -1,4 +1,11 @@
-"""Closed-orbit worker: absolute or reference-subtracted orbit series, and absolute closed-twiss series."""
+"""Closed-orbit worker: absolute or reference-subtracted orbit series.
+
+With a :class:`~accelmo.poco.calibration.CalibrationSpec` on its series the worker fits ``M_bpm model(q, kicks *
+(1 + g_corrector))`` to the measured orbit changes (``M`` the BPM readout). Every calibrated corrector that is on (a
+non-zero ``<kick_prefix><corrector>`` global) in either the series' state or its reference state has its whole kick
+scaled by its gain, in both states. A kick that is non-zero only in the baseline (set by neither) gets no gain knob.
+The knob dict carries the gains next to the magnet knobs; the engine never sees them.
+"""
 
 from __future__ import annotations
 
@@ -10,10 +17,19 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from accelmo.fitting.protocol import GradReply, LossReply, ReferenceReply
+from accelmo.fitting.shared_block import SharedBlock, SharedMatrix
 from accelmo.fitting.shared_reference import ReferencePublisher, ReferenceReader
 from accelmo.fitting.worker import AbstractWorker, WorkerConfig
-from accelmo.poco.workers.closed_twiss import (
-    OBSERVABLE_KINDS,
+from accelmo.poco.calibration import (
+    add_calibrated,
+    calibrated_chi2,
+    corrector_gain_knob_name,
+    corrector_gain_name,
+    mirror_upper,
+    observed_planes,
+    readout_at,
+)
+from accelmo.poco.workers.orbit_residuals import (
     ORBIT_COORDS,
     Observable,
     align_observables,
@@ -30,7 +46,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 CLOSED_ORBIT_OBSERVABLES = ("x", "y")
 _NO_MESSAGE = object()  # no reference message received yet in this iteration
-SUPPORTED_OBSERVABLES = tuple(OBSERVABLE_KINDS)
+SUPPORTED_OBSERVABLES = ORBIT_COORDS
 
 
 @dataclass
@@ -53,7 +69,7 @@ class ClosedOrbitSeriesData:
     #: The state the reference orbit is solved at; a relative plane is the change from it to ``machine_state``.
     reference_state: dict[str, float] = field(default_factory=dict)
     absolute_planes: tuple[str, ...] = ()
-    #: Gain layout for :class:`~accelmo.poco.workers.calibrated.CalibratedClosedOrbitWorker`.
+    #: BPM readout and corrector gains to fit; ``None`` fits magnet knobs alone.
     calibration: CalibrationSpec | None = None
     #: Take the reference orbit from the reference worker (see :mod:`accelmo.fitting.shared_reference`)
     #: instead of solving it here. The worker then expects one reference message per iteration.
@@ -84,26 +100,27 @@ class SeriesState:
     #: 1 for an orbit plane fitted relative to the reference state, 0 for an absolute one.
     subtract: np.ndarray
     #: Model BPM order the alignments below were made for.
-    twiss_bpm_order: list[str] | None = None
+    model_bpm_order: list[str] | None = None
     #: Per measurement: ``(observables, targets, weights)`` in model BPM order.
     alignment: list[tuple[list[Observable], Any, Any]] | None = None
 
     def aligned(self) -> tuple[list[str], list[tuple[list[Observable], Any, Any]]]:
         """The model BPM order and per-measurement ``(observables, targets, weights)``."""
-        if self.twiss_bpm_order is None or self.alignment is None:
+        if self.model_bpm_order is None or self.alignment is None:
             raise RuntimeError(f"Series {self.index} is not aligned to the model BPMs yet")
-        return self.twiss_bpm_order, self.alignment
+        return self.model_bpm_order, self.alignment
 
-    def align(self, twiss_names: list[str], worker_id: int) -> None:
+    def align(self, model_names: list[str], worker_id: int) -> None:
         """Align every measurement's targets and weights to the model BPM order."""
         alignment = []
         for measurement in self.data.measurements:
-            targets, weights = align_observables(
-                measurement.observables, self.measured_index, twiss_names, worker_id=worker_id
+            alignment.append(
+                align_observables(
+                    measurement.observables, self.measured_index, model_names, worker_id=worker_id
+                )
             )
-            alignment.append((measurement.observables, targets, weights))
         self.alignment = alignment
-        self.twiss_bpm_order = twiss_names
+        self.model_bpm_order = model_names
 
 
 def validate_series(data: ClosedOrbitSeriesData) -> None:
@@ -127,18 +144,6 @@ def validate_series(data: ClosedOrbitSeriesData) -> None:
                 "Every measurement in a closed-orbit series must use the same "
                 f"observable order, got {other} after {names}"
             )
-
-    # Optics are fitted as measured in one twiss, never as a delta against a reference
-    # state: such a series takes one measurement and only absolute orbit planes.
-    if any(name not in CLOSED_ORBIT_OBSERVABLES for name in names):
-        if len(data.measurements) != 1:
-            raise ValueError("A closed-twiss series takes exactly one measurement")
-        relative = [
-            n for n in names if n in CLOSED_ORBIT_OBSERVABLES and n not in data.absolute_planes
-        ]
-        if relative:
-            raise ValueError(f"A closed-twiss series fits orbit planes {relative} only as absolute")
-        return
 
     absolute = tuple(dict.fromkeys(data.absolute_planes))
     unknown = set(absolute) - set(names)
@@ -170,25 +175,41 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
     states are cached within one series evaluation only.
     """
 
-    #: Step of the forward difference giving the orbit's ``pt`` derivative when ``pt`` is fitted.
-    PT_STEP = 1e-6
-
     def _set_observables(self, observables: list[Observable], pt: float) -> None:
         """The observables the engine evaluates and the momentum it starts at."""
         self.observables = list(observables)
-        self.orbit_coords = [obs.name for obs in self.observables if obs.name in ORBIT_COORDS]
-        self.optics_names = [obs.name for obs in self.observables if obs.name not in ORBIT_COORDS]
+        self.orbit_coords = [obs.name for obs in self.observables]
         self.pt = float(pt)
 
     def _make_engine(self, knobs: dict[str, float]):
         return self.backend.ClosedOrbitEngine(
             self.config,
             knobs,
-            optics_names=self.optics_names,
             orbit_coords=self.orbit_coords,
             worker_id=self.worker_id,
             logfile=self.engine_logfile,
             live_variables=self._live_variables(),
+            # None keeps a fitted pt among the engine knobs; a list (calibration) takes it out
+            extra_knobs=None
+            if self.spec is None
+            else [corrector_gain_knob_name(c) for c in self._correctors],
+        )
+
+    def _series_correctors(self) -> list[str]:
+        """The calibrated correctors that are on in this worker's series, in gain-column order."""
+        if self.spec is None:
+            return []
+        return list(
+            dict.fromkeys(
+                corrector
+                for series in self.series
+                for name, value in (
+                    *series.data.machine_state.items(),
+                    *series.data.reference_state.items(),
+                )
+                if (corrector := self.spec.corrector_of(name)) in self.spec.correctors
+                and value != 0.0
+            )
         )
 
     def _live_variables(self) -> list[str]:
@@ -202,13 +223,15 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         )
 
     def on_start(self, knobs: dict[str, float]) -> None:
-        """Build the engine and note whether ``pt`` is a fitted knob (always the last one)."""
+        """Build the engine and note whether ``pt`` is a fitted knob (always the last magnet one)."""
         self.engine = self._make_engine(knobs)
         self.n_knobs = len(self.engine.knob_names)
         self.engine.set_pt(self.pt)
         self.fit_pt = self.engine.fit_pt
-        #: Length of the knob vector the fitter sees: the engine knobs, then ``pt`` if fitted.
-        self.n_params = self.n_knobs + int(self.fit_pt)
+        #: Magnet knobs, then ``pt`` if fitted; ``n_knobs`` also counts the gain knobs.
+        self.n_q = self.n_knobs - len(self._correctors) + int(self.fit_pt)
+        #: Length of the parameter vector the fitter sees: ``n_q``, then the calibration's.
+        self.n_params = self.n_q + (0 if self.spec is None else len(self.spec.names))
 
     def _solve(self, observables: list[Observable], *, context: str = ""):
         """``(bpm_names, values, jacobian)`` at the loaded knobs, rows in ``observables`` order.
@@ -226,14 +249,25 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             return None
         return solution.names, solution.values, solution.jacobian
 
-    def _reply(self, grad: np.ndarray, loss: float, normal_matrix: np.ndarray) -> GradReply:
-        """Chi² reply with the normal matrix ``JᵀWJ``."""
-        return GradReply(self.worker_id, loss, grad, normal_matrix)
+    #: The block holding the normal matrix, created on first use and reused every iteration.
+    _normal_block: SharedBlock | None = None
+
+    def _normal_matrix(self) -> np.ndarray:
+        """This worker's normal matrix, a view of its shared block."""
+        n = self.n_params
+        if self._normal_block is None:
+            self._normal_block = SharedBlock.create(n * n * 8)
+        return np.frombuffer(self._normal_block.buf, np.float64, n * n).reshape(n, n)
+
+    def _reply(self, grad: np.ndarray, loss: float) -> GradReply:
+        """Chi² reply; the normal matrix ``JᵀWJ`` is the one in :meth:`_normal_matrix`."""
+        normal = SharedMatrix(self._normal_block.name, self.n_params)
+        return GradReply(self.worker_id, loss, grad, normal)
 
     def _failure(self):
         """Reply for a lost closed orbit: NaN loss, so the optimiser backtracks."""
-        n = self.n_params
-        return self._reply(np.zeros(n), float("nan"), np.zeros((n, n)))
+        self._normal_matrix()  # a NaN loss leaves it out of the sum
+        return self._reply(np.zeros(self.n_params), float("nan"))
 
     def prepare_data(self, data: list[ClosedOrbitSeriesData]) -> None:
         """Store the measured series of this worker."""
@@ -245,9 +279,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             if index == 0:
                 self._set_observables(first.observables, first.pt)
             names = [o.name for o in first.observables]
-            if [n for n in names if n in ORBIT_COORDS] + [
-                n for n in names if n not in ORBIT_COORDS
-            ] != (self.orbit_coords + self.optics_names):
+            if names != self.orbit_coords:
                 raise ValueError(
                     f"Every series in a worker needs the same observables, got {names}"
                 )
@@ -263,6 +295,9 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                     ),
                 )
             )
+        self.spec = data[0].calibration
+        #: The correctors with a gain knob, in Jacobian column order (after the magnet knobs).
+        self._correctors = self._series_correctors()
         self.shared_reference = data[0].shared_reference
         self.reference_only = data[0].reference_only
         #: Model values of every global a series state sets, read on first use.
@@ -298,9 +333,21 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             self.engine.set_vars(self._baseline)
 
     def _enter_state(self, role: str, knob_updates: dict[str, float]) -> None:
-        """Put the machine in the series' ``"signal"`` state or in the ``"reference"`` state."""
-        del knob_updates
-        self.engine.set_vars(self._states[role])
+        """Put the machine in the series' ``"signal"`` or ``"reference"`` state, each calibrated kick ``k`` as ``k * (1 + g)``.
+
+        The gain knob is 0 there, and its Jacobian column is d(orbit)/d(g).
+        """
+        state = self._states[role]
+        self.engine.set_vars(state)
+        if self.spec is None:
+            return
+        scaled = []
+        for name, kick in state.items():
+            corrector = self.spec.corrector_of(name)
+            if corrector in self._correctors and kick != 0.0:
+                gain = 1.0 + float(knob_updates.get(corrector_gain_name(corrector), 0.0))
+                scaled.append((name, kick, gain, corrector_gain_knob_name(corrector)))
+        self.engine.scale_globals(scaled)
 
     def _set_co_key(self, series: SeriesState, role: str, pt: float) -> None:
         """Warm-start the next closed-orbit solve from this machine state's own last orbit.
@@ -318,15 +365,15 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         solved = self._solve(series.observables, context=context)
         if solved is None:
             return None
-        twiss_names, values, jacobian = solved
-        if series.twiss_bpm_order != twiss_names:
-            series.align(twiss_names, self.worker_id)
+        model_names, values, jacobian = solved
+        if series.model_bpm_order != model_names:
+            series.align(model_names, self.worker_id)
         return values, jacobian
 
     def _orbit_plain(self, series: SeriesState, *, context: str = ""):
         """Closed-orbit values ``(n_observables, n_bpms)`` without knob derivatives; ``None`` if the orbit is lost.
 
-        The series must be orbit-only and already aligned by a full evaluation.
+        The series must already be aligned by a full evaluation.
         """
         solution = self.engine.solve([obs.name for obs in series.observables], jacobian=False)
         if solution is None:
@@ -336,7 +383,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
                 context,
             )
             return None
-        if solution.names != series.twiss_bpm_order:
+        if solution.names != series.model_bpm_order:
             raise RuntimeError("loss-only orbit BPM order differs from the aligned series")
         return solution.values
 
@@ -384,24 +431,22 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             yield index, self._compare_to_reference(series, signal, reference)
 
     def _signal_with_pt(self, evaluate, measurement, shift: float):
-        """Signal ``(orbit, jacobian)`` at the measurement's ``pt`` plus the fitted common *shift*, the Jacobian gaining a last column d(orbit)/d(shift).
+        """Signal ``(orbit, jacobian)`` at the measurement's ``pt`` plus the fitted common *shift*.
 
-        The column is a forward difference of two solves; ``measurement.pt`` keys the warm start.
+        ``measurement.pt`` keys the warm start.
         """
-        step = self.PT_STEP
         key_pt = float(measurement.pt)
         base = evaluate("signal", key_pt + shift, key_pt)
         if base is None or isinstance(base, np.ndarray):  # lost, or values alone (loss-only)
             return base
-        shifted = evaluate("signal", key_pt + shift + step, key_pt + step)
-        if shifted is None:
-            return None
-        column = ((shifted[0] - base[0]) / step)[:, :, None]
-        return base[0], self._with_pt_column(base[1], column)
+        return base[0], self._place_pt_column(base[1])
 
-    def _with_pt_column(self, jacobian: np.ndarray, column: np.ndarray) -> np.ndarray:
-        """The Jacobian with the pt column appended."""
-        return np.concatenate([jacobian, column], axis=2)
+    def _place_pt_column(self, jacobian: np.ndarray) -> np.ndarray:
+        """The engine's Jacobian (pt column last) with pt after the magnet knobs, before the gains."""
+        if not self._correctors:
+            return jacobian
+        magnet, gains, pt = np.split(jacobian, [self.n_q - 1, jacobian.shape[-1] - 1], axis=2)
+        return np.concatenate([magnet, pt, gains], axis=2)
 
     @staticmethod
     def _compare_to_reference(series: SeriesState, signal, reference):
@@ -480,7 +525,10 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         return ReferenceReply(self.worker_id, 0.0, publish(states, reference_pts, coords))
 
     def close(self) -> None:
-        """Close the engine."""
+        """Close the engine and release the shared blocks."""
+        if self._normal_block is not None:
+            self._normal_block.close()
+            self._normal_block = None
         if self._publisher is not None:
             self._publisher.close()
         if self._reference_reader is not None:
@@ -500,16 +548,27 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
         n = self.n_params
         gradient = np.zeros(n)
         loss = 0.0
-        normal_matrix = np.zeros((n, n))
+        normal_matrix = self._normal_matrix()
+        normal_matrix.fill(0.0)
         with self._reference_round():
             for series in self.series:
+                if self.spec is not None:
+                    part = self._add_calibrated_series(
+                        series, message.knobs, gradient, normal_matrix
+                    )
+                    if part is None:
+                        return self._failure()
+                    loss += part
+                    continue
                 part = self._evaluate_series(series, message.knobs)
                 if part is None:
                     return self._failure()
                 gradient += part[0]
                 loss += part[1]
                 normal_matrix += part[2]
-        return self._reply(gradient, loss, normal_matrix)
+        if self.spec is not None:
+            mirror_upper(normal_matrix)
+        return self._reply(gradient, loss)
 
     def _loss_only(self, knob_updates: dict[str, float]) -> LossReply:
         """Chi² alone from plain closed-orbit solves (after a full evaluation has aligned the series)."""
@@ -531,8 +590,51 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             for index, model in self._models(series, knob_updates, self._orbit_plain):
                 if model is None:
                     return None
-                _, targets, weights = series.aligned()[1][index]
-                loss += weighted_chi2(model, targets, weights)
+                observables, targets, weights = series.aligned()[1][index]
+                if self.spec is None:
+                    loss += weighted_chi2(model, targets, weights)
+                    continue
+                planes = observed_planes(observables, self.spec)
+                readout, _ = self._readout(series, knob_updates)
+                loss += calibrated_chi2(model, targets, weights, planes, readout)
+        return loss
+
+    def _readout(self, series: SeriesState, knob_updates: dict[str, float]):
+        """:func:`~accelmo.poco.calibration.readout_at` the series' BPMs."""
+        return readout_at(self.spec, knob_updates, series.aligned()[0], series.data.absolute_planes)
+
+    def _add_calibrated_series(
+        self,
+        series: SeriesState,
+        knob_updates: dict[str, float],
+        gradient: np.ndarray,
+        normal_matrix: np.ndarray,
+    ) -> float | None:
+        """Add one calibrated series in place and return its chi²; ``None`` if its orbit is lost."""
+        indices = [self.spec.correctors.index(c) for c in self._correctors]
+        loss = 0.0
+        with self._in_series(series):
+            for index, model in self._models(series, knob_updates, self._model_and_jacobian):
+                if model is None:
+                    return None
+                values, jacobian = model
+                # The first solve aligns the series to the model BPM order.
+                observables, targets, weights = series.aligned()[1][index]
+                readout, bpm_index = self._readout(series, knob_updates)
+                loss += add_calibrated(
+                    normal_matrix,
+                    gradient,
+                    values,
+                    jacobian[..., : self.n_q],
+                    jacobian[..., self.n_q :],
+                    targets,
+                    weights,
+                    observed_planes(observables, self.spec),
+                    readout,
+                    bpm_index,
+                    indices,
+                    len(self.spec.correctors),
+                )
         return loss
 
     def _evaluate_series(self, series: SeriesState, knob_updates: dict[str, float]):
@@ -545,7 +647,7 @@ class ClosedOrbitWorker(AbstractWorker[list[ClosedOrbitSeriesData], WorkerConfig
             for index, model in self._models(series, knob_updates, self._model_and_jacobian):
                 if model is None:
                     return None
-                part = weighted_least_squares(*model, *series.aligned()[1][index])
+                part = weighted_least_squares(*model, *series.aligned()[1][index][1:])
                 gradient += part[0]
                 loss += part[1]
                 normal_matrix += part[2]

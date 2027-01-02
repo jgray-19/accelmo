@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import numpy as np
 import pytest
 
@@ -144,35 +146,6 @@ def test_lm_state_roundtrip() -> None:
     assert np.allclose(restored.best_grad, optim.best_grad)
 
 
-def test_refresh_after_every_accepted_step_reaches_the_fixed_point() -> None:
-    """Loss (x - m)^2 with m rebuilt from the accepted x as m = x / 2 + 1: x -> m -> 2."""
-    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
-
-    class MovingMarker(LMProblem):
-        def __init__(self) -> None:
-            self.marker = 1.0
-            self.refreshed_at: list[float] = []
-
-        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
-            residual = params[0] - self.marker
-            return LMPoint(residual**2, np.array([2.0 * residual]), np.array([[2.0]]))
-
-        def refresh(self, params: np.ndarray) -> bool:
-            self.refreshed_at.append(float(params[0]))
-            new = params[0] / 2.0 + 1.0
-            moved = abs(new - self.marker) > 1e-12
-            self.marker = new
-            return moved
-
-    problem = MovingMarker()
-    config = LevenbergMarquardtConfig(max_iterations=200)
-    optimiser, diagnostics = run_levenberg_marquardt(np.array([0.0]), problem, config)
-    assert optimiser.best.value[0] == pytest.approx(2.0, abs=1e-11)
-    # one refresh per accepted point, never twice at the same point
-    assert len(problem.refreshed_at) == len(set(problem.refreshed_at))
-    assert diagnostics.iterations < 200
-
-
 def test_lm_stops_after_patience_stalled_steps_on_a_tiny_loss() -> None:
     """Accepted steps that each lower a 1e-7 loss by 1e-8 of itself: stop on the 5th, not before."""
     optim = LevenbergMarquardtOptimiser(
@@ -278,3 +251,109 @@ def test_loss_only_trials_reach_the_same_solution_with_fewer_full_evaluations() 
     assert best_trial.value[0] == best_plain.value[0]
     assert trial.trials > 0
     assert trial.full < plain.full
+
+
+def test_lm_stops_at_the_minimum_when_rounding_keeps_the_loss_from_falling() -> None:
+    """Trials equal to the best loss within the tolerance count as stalled steps, larger ones do not."""
+    patience, tolerance = 3, 1e-6
+    config = LevenbergMarquardtConfig(
+        loss_relative_tolerance=tolerance, loss_stall_patience=patience
+    )
+
+    def flags(losses: list[float]) -> tuple[list[bool], LevenbergMarquardtOptimiser]:
+        optim = LevenbergMarquardtOptimiser(config, initial_params=np.zeros(1))
+        return _stall_flags(optim, losses, 0), optim
+
+    minimum = 1e5
+    at_rounding = minimum * (1 + 1e-9)
+    stopped, optim = flags([1e7, minimum] + [at_rounding] * patience)
+    assert stopped == [False] * (1 + patience) + [True]
+    assert optim.best.loss == minimum
+    np.testing.assert_array_equal(optim.best.value, [1.0])
+
+    worse = minimum * (1 + 10 * tolerance)
+    assert not any(flags([1e7, minimum] + [worse] * patience)[0])
+    # a real improvement in between starts the count again
+    assert not any(flags([1e7, minimum, at_rounding, at_rounding, 0.9 * minimum, minimum])[0])
+
+
+@pytest.mark.parametrize(
+    ("contraction", "converged"), [(0.1, True), (1.0, False)], ids=["settles", "stays"]
+)
+def test_no_convergence_while_a_change_is_pending(contraction: float, converged: bool) -> None:
+    """A flat loss stalls: the best point is asked for again until its pending change is small."""
+    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+
+    class Flat(LMProblem):
+        loss_only_trials = True
+        pending: ClassVar[list[float]] = []
+
+        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
+            self.pending.append(contraction ** len(self.pending))
+            return LMPoint(1.0, np.ones(1), np.eye(1), pending=self.pending[-1])
+
+        def trial_loss(self, params: np.ndarray) -> float | None:
+            return 1.0
+
+    Flat.pending.clear()
+    config = LevenbergMarquardtConfig(max_iterations=200, loss_stall_patience=3)
+    diagnostics = run_levenberg_marquardt(np.zeros(1), Flat(), config)[1]
+    assert diagnostics.converged is converged
+    assert (Flat.pending[-1] <= config.loss_relative_tolerance) is converged
+
+
+def test_accepted_points_are_compared_with_the_loss_on_accept_leaves() -> None:
+    """``on_accept`` raises the loss by 1: a trial between the two counts as an improvement."""
+    from accelmo.fitting.lm_loop import LMPoint, LMProblem, run_levenberg_marquardt
+
+    class Shifted(LMProblem):
+        def evaluate(self, params: np.ndarray, iteration: int) -> LMPoint:
+            return LMPoint(10.0 - 0.5 * iteration, np.ones(1), np.eye(1))
+
+        def on_accept(self, params: np.ndarray, point: LMPoint) -> None:
+            point.loss += 1.0
+
+    optimiser, diagnostics = run_levenberg_marquardt(
+        np.zeros(1), Shifted(), LevenbergMarquardtConfig(max_iterations=3)
+    )
+    assert diagnostics.accepted_evaluations == 3
+    assert optimiser.best.loss == 10.0
+
+
+def test_bounded_step_is_the_minimum_inside_the_box() -> None:
+    """Correlated, badly scaled quadratic: the step meets the optimality conditions of the box."""
+    rng = np.random.default_rng(4)
+    jacobian = rng.normal(size=(40, 8)) @ (np.eye(8) + 0.7) * np.logspace(-3, 3, 8)
+    residual = rng.normal(size=40)
+    hessian, grad = 2 * jacobian.T @ jacobian, 2 * jacobian.T @ residual
+    free = -np.linalg.solve(hessian, grad)
+    low, high = -0.4 * np.abs(free), 0.4 * np.abs(free)
+    low[::3], high[::3] = -np.inf, np.inf
+    optim = LevenbergMarquardtOptimiser(bounds=(low, high))
+    point = optim.next_point(np.zeros(8), hessian, grad)
+    slope = (grad + hessian @ point) / np.sqrt(np.diag(hessian))
+    at_low, at_high = point == low, point == high
+    assert (at_low | at_high).any()
+    assert np.all((low <= point) & (point <= high))
+    np.testing.assert_allclose(slope[~(at_low | at_high)], 0.0, atol=1e-9)
+    assert np.all(slope[at_low] > 0)
+    assert np.all(slope[at_high] < 0)
+
+
+@pytest.mark.parametrize(
+    ("hessian", "grad", "step"),
+    [
+        # Singular: the minimum-norm step.
+        ([[1.0, 1.0], [1.0, 1.0]], [1.0, 1.0], [-0.5, -0.5]),
+        # Indefinite: the factorisation fails part way, LU must see the unchanged matrix.
+        ([[4.0, 8.0], [8.0, 4.0]], [12.0, 12.0], [-1.0, -1.0]),
+    ],
+)
+def test_non_positive_definite_system_is_solved_by_lu_and_warns(
+    caplog: pytest.LogCaptureFixture, hessian: list, grad: list, step: list
+) -> None:
+    matrix = np.array(hessian)
+    solved = LevenbergMarquardtOptimiser().solve_step(matrix, np.array(grad))
+    np.testing.assert_allclose(solved, step, rtol=1e-14)
+    np.testing.assert_array_equal(matrix, hessian)
+    assert "not positive definite" in caplog.text

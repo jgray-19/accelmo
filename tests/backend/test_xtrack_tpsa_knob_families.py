@@ -116,7 +116,6 @@ def _bend_orbit_jacobian(seq_psb: Path, backend: str):
     engine = get_backend(backend).ClosedOrbitEngine(
         WorkerConfig(accelerator=accelerator, magnet_range="$start/$end"),
         knobs,
-        optics_names=[],
         orbit_coords=["x"],
         worker_id=0,
     )

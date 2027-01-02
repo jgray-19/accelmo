@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from accelmo.machine.machine_state import MachineState
 
 
+#: Sequence end marker: the phase advance of its twiss row is the fractional tune.
+END_MARKER = "$end"
+
+
 @dataclass(frozen=True)
 class TrackGeometry:
     """The model segment one tracking worker observes and tracks, fixed when its engine is built."""
@@ -208,7 +212,7 @@ class TrackingEngine(Protocol):
 
 
 class ClosedOrbitEngine(Protocol):
-    """Solves the closed orbit (and twiss) with knob derivatives."""
+    """Solves the closed orbit with knob derivatives."""
 
     knob_names: list[str]
     #: ``pt`` is fitted too: its derivative is the Jacobian column after the knobs.
@@ -219,21 +223,17 @@ class ClosedOrbitEngine(Protocol):
         config: WorkerConfig,
         init_knobs: Mapping[str, float],
         *,
-        optics_names: Sequence[str],
         orbit_coords: Sequence[str],
         worker_id: int,
         logfile: Path | None = None,
         extra_knobs: Sequence[str] | None = None,
-        observe_end: bool = False,
         live_variables: Sequence[str] = (),
     ) -> None:
-        """Load the model; ``solve`` returns ``optics_names`` and ``orbit_coords`` rows.
+        """Load the model; ``solve`` returns ``orbit_coords`` rows.
 
-        ``extra_knobs`` (calibration fits; ``madng`` only) are zero-valued knobs after the magnet
-        knobs, and ``pt`` is then never fitted. ``observe_end`` (``madng`` only) adds the sequence
-        end ``$end`` as a last row: its phase advance is the fractional tune.
-        ``live_variables`` are all the names later given to ``set_vars``; ``madng`` makes every
-        other value static.
+        ``extra_knobs`` (calibration fits) are zero-valued knobs after the magnet knobs, and
+        ``pt`` is then never fitted. ``live_variables`` are all the names later given to
+        ``set_vars``; ``madng`` makes every other value static.
         """
 
     def set_knobs(self, knobs: Mapping[str, float]) -> None:
@@ -257,9 +257,54 @@ class ClosedOrbitEngine(Protocol):
     def solve(self, observables: Sequence[str], *, jacobian: bool = True) -> ClosedSolution | None:
         """``None`` when the closed orbit is lost.
 
-        ``jacobian=False`` (loss-only evaluation, orbit observables only) leaves
+        ``jacobian=False`` (loss-only evaluation) leaves
         ``ClosedSolution.jacobian`` ``None`` and may skip the derivatives entirely.
         """
+
+    def close(self) -> None:
+        """Release the model."""
+
+
+class OpticsEngine(Protocol):
+    """Solves the closed twiss with knob derivatives (``madng`` only)."""
+
+    knob_names: list[str]
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        init_knobs: Mapping[str, float],
+        *,
+        optics_names: Sequence[str],
+        orbit_coords: Sequence[str] = (),
+        logfile: Path | None = None,
+        extra_knobs: Sequence[str] | None = None,
+        observe: Sequence[str] = (),
+        live_variables: Sequence[str] = (),
+    ) -> None:
+        """Load the model; ``solve`` returns ``optics_names`` and ``orbit_coords`` rows.
+
+        ``observe`` adds rows at elements that are not BPMs; at the sequence end ``$end`` the
+        phase advance is the tune. A resonance driving term is asked for by part: ``f1001r``.
+        """
+
+    def set_knobs(self, knobs: Mapping[str, float]) -> None:
+        """Set the fitted knobs to ``knobs``."""
+
+    def get_vars(self, names: Sequence[str]) -> dict[str, float]:
+        """Current values of the global variables ``names``."""
+
+    def set_vars(self, values: Mapping[str, float]) -> None:
+        """Set global variables or element attributes."""
+
+    def set_pt(self, pt: float) -> None:
+        """Set the momentum offset ``pt``."""
+
+    def scale_globals(self, scaled: Sequence[tuple[str, float, float, str]]) -> None:
+        """Set each global ``name`` to ``kick * (gain + knob)``, following the knob."""
+
+    def solve(self, observables: Sequence[str]) -> ClosedSolution | None:
+        """``None`` when the closed orbit is lost."""
 
     def close(self) -> None:
         """Release the model."""
@@ -293,6 +338,7 @@ class Backend(Protocol):
 
     TrackingEngine: type[TrackingEngine]
     ClosedOrbitEngine: type[ClosedOrbitEngine]
+    OpticsEngine: type[OpticsEngine]
     #: ``TrackingEngine.second_order`` exists (the true uncertainty Hessian).
     SECOND_DERIVATIVES: bool
 
